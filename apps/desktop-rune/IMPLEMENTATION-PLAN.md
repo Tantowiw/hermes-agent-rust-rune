@@ -1,0 +1,694 @@
+# Hermes Desktop (Rune): rencana implementasi
+
+Rewrite klien desktop Hermes ke Rust dengan [Rune](https://github.com/anomalyco/rune), **tanpa Electron**.
+Backend Python (`gateway/`, `tui_gateway/`, `hermes_cli/`) tetap dipakai apa adanya. App baru hanya klien
+yang berbicara dengan protokol gateway yang sudah ada.
+
+Status: draf **rev. 3**, 2026-11-30. Sudah direview independen (Fable 5.2, effort high), dan temuannya sudah
+diverifikasi ke kode. Semua angka (ukuran, waktu) adalah perkiraan; perkiraan dikoreksi di gerbang go/no-go
+setelah Fase 0 (D13).
+
+Arah yang sudah disepakati:
+
+- **Full Rust di sisi klien.** Build standar tidak memakai webview maupun runtime JS.
+- **Inti portabel sejak hari pertama.** Kode yang sama nantinya juga dipakai untuk klien web (WASM, pengganti
+  Webapp React), iOS, dan Android.
+- **Server tidak berubah.** Lihat §0.
+
+---
+
+## 0. Cakupan: klien saja, server tetap
+
+| Bagian | Diganti? |
+|---|---|
+| Hermes di server atau VPS (agent Python, gateway, adapter messaging, cron, memory, skill, Bot Screen Xvnc) | **Tidak.** Tetap jalan seperti sekarang dan di-update lewat `hermes update` |
+| App desktop Electron di laptop | **Ya**, diganti app Rune |
+| Bot Mode di app desktop | **Ya, sisi klien saja** (lihat §1.4). Orkestrasi group chat, pengiriman relay, dan Bot Screen tetap di server |
+
+**Koneksi ke server.** App Rune memakai jenis koneksi yang sama dengan app Electron: lokal, remote URL (token
+atau OAuth), SSH, dan cloud. Server boleh memakai Hermes resmi NousResearch, tidak harus fork ini, selama
+protokolnya kompatibel.
+
+**Kompatibilitas versi.** Saat terhubung, klien membaca `runtime.describe` dan menyembunyikan fitur yang tidak
+dilayani server (aturan §2.2.9), jadi server yang lebih lama tidak menyebabkan error diam-diam.
+
+**Perubahan di sisi Python hanya ada dua, keduanya opsional dan terpisah:**
+- titik masuk `hermes desktop` untuk binary Rune (D11);
+- penyajian bundle WASM di Fase 9.
+
+---
+
+## 1. Fakta yang menentukan rencana
+
+Hasil pemetaan fork `Tantowiw/hermes-agent` pada commit `64a0dbbced`.
+
+### 1.1 Ukuran yang diganti
+
+| Bagian | Ukuran (tanpa test) | Catatan |
+|---|---|---|
+| Main process Electron (`apps/desktop/electron/`) | ~376 file, ~90 rb baris | `main.ts` saja 17,8 rb baris |
+| Renderer React (`apps/desktop/src/`) | ~2.170 file, ~480 rb baris | `app/chat` ±54 rb, `app/session` ±29 rb, `app/settings` ±31 rb, `components/assistant-ui` ±24 rb baris |
+| Bot Mode (`src/plugins/hermes-bots/`) | 119 file, 1,7 MB | lisensi MIT (Nous Research) |
+| Glue CLI Python (`hermes_cli/main_desktop*.py`) | ~2,4 rb baris | `hermes desktop` membangun dan meluncurkan Electron |
+
+Kesimpulan: ini bukan rewrite "shell", tetapi rewrite seluruh UI. Rencana ini memprioritaskan app harian
+yang tipis secepat mungkin, lalu menambah fitur berdasarkan nilai pemakaian. Daftar semua area fitur dicatat
+di buku paritas (§4.1).
+
+### 1.2 Kontrak backend: machine-readable, tetapi dua katalog
+
+- Sumber kebenaran: `tui_gateway/contracts/*.py` (Pydantic). Generator: `scripts/gen_gateway_contracts.py`.
+- Hasil: `apps/shared/src/gateway-contract.openrpc.json` (OpenRPC 1.3.2). Isinya **dua katalog yang
+  tumpang tindih**:
+  - `methods` (265 method, katalog lama `tui_gateway/server.py`);
+  - `x-canonical-methods` (54 method milik session authority). 25 nama ada di kedua katalog, banyak dengan
+    schema berbeda (`session.list`, `session.create`, `config.get/set`, `profiles.list`, `groups.create`, ...).
+    29 nama hanya ada di canonical (`runtime.describe`, `session.mutate`, `clarify.respond`, ...).
+  - Selain itu ada 16 server→client request, 80 notifikasi, dan 917 schema dengan banyak `anyOf` dan
+    `additionalProperties` terbuka.
+  - File ini **tidak punya `examples`**.
+- Dokumen menegaskan `x-canonical-methods` **bukan** daftar method yang boleh dipanggil klien. Daftar yang
+  sebenarnya ("served", "refused", "answered by an older handler") di-generate dari tabel dispatch di
+  `website/docs/developer-guide/programmatic-integration.md`.
+- **162 method masih dilayani "older handler"** dengan status pemilik `decision: undecided`
+  (`tests/hermes_cli/serve_handler_ledger.json`). Banyak yang dibutuhkan rencana ini: `profiles.configure`,
+  `profiles.create`, `profiles.set_asset`, `cron.manage`, semua `display.*`, `image.generate`, `pet.*`,
+  `mcp.*`, `skills.manage`, `toolsets.list`, `onboarding.state`, `vault.*`. Dokumen menyarankan memperlakukan
+  `-32601` dari method seperti ini sebagai "tidak tersedia di sini".
+- **Event yang tidak ada di katalog:**
+  - `apps/shared/src/gateway-events.ts:32-50` mengetik manual empat event prompt (`approval.request`,
+    `approval.settled`, `clarify.request`, `clarify.settled`), `session.replay_gap`, dan beberapa event
+    sintetis lokal klien.
+  - `session.updated` (diterbitkan antara lain di `gateway/session_deferred_pick.py` dan
+    `gateway/session_mutations.py`) serta `session.tools_changed` (`gateway/session_local_mcp.py`) tidak ada di
+    katalog maupun di file itu.
+  - Inventaris lengkap event yang diterbitkan authority adalah tugas Fase 0.
+- Dokumen protokol: `apps/desktop/docs/canonical-gateway-protocol.md`,
+  `website/docs/developer-guide/{programmatic-integration,gateway-internals,gateway-ssh-clients,gateway-local-sessions}.md`.
+- Klien referensi non-Electron: `apps/shared/src/node/gateway-client.ts` (Node, dipakai TUI) dan
+  `hermes_cli/gateway_client.py` (Python).
+
+### 1.3 Transport (ringkas)
+
+**Gateway lokal.**
+- Electron menjalankan `hermes gateway ensure --json`, mencetak tiket sendiri lewat control socket, dan
+  me-restart owner yang basi jika `code_sha` berbeda (`apps/desktop/electron/local-gateway.ts:80-135`).
+- Rencana ini memakai jalur yang lebih sederhana dan terdokumentasi: `hermes gateway attach --json [--start]`
+  untuk dial, dan `hermes gateway tickets --serve --json` untuk tiket berikutnya. `tickets --serve` bisa mencetak
+  keempat *purpose* tiket.
+- Ketidakcocokan versi ditangani dengan aturan `code_sha` yang sama.
+- Desktop tidak memiliki gateway lokal, jadi tidak perlu membunuhnya saat keluar.
+
+**Tiket.**
+- Sekali pakai, TTL 30 detik, dengan *purpose*: `interactive`, `native-http`, `native-profile-create`,
+  `native-profile-registry`.
+- Di Unix ada juga control socket `<home>/gateway.sock`. Vektor test-nya ada di
+  `apps/shared/src/node/control-socket.vectors.json` (33 vektor).
+
+**WebSocket `/api/ws`.**
+- JSON-RPC 2.0, subprotocol `["hermes-gateway-v1", "hermes-gateway-ticket.<t>"]`, tanpa header Origin.
+- Urutan handshake:
+  1. Server mengirim event `gateway.ready`.
+  2. Klien mengirim `client.capabilities {server_requests:true}`.
+  3. Klien memanggil `runtime.describe`.
+- Heartbeat `gateway.ping` tiap 15 detik; koneksi dianggap mati setelah 45 detik.
+
+**Replay.** Setiap sesi punya `seq` dan `replay_epoch`. Saat reconnect, panggil `session.events.since`. Jika
+hasilnya `snapshot_required` atau ada event `session.replay_gap`, panggil `session.resume`.
+
+**REST.** FastAPI di `hermes_cli/web_routers/*.py` untuk settings dan admin. Untuk lokal, autentikasinya
+header `X-Hermes-Gateway-Ticket` dengan tiket `native-http` baru per request.
+
+**Remote.**
+- URL + token: header `X-Hermes-Session-Token`, dan WebSocket `?token=`.
+- URL + OAuth: **jalur native RFC 8252** (loopback + PKCE, `apps/desktop/electron/native-oauth.ts`). Jalur
+  cookie lewat window login tertanam (`oauth-login-window.ts`) butuh webview, jadi tidak dipakai.
+- SSH: `hermes serve --isolated` di sisi remote, lalu port forward `ssh -L`.
+- **Cloud:** penemuan instance saat ini memakai cookie portal di `BrowserWindow`
+  (`apps/desktop/electron/portal-session.ts`), jadi perlu spike sendiri (S8).
+
+### 1.4 Bot Mode: pembagian logika
+
+- **Server (tidak perlu di-port):**
+  - Orkestrasi group chat canonical: `gateway/hosted_room_*.py`, `tui_gateway/hosted_room_*.py`.
+  - Hop/loop guard: `agent/bot_chain.py`.
+  - Pengiriman relay dan retry.
+  - Seluruh Bot Screen: `tools/bot_desktop/`, `hermes_cli/web_routers/display.py`.
+  - Pet.
+- **Klien (harus di-port):**
+  - Viewer group chat canonical.
+  - Kurir relay antar-koneksi (`relay.ts`).
+  - Penempatan peer lintas gateway (`canonical-group-peers.ts`).
+  - Penggabungan roster dan resolusi @mention (`data.ts`, `routing.ts`).
+  - Middleware composer (`/new` → `/compact`).
+  - Avatar.
+  - Viewer RFB.
+  - Auto-raise Bot Screen.
+- **Ketergantungan pada older handler:** `profiles.configure`, `cron.manage`, `display.*`, `image.generate`,
+  `profiles.set_asset`, `pet.thumb` (§1.2). App Electron bergantung pada hal yang sama, jadi ini bukan risiko
+  baru. Klien Rune tetap harus memeriksa ketersediaan per fitur.
+- **Engine group chat "desktop" (legacy, sepenuhnya di klien):** hanya untuk room lama. Room baru selalu
+  memakai engine gateway (`canonical-group-capabilities.ts:224-231`). Lihat D5.
+
+### 1.5 Yang tidak dimiliki Rune (per rev `fe4f29d`)
+
+Rune adalah framework UI native yang dirender GPU (wgpu + winit, Taffy, Parley), pre-release, dan
+**tidak menerima PR**. Ia tidak punya:
+
+- **Webview.** Dipakai di preview pane, yang menyuntikkan JS dan mengirim input terpercaya.
+- **Terminal emulator.** Dipakai di xterm.js.
+- **Client VNC.** Dipakai di noVNC, khusus Bot Screen.
+- **Editor kode penuh.** Dipakai di CodeMirror.
+- **Runtime JS untuk plugin.** Plugin dimuat lewat `src/contrib/runtime-loader.ts:410-417`.
+- **Audio yang cukup untuk voice:**
+  - `Recorder` hanya merekam mikrofon **ke file** dan **hanya di macOS**. Di Linux, Windows, dan web, `start`
+    gagal ("recording isn't supported on this platform"). Rune tidak pernah menyentuh sampel audio.
+  - `AudioOutput::open` hanya ada di **Linux**. Di Windows, macOS, dan wasm32 hasilnya `Unsupported`.
+  - Jadi STT streaming PCM, barge-in, wake word, dan TTS streaming harus memakai stack audio sendiri (D8).
+
+Yang **ada** dan dipakai rencana ini (sudah diverifikasi):
+- UI dasar: `AppHandle`, `Markdown::streaming`, `virtual_rows`, `Cx::safe_area` / `keyboard_inset`.
+- Integrasi OS: overlay, tray, single instance, deep link, notifikasi dengan aksi, `rune::credentials`
+  (penyimpan rahasia), drag-drop, clipboard.
+- Lainnya: aksesibilitas AccessKit, katalog i18n JSON, target web eksperimental, host Android.
+
+### 1.6 Laju perubahan upstream
+
+Dalam 30 hari terakhir upstream mencatat **945 commit di `apps/desktop`, 134 di `hermes-bots`, dan 95 ke file
+OpenRPC**. Klien yang ditulis ulang akan terus mengejar target yang bergerak. Kebijakan untuk ini ada di §7
+(dibekukan per fase, dengan waktu khusus untuk mengejar ketertinggalan).
+
+---
+
+## 2. Arsitektur target
+
+### 2.1 Tata letak
+
+```
+apps/desktop-rune/             # nama direktori tetap; isinya klien Rune untuk semua platform
+├── Cargo.toml                 # workspace sendiri; berisi [patch.crates-io] Rune (wajib di root workspace)
+├── rust-toolchain.toml        # sama dengan Rune (saat ini 1.99.1, termasuk target wasm32)
+├── IMPLEMENTATION-PLAN.md     # dokumen ini
+├── PARITY.md                  # buku paritas fitur (di-generate, lihat §4.1)
+├── THIRD_PARTY_NOTICES.md     # Rune, blobatar, font, aset
+├── vendor/rune-web-build/     # salinan scripts/web-build.sh Rune (tidak ikut lewat dependensi git)
+├── xtask/                     # gen-contract | check-drift | check-portable | parity-ledger | record-fixtures | snap
+├── crates/                    # ── inti portabel: tanpa async runtime, tanpa IO ──
+│   ├── hermes-wire/           # tipe hasil codegen: wire::canonical + wire::legacy + event yang diketik manual
+│   ├── hermes-proto/          # sans-IO: kanal JSON-RPC, handshake, heartbeat, replay, server request
+│   ├── hermes-platform/       # trait platform (§2.4) + implementasi tiruan untuk test
+│   ├── hermes-gateway/        # orkestrasi koneksi sebagai state machine efek: dial, reconnect, registry, tiket
+│   ├── hermes-model/          # state app murni: sesi, transcript, turn, composer, koneksi, journal input
+│   ├── hermes-bots/           # model Bot Mode: roster, routing, kurir relay, viewer group, lease screen
+│   ├── hermes-avatar/         # port blobatar (MIT), wajah geometris, sigil, rasterisasi PNG 160 px
+│   ├── hermes-rfb/            # client RFB 3.8 (sans-IO; frame lewat Transport)
+│   ├── hermes-term/           # emulator terminal + view (alacritty_terminal atau vt100, dipilih di Fase 0)
+│   └── hermes-ui/             # view Rune + rune-kit + tema Hermes
+├── platform/                  # ── driver async per platform ──
+│   ├── native/                # thread tokio, tokio-tungstenite, reqwest+rustls+CA sistem, proses `hermes`,
+│   │                          # file store bersama, rune::credentials, portable-pty, cpal, wry (feature `webview`)
+│   └── web/                   # spawn_local, web-sys WebSocket/fetch, tiket /api/webapp/socket-ticket,
+│                              # REST store bersama, Web Audio
+└── apps/                      # ── binary tipis: hanya wiring ──
+    ├── hermes-desktop/        # macOS, Windows, Linux
+    ├── hermes-web/            # wasm32 (Fase 9)
+    └── hermes-mobile/         # iOS/Android (Fase 10)
+```
+
+Kode Rust tidak dijadikan workspace di root repo, karena `apps/bootstrap-installer` (Tauri) sudah punya
+workspace sendiri dan patch Rune tidak boleh bocor ke sana. Crate plugin (`hermes-plugin-api`) baru dibuat jika
+Fase 8 dijalankan (D2).
+
+### 2.2 Prinsip
+
+1. **Dua dunia, satu jembatan yang hemat.**
+   - Driver async native berjalan di **thread biasa yang memiliki runtime tokio**. `rune::task::serve` adalah
+     pompa pesan, bukan host runtime.
+   - IO mendorong event ke antrian bersama lalu membangunkan UI **sekali**. UI menguras antrian di `poll` Rune.
+     Jangan memanggil `AppHandle::update` per token, karena itu memicu commit per delta.
+   - UI mengirim perintah ke driver lewat channel. View tidak pernah memanggil jaringan.
+2. **Model terpisah dari view.** `hermes-model` dan `hermes-bots` adalah state machine murni
+   (`step(state, event) -> effects`, gaya `rune::machine`). Aturan dari `apps/desktop/ENGINEERING.md` ikut
+   dibawa:
+   - merge, jangan clobber;
+   - counter generasi untuk menolak respons basi;
+   - identitas sesi (durable / runtime / lineage root) dijaga eksplisit.
+3. **Kontrak di-generate, bukan ditulis tangan.**
+   - `xtask gen-contract` menghasilkan dua namespace, `wire::canonical` dan `wire::legacy`. Masukannya OpenRPC,
+     daftar served/refused/older-handler dari `programmatic-integration.md`, dan inventaris event manual.
+   - Klien memilih namespace berdasarkan `runtime.describe`.
+   - Semua tipe menoleransi field yang tidak dikenal.
+   - `xtask check-drift` di CI gagal jika OpenRPC atau daftar method berubah tanpa regenerasi.
+4. **Jangan sentuh `apps/desktop`.** App Electron dan React tetap utuh sebagai referensi perilaku, dan karena
+   backend juga menyajikan renderer React sebagai Webapp.
+5. **Diverifikasi headless.** Setiap layar punya scene Rune dengan state fixture, dicek dengan `--snap` dan
+   `--tree` (termasuk peran aksesibilitas), ditambah skrip input `--script`.
+6. **Inti tanpa async, platform di pinggir.**
+   - Crate di `crates/` tidak memakai async runtime, tokio, `std::fs`, `std::process`, `std::thread`, atau
+     socket.
+   - Logika jaringan berupa state machine efek. Driver per platform menjalankan efeknya, sehingga masalah
+     `Send` vs `!Send` (future `web_sys` tidak `Send`) tidak pernah masuk ke inti.
+7. **Full Rust secara default.** Build standar tidak memakai webview dan runtime JS. `wry` hanya ada di balik
+   cargo feature `webview` pada adapter native.
+8. **Pakai kontrak disk yang sudah ada.**
+   - Daftar gateway tersimpan dan preferensi UI adalah file bersama dengan kontrak lock yang dijaga sinkron
+     dengan versi Python-nya: `gateway-connections.json` dan `ui-preferences.json` (lihat
+     `apps/desktop/electron/gateway-connections-store.ts`, `ui-preferences.ts`). Python juga menyajikannya lewat
+     `/api/gateway-connections` dan `/api/ui-preferences`.
+   - Klien Rune membaca dan menulis file yang sama dengan kontrak lock yang sama: direktori `<store>.lock`,
+     token owner, tunggu 3 detik, lock basi dibongkar setelah 10 detik, ganti lewat temp+rename. Dengan begitu
+     migrasi dari Electron otomatis, dan kedua app bisa hidup berdampingan.
+   - Rahasia mengikuti `secret-storage-policy.ts`: default plain dengan mode file 0600, keychain hanya opt-in,
+     karena keychain macOS bisa memunculkan dialog yang memblokir. Penyimpanan keychain memakai
+     `rune::credentials`.
+9. **Toleran terhadap server.** Setiap fitur memeriksa ketersediaan method-nya (lewat `runtime.describe`, atau
+   `-32601` saat dipanggil). Fitur yang tidak dilayani disembunyikan dengan penjelasan, bukan error.
+
+### 2.3 Dependensi utama (dikunci di Fase 0)
+
+| Kebutuhan | Crate |
+|---|---|
+| UI | `rune` (pin rev `dev`), `rune-kit` (`markdown`, `mermaid`, `math`, `syntax`), `rune-notify`, `rune-i18n` |
+| Inti | `serde`, `serde_json`, `thiserror`, `tracing` |
+| Jaringan native | `tokio`, `tokio-tungstenite`, `reqwest` (rustls) + `rustls-platform-verifier` (CA sistem, pengganti `electron/system-ca.ts`) |
+| Jaringan web | `web-sys` (WebSocket, fetch), `wasm-bindgen-futures`. Aturannya `spawn_local` + `AppHandle::update`; fiber JSPI `rune::task` hanya ada di Chromium 137+ |
+| Codegen | generator sendiri di `xtask`, dibantu `typify` untuk JSON Schema bila cocok |
+| Rahasia | `rune::credentials` (opt-in) + file 0600 (default) |
+| Audio (D8) | `cpal` (native: rekam/putar PCM) + `rubato` (resample ke 16 kHz) di native; Web Audio (AudioWorklet) di web; `rune-media` hanya untuk memutar file media |
+| Terminal | `alacritty_terminal` jika lolos cek wasm32, kalau tidak `vt100`; `portable-pty` (native) |
+| RFB | implementasi sendiri; `flate2` (ZRLE / Tight), `jpeg-decoder` (Tight JPEG) |
+| Log | `tracing-subscriber` + `tracing-appender` (rotasi `desktop.log`); panic hook menulis laporan crash lokal |
+| Webview (opsional) | `wry` sebagai child window, hanya dengan feature `webview`; kemungkinan tidak jalan di Wayland |
+| Paket / update | `cargo-packager` untuk dmg/zip dan AppImage. **Dukungan MSIX belum diverifikasi**, mungkin perlu tool terpisah. Updater dan feed-nya milik fork sendiri (D9); `update-feed.cjs` khusus format electron-updater dan tidak bisa dipakai langsung |
+
+### 2.4 Portabilitas: desktop, web, iOS, Android
+
+**Trait di `hermes-platform`.** Trait ini dijalankan oleh driver per platform. Inti hanya melihat efek dan
+event-nya.
+
+| Trait | Native | Web | Mobile |
+|---|---|---|---|
+| `Transport` (WebSocket teks/biner) | `tokio-tungstenite` | `web_sys::WebSocket` | native |
+| `Http` | `reqwest` | `fetch` | native |
+| `TicketSource` | `gateway attach` + `tickets --serve` (lokal); token / OAuth loopback+PKCE (remote) | `POST /api/webapp/socket-ticket` (same-origin dengan dashboard) | token / OAuth (remote saja) |
+| `Clock` / timer | tokio time | `setTimeout` (`gloo-timers`) | native |
+| `SharedStore` (koneksi, preferensi UI) | file bersama + kontrak lock | `/api/gateway-connections`, `/api/ui-preferences` | file app |
+| `KvStore` (journal input, cache) | file di direktori app | IndexedDB | file app |
+| `SecretStore` | file 0600 / `rune::credentials` | tidak ada (cookie dashboard) | Keychain / Keystore |
+| `AudioIo` (PCM masuk/keluar, level) | `cpal` | Web Audio | API OS |
+| `PtySource` | PTY lokal / ssh / WS PTY backend | WS PTY backend | WS PTY backend |
+
+**Matriks fitur per platform.**
+
+| Fitur | Desktop | Web | iOS / Android |
+|---|---|---|---|
+| Gateway lokal (spawn `hermes`) | ✅ | — (disajikan dashboard) | — |
+| Gateway remote / SSH | ✅ | same-origin saja | remote |
+| Cloud | setelah spike S8 | — | setelah S8 |
+| Chat, sesi, settings, Bot Mode | ✅ | ✅ | ✅ (layout ringkas) |
+| Bot Screen (RFB lewat WS) | ✅ | ✅ | ✅ (sentuh) |
+| Terminal | ✅ lokal + backend | backend | backend |
+| Voice | `cpal` | Web Audio | API OS |
+| Tray, global shortcut, deep link, update sendiri | ✅ | — | deep link / push |
+| Preview web | browser sistem (+ `wry` opsional) | tab baru | browser sistem |
+
+**Aturan yang dijaga CI (`xtask check-portable`).**
+- Semua crate di `crates/` wajib `cargo check` untuk `wasm32-unknown-unknown` sejak Fase 0.
+- Crate inti non-UI (`hermes-wire`, `-proto`, `-platform`, `-gateway`, `-model`, `-bots`, `-rfb`) juga dicek
+  untuk `aarch64-apple-ios` dan `aarch64-linux-android`. `hermes-ui` baru ikut dicek untuk iOS/Android di Fase 10.
+- Dependensi terlarang di inti dicek otomatis: `tokio`, `reqwest`, `portable-pty`, `cpal`, `wry`, `wasmtime`,
+  dan semua async runtime.
+- UI responsif sejak awal: lebar ≥ 360 pt, `Cx::safe_area()` / `keyboard_inset()`, dan golden di dua ukuran.
+
+**Kematangan Rune per platform.**
+- Desktop: matang.
+- Web: eksperimental (`WEB.md`).
+- Android: host Kotlin + `LayerHost` berjalan (`ANDROID.md`).
+- iOS: lewat `LayerHost` / `CAMetalLayer` (milestone M6 Rune).
+
+Yang disiapkan sekarang hanya portabilitas kodenya. Jadwal web dan mobile mengikuti Rune.
+
+---
+
+## 3. Keputusan
+
+| ID | Pertanyaan | Keputusan | Status |
+|---|---|---|---|
+| **D1** | Preview web | Default: link dibuka di browser sistem; preview file (teks, kode, gambar, markdown, diff) dirender native. `wry` hanya lewat feature `webview`. preview-act/annotate tidak ada di build standar. | ✅ disepakati |
+| **D2** | Plugin | Plugin bawaan (`hermes-bots`, `kanban`, `radio`) di-port sebagai modul Rust. Plugin pihak ketiga arahnya **WASM**, tetapi **dikeluarkan dari jadwal sampai ada kebutuhan nyata**. Saat dijalankan, bentuknya ABI pesan sederhana di atas core-wasm, bukan component model penuh, karena browser tidak punya component model. Desainnya juga harus mencakup paket plugin gabungan agent+desktop (`hermes_cli/desktop_plugin_halves.py`), RPC `plugin.<id>.<name>`, dan `plugin.card`. Alternatif yang dicatat: `rune-luau` (siap, ter-sandbox, jalan di web, tetapi C++, jadi bertentangan dengan full Rust). | ✅ arah disepakati, ditunda |
+| **D3** | Urutan platform | macOS dulu (Rune paling matang di sana), lalu Linux, lalu Windows. CI build ketiganya sejak Fase 0. | usulan |
+| **D4** | Format paket | dmg + zip (Mac), AppImage (Linux), MSIX (Windows, tool menyusul verifikasi). Feed update ditentukan di D9. | usulan |
+| **D5** | Engine group chat legacy | Tidak di-port. Room legacy ditampilkan read-only dengan ajakan membuat ulang di engine gateway. | usulan |
+| **D6** | Kontribusi ke upstream | Tidak untuk sekarang. Semua kode di `apps/desktop-rune/`. | usulan |
+| **D7** | Web dan mobile | Inti portabel sejak Fase 0 (§2.4). Web di Fase 9, mobile di Fase 10. Desktop tetap prioritas. | ✅ disepakati |
+| **D8** | Stack audio | `AudioIo`: `cpal` + `rubato` di native, Web Audio di web. `rune-media` hanya untuk memutar file. | usulan |
+| **D9** | Identitas rilis | Nama app, bundle id, identitas tanda tangan (Apple Developer ID, sertifikat Windows), dan hosting feed update **milik fork**. Tidak boleh memakai identitas atau feed Nous Research. Perlu dipilih pemilik fork. | **perlu keputusan** |
+| **D10** | Hidup berdampingan dengan Electron | Bundle id berbeda; file store bersama (§2.2.8); deep link `hermes://` tetap milik Electron sampai pengguna memilih Rune sebagai default; menghormati gerbang update `HERMES_HOME/.hermes-update-in-progress` (`electron/update-gate.ts`). | usulan |
+| **D11** | `hermes desktop` | Modul baru `hermes_cli/main_desktop_rune.py` dan opsi `hermes desktop --rune` (kemudian bisa jadi default lewat config). `main_desktop.py` tidak diedit. | usulan |
+| **D12** | Batas aksesibilitas | Semua elemen interaktif punya peran dan label AccessKit; alur inti (kirim prompt, approval, ganti sesi, roster bot) bisa dilakukan hanya dengan keyboard; dicek dengan VoiceOver di macOS sebelum setiap rilis; IME CJK diuji di composer. | usulan |
+| **D13** | Gerbang go/no-go setelah Fase 0 | Lanjut hanya jika: **S1**: ≥200 delta/detik tanpa frame >16 ms di 60 Hz; **S3**: transcript 2.000 pesan di-scroll stabil 60 fps dengan first paint <1 detik dan memori dalam batas yang dicatat; **S2**: dial, stream, dan replay berhasil. Penulis Rune sendiri belum memutuskan apakah Rune akan menggantikan Electron OpenCode (`PLAN.md` Rune, pertanyaan terbuka 4). Jika gagal: tunda, dan pantau Rune per kuartal, atau evaluasi UI Rust lain dengan kriteria yang sama. | usulan |
+
+---
+
+## 4. Fase
+
+Setiap fase punya **kriteria selesai** yang bisa diverifikasi. Perkiraan waktu mengasumsikan satu developer
+dibantu agent AI dan **sudah termasuk ±15% waktu mengejar upstream** (§7).
+
+### 4.1 Buku paritas
+
+`xtask parity-ledger` menghasilkan `PARITY.md` dari `apps/desktop/src/app/*`, plugin bawaan, dan keluarga
+method gateway. Setiap area mendapat status: fase target, "di luar cakupan", atau "belum dijadwalkan". Daftar ini
+dibuat ulang setiap sinkron upstream, sehingga area baru tidak terlewat.
+
+Area yang belum punya fase di rencana ini dan harus dipetakan di ledger:
+
+| Area | Perkiraan penempatan |
+|---|---|
+| capabilities (±16 rb baris: skill, tool, MCP per profile) | Fase 2b sebagian, sisanya Fase 3 |
+| projects | Fase 2b |
+| vault (`vault.*`, server request `secret`) | prompt `secret` / `sudo` di 2a, UI vault di 2b |
+| cron umum (di luar routines bot) | Fase 3 |
+| messaging platform setup, connectors | Fase 2b atau via Webapp |
+| billing, free tier, subscription | via Webapp dulu |
+| artifacts, session import, handoff, reactions, MoA | Fase 6–8 |
+| starmap, learning, insights, webhooks, pairing, tours, command center, agents | belum dijadwalkan |
+| pets (galeri, generate, overlay) | thumbnail di Fase 3, sisanya Fase 8 |
+
+### Fase 0: Fondasi, spike, dan gerbang (2–3 minggu)
+
+- **Workspace:** tata letak §2.1, pin Rune, `[patch.crates-io]`, `rust-toolchain.toml`, salinan `web-build.sh`,
+  `THIRD_PARTY_NOTICES.md`.
+- Kerangka trait `hermes-platform` dan crate kosong, supaya batas inti/platform ada sebelum kode ditulis.
+- **CI:** build + clippy + test di macOS, Linux, Windows; `check-portable` sesuai §2.4.
+- **Kontrak:**
+  - inventaris semua `event_type=` yang diterbitkan authority (`gateway/`, `tui_gateway/`);
+  - parser daftar served/refused/older-handler;
+  - `xtask gen-contract` → `wire::canonical` + `wire::legacy`;
+  - `xtask record-fixtures` merekam frame nyata dari gateway uji (dengan LLM tiruan
+    `tests-js/scripts/mock-server.ts`) sebagai fixture round-trip, menggantikan `examples` yang tidak ada.
+- **Bekukan commit referensi upstream untuk Fase 0–1** (§7).
+- **Spike**, dalam urutan berikut (masing-masing maksimal 2–3 hari, hasilnya dicatat di dokumen ini):
+  - **S1 (go/no-go):** thread tokio + antrian event + satu wake + drain di `poll`. Ukur dengan stream sintetis
+    200 delta/detik.
+  - **S3 (go/no-go):** transcript 2.000 pesan nyata dengan `Markdown::streaming` + `virtual_rows`. Ukur FPS
+    scroll, first paint, memori.
+  - **S2 (go/no-go):** `gateway attach` → `runtime.describe` → `session.list` → kirim prompt → stream → putus →
+    replay.
+  - **S5:** RFB minimal (Raw + DesktopSize) ke `Xvnc` di container `nousresearch/hermes-agent:*-desktop`.
+  - **S7:** `cpal` rekam dan putar PCM 16 kHz di macOS, Linux, Windows.
+  - **S6:** `hermes-web` menampilkan `session.list` di browser dengan tiket `/api/webapp/socket-ticket`.
+  - **S4:** `wry` sebagai child window. Hanya untuk feature opsional; tidak memblokir apa pun.
+  - Cek kecil: apakah `alacritty_terminal` bisa di-build untuk wasm32. Kalau tidak, pakai `vt100`.
+
+**Selesai jika:** CI hijau, `check-portable` lolos, fixture terekam, dan **gerbang D13 diputuskan secara
+tertulis**.
+
+### Fase 1: Klien gateway (3–4 minggu)
+
+`hermes-proto`, `hermes-gateway`, dan driver `platform/native`, tanpa UI.
+
+- **Protokol:** handshake, heartbeat, korelasi id, server→client request (`approval`, `clarify`, `sudo`,
+  `secret`, `display.install.sudo`, ...), replay per sesi, penanganan kode tutup 1013 / 4403.
+- **Lokal:** resolusi binary `hermes` (urutan `resolveHermesBackend`, `electron/main.ts:4815`),
+  `gateway attach`, `tickets --serve`, aturan `code_sha` (restart owner basi).
+- **REST:** tiket `native-http` baru per request (dan per retry); CA sistem.
+- **Store bersama (§2.2.8):** baca/tulis `gateway-connections.json` dan `ui-preferences.json` dengan kontrak
+  lock yang sama, termasuk test bersama terhadap implementasi Python (`hermes_cli/gateway_connections.py`).
+- **Remote:** URL + token, URL + OAuth loopback/PKCE, SSH (`ssh -L` + `ControlMaster`). Spike **S8** untuk
+  cloud.
+- **Ketahanan:**
+  - journal input yang tahan crash dan menghormati receipt admission
+    (`canonical-gateway-protocol.md`, bagian durable submit);
+  - identitas klien (`client.capabilities {client:{name,version}}`, `source:"gui"` di `session.create`);
+  - menghormati gerbang update (`.hermes-update-in-progress`).
+- **Log** ke `desktop.log` dengan rotasi; panic hook.
+
+**Selesai jika:**
+- Lolos 33 vektor control socket dan semua fixture terekam.
+- Lolos test integrasi terhadap gateway sungguhan di `HERMES_HOME` sementara: kirim prompt → stream →
+  putuskan koneksi → replay tanpa event hilang atau ganda; crash di tengah kirim → pesan tidak hilang dan tidak
+  terkirim dua kali.
+- Koneksi yang disimpan di app Electron muncul di klien Rune.
+
+### Fase 2a: Chat tipis harian (4–6 minggu)
+
+Cakupannya sengaja sempit:
+
+- Hanya gateway lokal dan satu window.
+- Daftar sesi; transcript (markdown streaming, kode, tool pill, reasoning); composer (slash/path completion,
+  lampiran, interrupt).
+- Approval, clarify, prompt `secret` / `sudo`.
+- Ganti judul dan arsip; model picker.
+- **Settings dan onboarding tidak dibuat dulu.** Tombol "Buka Settings" membuka Webapp Hermes di browser
+  sistem, dan diasumsikan Hermes sudah dikonfigurasi.
+- Baseline aksesibilitas (D12).
+- **Build macOS bertanda tangan dan ternotarisasi, dengan pengecekan update manual**, di akhir fase (D9).
+
+**Selesai jika:**
+- Kamu memakai app ini setiap hari untuk chat tanpa membuka app Electron.
+- Golden ±20 scene lolos di CI.
+- Build macOS terpasang dari dmg.
+
+### Fase 2b: Chat lengkap (4–6 minggu)
+
+- UI koneksi remote dan SSH.
+- Settings native inti: config + schema, model/provider, profile, skill/toolset/MCP (capabilities), vault.
+- Onboarding (`onboarding.*`, `setup.*`, OAuth provider lewat browser sistem).
+- Window sesi terpisah.
+- Command palette; projects.
+- Operasi sesi lengkap lewat `session.mutate` (branch, rewind, kompres, workspace).
+- Subagent, todo, usage.
+- Kerangka i18n (en dulu); uji IME CJK.
+
+**Selesai jika:** alur chat, settings, dan onboarding tidak lagi membutuhkan Webapp atau Electron.
+
+### Fase 3: Bot Mode inti (3–4 minggu)
+
+- **Roster:**
+  - gabungan `profiles.list` dari semua koneksi (port `buildAgentRoster`,
+    `electron/connection-registry.ts:782-866`, termasuk handle `@nama-device`);
+  - filter "Active now", pencarian;
+  - hide/unhide;
+  - section dengan drag-drop.
+- **Bot Chat canonical:** dicari lewat `canonical_session`, disematkan, `/new` diarahkan ke `/compact`, dan
+  "Open recent session".
+- **Dialog bot:** New Agent (cepat dan Advanced, termasuk "Create on"), Edit, Duplicate, Delete. Penulisan
+  BotMeta dengan CAS (`profiles.configure`).
+- **Avatar:** port blobatar 2.7.0 (MIT), wajah geometris + sigil, pose animasi, upload dan potret AI
+  (`image.generate`), thumbnail pet, backfill PNG 160 px.
+- **Routines** (`cron.manage`) dan UI cron umum.
+- Routing per bot (`ProfileRoute`) dan lease socket per rute.
+- Pengecekan ketersediaan per fitur untuk semua method older handler (§2.2.9).
+
+**Selesai jika:** alur `website/docs/user-guide/bot-mode.md` sampai bagian Routines berjalan, termasuk bot di
+koneksi kedua (mis. VPS).
+
+### Fase 4: Bot Mode lanjutan (3–4 minggu)
+
+- **Group chat (engine gateway):**
+  - daftar room, buat, ganti nama, bubarkan;
+  - log dengan paging `groups.log` dan deteksi lubang;
+  - `groups.state` dan reset saat `authority_epoch` berubah;
+  - event `groups.changed`; polling cadangan;
+  - send idempoten dengan journal `event_id` (`KvStore`);
+  - stop, continue, retry, approve, discard; lampiran;
+  - render semua jenis event log.
+- **Peer lintas gateway:** invite → verifikasi `installation_id` / `catalog_digest` → register; perpanjangan
+  kursi tiap 20 jam; revoke.
+- **Kurir relay:** `bot_relay.roster.sync` tiap 60 detik; drain dipicu `bot_relay.outbox.pending`; lane serial
+  per target; aturan settle persis seperti `relay.ts:680-785`.
+- Teammate waits, auto-raise Bot Screen.
+
+**Selesai jika:**
+- Room 3 bot menyelesaikan diskusi 3 ronde terhadap gateway uji.
+- Pesan bot→bot lintas dua gateway settle tepat sekali, termasuk setelah app di-restart di tengah pengiriman.
+
+### Fase 5: Bot Screen dan terminal (4–6 minggu)
+
+Bot Screen tidak bergantung pada group chat, jadi bisa dikerjakan paralel dengan Fase 4 atau dimajukan.
+
+- **`hermes-rfb`:**
+  - RFB 3.8, security None, ClientInit shared;
+  - encoding Raw, CopyRect, ZRLE, Tight;
+  - pseudo-encoding DesktopSize, Cursor, LastRect;
+  - input pointer/keyboard; `ClientCutText` ≤256 KiB.
+- **Panel Screen:**
+  - `display.status` / `start` / `observe`; `/api/display/ws?display_ticket=`;
+  - kode tutup 4000 / 4001 / 4401 / 4403;
+  - take over dan hand back dengan pengecekan `epoch`; view-only jika bukan pemegang lease;
+  - thumbnail; alur install dengan kartu sudo.
+- **`hermes-term`:** emulator dari Fase 0; sumber PTY lewat trait (WS PTY backend `hermes_cli/pty_session.py`,
+  PTY lokal, ssh); terminal read-only untuk output agen; "buka di terminal sistem".
+
+**Selesai jika:**
+- Take over → login di browser bot → hand back berhasil terhadap container `-desktop`.
+- `vim` dan `htop` berjalan benar di terminal lokal.
+
+### Fase 6: Voice, file, git, preview (8–10 minggu)
+
+- **Voice lewat `AudioIo` (D8):**
+  - rekam PCM, meter level dari timestamp audio (aturan `ENGINEERING.md`);
+  - STT streaming PCM lewat WS (`voice-stream.ts`), barge-in, wake word 16 kHz;
+  - TTS streaming per bot lewat `/api/audio/speak-stream` pada rute bot;
+  - efek suara.
+  - Voice WebRTC (`voice-live.ts`) ditunda.
+- **File browser:** baca direktori, preview native (teks, kode, gambar, markdown, diff; PDF lewat aplikasi
+  sistem), watch, dengan pengerasan baca file setara `electron/hardening.ts` (blok path sensitif).
+- **Git:** subset review (status, diff, commit) dari 21 kanal `git:*`.
+- **Preview** sesuai D1.
+
+### Fase 7: Platform dan rilis (4–6 minggu)
+
+- **Integrasi OS:** single instance, deep link `hermes://` (D10), tray dan minimize-to-tray, notifikasi dengan
+  aksi, Quick Entry dengan global shortcut, keep-awake, izin mikrofon.
+- **i18n:** konversi 9 locale (en, zh, zh-hant, ja, ar RTL, ru, fr, de, es) dari modul TS ke katalog JSON
+  `rune-i18n` lewat skrip yang bisa diulang.
+- **Tema:** skin, aksen, sinkron backend.
+- **Paket dan update:**
+  - Linux (AppImage) dan Windows (MSIX atau alternatifnya);
+  - auto-update di ketiga OS dengan feed fork (D9);
+  - payload Python bundled memakai ulang `scripts/bundles/stage.py`.
+- **Instalasi pertama tanpa Python:** `apps/bootstrap-installer` memakai Tauri (webview). Gantikan dengan
+  installer Rune, atau andalkan skrip install `hermes` + payload bundled.
+- `hermes desktop --rune` (D11).
+- Laporan crash lokal dan opsi berbagi diagnostik, dengan izin pengguna (sama dengan `shared_metrics`).
+
+**Selesai jika:** build rilis terpasang dan bisa update sendiri di ketiga OS, dan `hermes desktop --rune`
+membuka app Rune.
+
+### Fase 8: Sisanya (terbuka)
+
+- Port plugin bawaan `kanban` dan `radio`.
+- Platform plugin WASM, hanya jika ada kebutuhan (D2).
+- Overlay: HUD, pet overlay, wake indicator.
+- Area "belum dijadwalkan" di buku paritas.
+- Editor kode lebih lengkap, review git penuh, voice WebRTC, impor tema VS Code, find-in-page.
+
+### Fase 9: Klien web WASM (6–10 minggu)
+
+- `apps/hermes-web` di atas inti yang sama, ditambah `platform/web`.
+- Autentikasi same-origin: tiket `/api/webapp/socket-ticket` dan cookie sesi dashboard, mengikuti
+  `web/src/lib/gatewayClient.ts`.
+- Voice lewat Web Audio; terminal lewat WS PTY backend; tanpa gateway lokal, tray, atau update sendiri.
+- Diuji di Chrome, Firefox, Safari (WebGPU, dengan fallback WebGL2); ukuran wasm dipantau.
+- Usulan cara backend menyajikan bundle WASM berdampingan dengan Webapp React, sebagai perubahan Python kecil dan
+  terpisah.
+
+**Selesai jika:** alur Fase 2–5 berjalan di browser terhadap dashboard Hermes, tanpa React.
+
+### Fase 10: Mobile (terbuka, bergantung pada milestone M6/M7 Rune)
+
+- `apps/hermes-mobile`: Android (host Kotlin `dev.rune.RuneActivity`) dan iOS (`LayerHost` dalam shell Swift).
+- Koneksi remote saja; push notification; layout ringkas yang sudah diuji sejak Fase 2.
+- Bot Screen dengan input sentuh; terminal lewat WS PTY backend.
+
+---
+
+## 5. Jadwal kumulatif
+
+| Titik | Fase | Perkiraan kumulatif | Arti |
+|---|---|---|---|
+| Gerbang go/no-go | 0 | 2–3 minggu | Rune terbukti sanggup, atau rencana dihentikan dengan murah |
+| Klien gateway | 1 | 1,5–2 bulan | Koneksi, replay, dan store bersama teruji |
+| **Chat tipis harian** | 2a | **3–3,5 bulan** | Chat sehari-hari tanpa Electron, build macOS bertanda tangan |
+| Chat lengkap | 2b | 4–5 bulan | Settings, onboarding, remote, tanpa Webapp |
+| **Bot Mode** | 3–4 | **6–7,5 bulan** | Roster, Bot Chat, avatar, routines, group chat, relay |
+| **Setara untuk pemakaian sehari-hari** | 5–7 | **11–14 bulan** | Bot Screen, terminal, voice, rilis + update di 3 OS |
+| Klien web | 9 | +1,5–2,5 bulan | Webapp tanpa React, kode sama dengan desktop |
+| Mobile, plugin, sisanya | 8, 10 | terbuka | |
+
+Jadwal ini lebih panjang dari rev. 2 (8–10 bulan untuk setara) karena tiga hal:
+
+- review menemukan area yang belum terhitung: audio sendiri, sekitar 20 area fitur, dan kebutuhan
+  operasional;
+- Fase 2 dipecah menjadi 2a dan 2b;
+- ada tambahan waktu untuk mengejar upstream.
+
+Cara memangkasnya adalah memotong cakupan lewat buku paritas, bukan mempercepat fase.
+
+---
+
+## 6. Strategi pengujian
+
+- **Unit:** state machine `hermes-model`, `hermes-gateway`, `hermes-bots`. Kasus diterjemahkan dari test TS yang
+  ada (`src/api/canonical-*.test.ts`, `group-*.test.ts`) sebagai test perilaku.
+- **Kontrak:**
+  - round-trip fixture terekam;
+  - 33 vektor control socket;
+  - test bersama kontrak lock store terhadap implementasi Python;
+  - `check-drift` di CI.
+- **Integrasi:**
+  - gateway Python sungguhan di `HERMES_HOME` sementara dengan LLM tiruan;
+  - dua gateway lokal untuk relay dan multi-koneksi;
+  - container `-desktop` untuk Bot Screen.
+- **UI:**
+  - golden PNG dikunci ke **satu runner** (macOS), karena rasterisasi teks berbeda per OS;
+  - scene diberi **state fixture**, bukan gateway hidup;
+  - dump `--tree` diperiksa juga untuk peran dan label aksesibilitas;
+  - skrip `--script` untuk alur kritis.
+- **Performa:** anggaran S1 dan S3 dijadikan test regresi di CI.
+- **Perbandingan:** setiap layar baru disertai screenshot Electron dan Rune berdampingan di PR.
+
+---
+
+## 7. Risiko dan kebijakan
+
+| Risiko | Dampak | Mitigasi |
+|---|---|---|
+| **Churn upstream tinggi** (§1.6) | Klien terus tertinggal | **Bekukan commit referensi per fase**; sinkron di batas fase; laporan drift mingguan dari `check-drift` + buku paritas; ±15% waktu mengejar sudah dihitung di §5 |
+| **Bergantung pada method older handler** (status *undecided*) | Fitur bisa hilang di versi server lain | Aturan §2.2.9: cek per fitur, `-32601` membuat fitur disembunyikan; risikonya sama dengan app Electron |
+| **Rune pre-release dan tidak menerima PR**; penulisnya belum memutuskan menggantikan Electron mereka sendiri | Kerja ulang saat bump; Rune bisa berbelok | Pin rev; bump terjadwal di PR sendiri; laporkan bug lewat issue; workaround di `hermes-ui`; **gerbang D13** |
+| Audio Rune tidak cukup | Voice tertunda | D8 (`cpal` / Web Audio); spike S7 di Fase 0 |
+| OAuth remote dan cloud | Koneksi tertentu tidak bisa dipakai | OAuth loopback + PKCE; spike S8 untuk cloud |
+| Preview web tidak di dalam app (D1) | preview-act/annotate hilang | Diterima; feature `webview` opsional |
+| Ekosistem plugin JS hilang | Plugin pengguna tidak jalan | D2; dokumentasikan |
+| Webapp tetap React sampai Fase 9 | Dua UI dipelihara sementara | `apps/desktop` tidak disentuh; inti portabel membuat Fase 9 menjadi pekerjaan adapter |
+| Target web/iOS Rune eksperimental | Fase 9–10 tertunda | Hanya portabilitas kode yang disiapkan |
+| Disiplin portabilitas bocor | Port web/mobile mahal | `check-portable` di CI sejak Fase 0 |
+| Merusak state pengguna Electron | Koneksi atau preferensi hilang | Kontrak lock yang sama + test bersama (§2.2.8); D10 |
+| Lisensi dan merek | Masalah distribusi | `THIRD_PARTY_NOTICES.md` (Rune, blobatar, font, aset pet); identitas rilis sendiri (D9) |
+
+---
+
+## 8. Di luar cakupan sampai Fase 8
+
+HUD overlay dan adapter Hyprland/COSMIC, pet overlay, wake indicator, varian Microsoft Store, voice WebRTC,
+impor tema VS Code, engine group chat legacy, review git penuh, find-in-page, window OAuth dan challenge di dalam
+app (diganti browser sistem), plugin JS format lama (tidak akan didukung), dan semua area berstatus
+"belum dijadwalkan" di `PARITY.md`.
+
+---
+
+## 9. Langkah pertama (Fase 0, urut)
+
+1. Buat `apps/desktop-rune/` dengan tata letak §2.1, `Cargo.toml` workspace, pin Rune ke satu rev `dev`, salin
+   `[patch.crates-io]`, `rust-toolchain.toml`, dan `THIRD_PARTY_NOTICES.md`.
+2. Definisikan trait `hermes-platform` beserta implementasi tiruan, dan tulis `xtask check-portable`.
+3. Siapkan CI tiga OS + `check-portable`.
+4. **Spike S1 dan S3** (penentu go/no-go). Keduanya bisa jalan dengan data sintetis, tanpa codegen.
+5. Inventaris event, `xtask gen-contract`, dan `xtask record-fixtures`.
+6. **Spike S2** (go/no-go), lalu tulis keputusan gerbang D13.
+7. Jika lanjut: spike S5, S7, S6, S4, cek wasm32 emulator terminal, lalu `xtask parity-ledger`.
+8. Pemilik fork menentukan D9 (identitas rilis) sebelum Fase 2a selesai.
+
+---
+
+## Lampiran: riwayat revisi
+
+- **rev. 1:** rencana awal (Electron → Rune, Bot Mode).
+- **rev. 2:** full Rust (preview ke browser sistem, plugin WASM), inti portabel untuk web, iOS, Android.
+- **rev. 3:** hasil review independen (Fable 5.2, effort high) yang diverifikasi ke kode:
+  - audio Rune ternyata tidak cukup, jadi ditambah `AudioIo` (D8);
+  - kontrak terdiri dari dua katalog tanpa `examples`; inventaris event lengkap dan fixture terekam;
+  - 162 method older handler; aturan toleransi per fitur;
+  - churn upstream dan kebijakan pembekuan;
+  - kontrak store bersama dan kebijakan rahasia Electron;
+  - OAuth native dan spike cloud;
+  - inti tanpa async (`Send` / `!Send`); wake sekali per batch event;
+  - Fase 2 dipecah menjadi 2a/2b dengan build macOS bertanda tangan lebih awal;
+  - buku paritas;
+  - gerbang go/no-go;
+  - plugin ditunda;
+  - keputusan D8–D13;
+  - bagian cakupan (§0): server dan VPS tidak berubah.
