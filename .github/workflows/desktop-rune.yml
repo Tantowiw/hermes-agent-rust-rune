@@ -13,10 +13,14 @@ on:
     branches: [main, "desktop-rune/**"]
     paths:
       - "apps/desktop-rune/**"
+      # The generated wire types must follow the catalog: a contracts change runs check-drift.
+      - "apps/shared/src/gateway-contract.openrpc.json"
       - ".github/workflows/desktop-rune.yml"
   pull_request:
     paths:
       - "apps/desktop-rune/**"
+      # The generated wire types must follow the catalog: a contracts change runs check-drift.
+      - "apps/shared/src/gateway-contract.openrpc.json"
       - ".github/workflows/desktop-rune.yml"
   workflow_dispatch:
 
@@ -72,6 +76,11 @@ jobs:
       - name: rustfmt
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
+
+      # crates/hermes-wire/src/generated.rs must match the OpenRPC catalog and the allowlist.
+      - name: contract drift
+        if: runner.os == 'Linux'
+        run: cargo xtask check-drift
 
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

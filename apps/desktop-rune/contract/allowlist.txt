@@ -1,0 +1,61 @@
+# What `cargo xtask gen-contract` types in crates/hermes-wire (plan §2.2.3: incremental coverage).
+# One `<kind> <name>` per line; kinds: canonical, legacy, event, server-request.
+# Add entries when a phase starts using them; everything else stays callable as serde_json::Value.
+
+# Fase 1: connection, replay, sessions
+canonical runtime.describe
+canonical session.list
+canonical session.create
+canonical session.resume
+canonical session.detach
+canonical session.info
+canonical session.events.since
+canonical session.transcript
+canonical session.mutate
+canonical profiles.list
+canonical config.get
+canonical config.set
+
+# Fase 2a: turns, approvals, clarify
+canonical prompt.submit
+canonical prompt.receipt
+canonical prompt.cancel
+canonical prompt.resolve_unknown
+canonical session.interrupt
+canonical session.steer
+canonical approval.respond
+canonical clarify.respond
+canonical clarify.lock
+legacy model.options
+legacy commands.catalog
+legacy complete.slash
+legacy complete.path
+
+# Events the transcript renders
+event gateway.ready
+event message.start
+event message.delta
+event message.interim
+event message.complete
+event reasoning.delta
+event reasoning.available
+event thinking.delta
+event tool.start
+event tool.progress
+event tool.generating
+event tool.complete
+event status.update
+event session.info
+event session.title
+event session.usage
+event sessions.changed
+event todo.updated
+event error
+event notice
+event request.cancel
+
+# Server requests the composer answers
+server-request approval
+server-request clarify
+server-request sudo
+server-request secret

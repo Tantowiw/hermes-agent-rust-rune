@@ -24,9 +24,11 @@ publish = false
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458", default-features = false }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458", default-features = false }
 
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 hermes-platform = { path = "crates/hermes-platform" }
+hermes-wire = { path = "crates/hermes-wire" }
 hermes-proto = { path = "crates/hermes-proto" }
 hermes-ui = { path = "crates/hermes-ui" }
 

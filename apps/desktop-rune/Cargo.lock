@@ -1210,6 +1210,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermes-wire"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

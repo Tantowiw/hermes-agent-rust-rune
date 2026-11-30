@@ -260,7 +260,7 @@ Fase 8 dijalankan (D2).
      daftar served/refused/older-handler dari `programmatic-integration.md`, dan inventaris event manual.
    - Klien memilih namespace berdasarkan `runtime.describe`.
    - **Cakupan tipe bertahap.** Tipe penuh hanya di-generate untuk method dan event dalam daftar izin
-     (`xtask/contract-allowlist.toml`), yang ditambah per fase. Method di luar daftar tetap bisa dipanggil
+     (`contract/allowlist.txt`), yang ditambah per fase. Method di luar daftar tetap bisa dipanggil
      dengan `serde_json::Value`. Ini mencegah Fase 0 tersandung 917 schema sekaligus.
    - Semua tipe menoleransi field yang tidak dikenal.
    - `xtask check-drift` di CI gagal jika OpenRPC atau daftar method berubah tanpa regenerasi.
@@ -743,7 +743,10 @@ app (diganti browser sistem), plugin JS format lama (tidak akan didukung), dan s
 | 2026-11-30 | 4a. Spike S1 (stream token) | ✅ PASS | Release, macOS arm64, Runtime tanpa window, produsen tokio di thread sendiri, satu wake per batch. 200/s: 199/s terkirim, CPU frame p99 4,9 ms / maks 5,4 ms, 0 dari 1.200 frame > 16 ms, 1.200 wake untuk 3.989 delta, latensi delta→frame p99 24 ms. 1.000/s: p99 7,6 ms / maks 9,2 ms, 0 dari 600 frame > 16 ms |
 | 2026-11-30 | 4b. Spike S3 (transcript 2.000 pesan) | ✅ PASS | `virtual_rows` dalam scroll `stick_bottom`. First paint 13 ms; scroll 60 pt/frame 10 detik (melewati ±900 pesan): p99 0,38 ms / maks 0,74 ms; scroll 300 pt/frame sampai pesan pertama: p99 0,65 ms; lompat ke pesan pertama 1 ms; RSS 18 MiB setelah load, 30–35 MiB setelah scroll. Perbandingan memori dengan Electron pada transcript yang sama belum diukur |
 | 2026-11-30 | 4c. Spike S9 (composer) | ✅ PASS | `text_input` headless, 10/10 cek: tinggi tumbuh 44→105 pt dan berhenti di 200 pt; Shift+Enter baris baru, Enter kirim + kosongkan; undo/redo; pill @mention dihapus utuh; popover slash di posisi caret (`Cx::caret`); gambar paste + file drop jadi lampiran; IME Jepang (preedit tidak masuk teks, commit masuk); draf 10.000 karakter: keystroke p99 0,30 ms. Belum diverifikasi headless: scroll di dalam composer setelah batas tinggi, dan posisi jendela kandidat IME asli di macOS/Windows/Linux |
-| | 5. Inventaris event, `gen-contract`, `record-fixtures` | belum | |
+| 2026-11-30 | 5a. Inventaris event | ✅ | `tools/event_inventory.py` (AST) → `contract/event-inventory.json`. Di luar katalog OpenRPC dan `gateway-events.ts`: `agent.step`, `session.updated`, `session.tools_changed` (dicatat di `hermes_wire::manual`); pola `plugin.<id>.<nama>`. `tool.started`/`tool.completed` hanya untuk observer API, bukan stream viewer |
+| 2026-11-30 | 5b. `gen-contract` + `hermes-wire` | ✅ | Codegen dari OpenRPC dengan allowlist (`contract/allowlist.txt`, ±60 entri Fase 1/2a); modul `canonical`, `legacy`, `events`, `server_requests`, `types`. Review Fable 5.2 high: model terbuka menyimpan kunci tambahan (`#[serde(flatten)] extra`, mis. `revision` di `session.info`); enum `Unrecognized(String)` yang mengirim balik nilai apa adanya; `EventFrame` menyimpan payload mentah (payload absen = `{}`); deskriptor memakai path `super::types::` (seluruh katalog 415 entri ter-compile); union untagged diurutkan dari yang paling spesifik; CI memicu `check-drift` saat file OpenRPC berubah; `.rs` dipaksa LF. Test memakai frame rekaman asli `apps/desktop/src/lib/execution-authority.frames.json` |
+| | 5c. `record-fixtures` | belum | Butuh gateway hidup; dikerjakan bersama spike S2 |
+| | Keputusan tertunda (dari review) | — | Field wajib di hasil saat ini ketat: satu baris yang melanggar schema menggagalkan parse seluruh respons. Python hanya mencatat pelanggaran (`tui_gateway/contracts/registry.py`). Putuskan kebijakan (tetap ketat, atau longgar per baris) setelah fixture rekaman dari S2 tersedia |
 | | 6. Spike S2 (lokal + SSH ke VPS), keputusan D13 | belum | |
 | | 7. Spike S5, S7, S6, S4, cek emulator terminal, `parity-ledger` | belum | |
 

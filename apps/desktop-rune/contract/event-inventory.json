@@ -1,0 +1,283 @@
+{
+  "generated_from": "apps/desktop-rune/tools/event_inventory.py",
+  "note": "Names built from variables are invisible to the scan; catalog events it does not list are expected.",
+  "counts": {
+    "found_in_python": 62,
+    "openrpc_notifications": 80,
+    "hand_typed_in_gateway_events_ts": 10
+  },
+  "found_not_in_openrpc_nor_hand_typed": [
+    "agent.step",
+    "session.tools_changed",
+    "session.updated"
+  ],
+  "found_hand_typed_only": [
+    "approval.request",
+    "clarify.request",
+    "session.replay_gap"
+  ],
+  "patterns": [
+    "plugin.<id>.settings.changed"
+  ],
+  "events": {
+    "agent.print": [
+      "gateway/local_viewer_events.py"
+    ],
+    "agent.step": [
+      "gateway/run_turn_progress.py"
+    ],
+    "agent.terminal.output": [
+      "gateway/local_desktop_ui.py",
+      "tui_gateway/session_notifications.py"
+    ],
+    "approval.cancelled": [
+      "tui_gateway/session_lifecycle.py"
+    ],
+    "approval.request": [
+      "gateway/session_pending_controls.py"
+    ],
+    "billing.step_up.verification": [
+      "tui_gateway/methods_session.py"
+    ],
+    "browser.progress": [
+      "tui_gateway/methods_browser.py"
+    ],
+    "clarify.request": [
+      "gateway/session_pending_controls.py"
+    ],
+    "connection.request": [
+      "gateway/local_desktop_ui.py",
+      "tui_gateway/agent_callbacks.py"
+    ],
+    "connection.update": [
+      "gateway/local_desktop_ui.py",
+      "tui_gateway/methods_connectors.py"
+    ],
+    "display.install.done": [
+      "tui_gateway/methods_display.py"
+    ],
+    "display.install.log": [
+      "tui_gateway/methods_display.py"
+    ],
+    "display.lease": [
+      "tui_gateway/methods_display.py",
+      "tui_gateway/methods_display_watch.py"
+    ],
+    "display.status": [
+      "tui_gateway/methods_display_watch.py"
+    ],
+    "error": [
+      "tui_gateway/compute_host_bridge.py",
+      "tui_gateway/host_supervisor.py",
+      "tui_gateway/methods_prompt.py",
+      "tui_gateway/model_switch.py",
+      "tui_gateway/prompt_turn.py",
+      "tui_gateway/session_auto_continue.py",
+      "tui_gateway/session_registry.py"
+    ],
+    "gateway.ready": [
+      "tui_gateway/entry.py",
+      "tui_gateway/ws.py"
+    ],
+    "message.complete": [
+      "tui_gateway/agent_callbacks.py",
+      "tui_gateway/compute_host_bridge.py",
+      "tui_gateway/owner_forward.py",
+      "tui_gateway/prompt_turn.py",
+      "tui_gateway/session_auto_continue.py"
+    ],
+    "message.delta": [
+      "gateway/run_turn_runner.py",
+      "gateway/session_managed_worker.py",
+      "tui_gateway/prompt_turn.py"
+    ],
+    "message.interim": [
+      "gateway/run_turn_runner.py",
+      "tui_gateway/agent_callbacks.py",
+      "tui_gateway/prompt_turn.py"
+    ],
+    "message.start": [
+      "gateway/session_authority.py",
+      "tui_gateway/agent_callbacks.py",
+      "tui_gateway/prompt_turn.py",
+      "tui_gateway/session_auto_continue.py",
+      "tui_gateway/session_notifications.py"
+    ],
+    "moa.aggregating": [
+      "tui_gateway/tool_progress.py"
+    ],
+    "moa.phase": [
+      "tui_gateway/tool_progress.py"
+    ],
+    "moa.progress": [
+      "tui_gateway/tool_progress.py"
+    ],
+    "moa.reference": [
+      "tui_gateway/tool_progress.py"
+    ],
+    "notice": [
+      "tui_gateway/model_switch.py"
+    ],
+    "notification.clear": [
+      "gateway/run_housekeeping_disk.py",
+      "gateway/run_turn_progress.py",
+      "tui_gateway/agent_callbacks.py",
+      "tui_gateway/methods_slash.py",
+      "tui_gateway/session_registry.py"
+    ],
+    "notification.show": [
+      "gateway/plugin_messages.py",
+      "gateway/run_housekeeping_disk.py",
+      "gateway/run_turn_progress.py",
+      "gateway/slash_commands_login.py",
+      "tui_gateway/agent_callbacks.py",
+      "tui_gateway/model_switch.py",
+      "tui_gateway/session_compression.py",
+      "tui_gateway/session_registry.py"
+    ],
+    "onboarding.ended": [
+      "tui_gateway/methods_onboarding.py"
+    ],
+    "pet.generate.progress": [
+      "tui_gateway/methods_session.py"
+    ],
+    "pet.hatch.progress": [
+      "tui_gateway/methods_session.py"
+    ],
+    "plugin.<id>.settings.changed": [
+      "tui_gateway/methods_tools.py"
+    ],
+    "plugin.card": [
+      "gateway/session_completion_notes.py"
+    ],
+    "preview.restart.progress": [
+      "gateway/session_tui_side.py",
+      "tui_gateway/agent_callbacks.py",
+      "tui_gateway/methods_prompt.py"
+    ],
+    "reaction": [
+      "gateway/local_viewer_events.py",
+      "tui_gateway/agent_callbacks.py"
+    ],
+    "reasoning.available": [
+      "tui_gateway/tool_progress.py"
+    ],
+    "reasoning.delta": [
+      "gateway/local_viewer_events.py",
+      "tui_gateway/agent_callbacks.py"
+    ],
+    "request.cancel": [
+      "gateway/session_server_requests.py",
+      "tui_gateway/server_requests.py"
+    ],
+    "review.summary": [
+      "gateway/run_turn_runner.py",
+      "gateway/session_refine.py",
+      "tui_gateway/session_registry.py"
+    ],
+    "session.control.update": [
+      "gateway/session_control_actions.py",
+      "tui_gateway/methods_session_control.py"
+    ],
+    "session.info": [
+      "gateway/session_authority.py",
+      "gateway/session_local.py",
+      "gateway/session_local_inventory.py",
+      "tui_gateway/agent_callbacks.py",
+      "tui_gateway/compute_host_bridge.py",
+      "tui_gateway/methods_config_set.py",
+      "tui_gateway/methods_prompt.py",
+      "tui_gateway/methods_session.py",
+      "tui_gateway/methods_slash.py",
+      "tui_gateway/methods_tools.py",
+      "tui_gateway/owner_forward.py",
+      "tui_gateway/server.py",
+      "tui_gateway/session_registry.py",
+      "tui_gateway/session_workdir.py"
+    ],
+    "session.reclaimed": [
+      "tui_gateway/session_lifecycle.py"
+    ],
+    "session.replay_gap": [
+      "gateway/session_events.py"
+    ],
+    "session.resume_progress": [
+      "tui_gateway/session_registry.py"
+    ],
+    "session.title": [
+      "tui_gateway/prompt_turn.py"
+    ],
+    "session.tools_changed": [
+      "gateway/session_local_mcp.py"
+    ],
+    "session.updated": [
+      "gateway/session_deferred_pick.py",
+      "gateway/session_mutations.py"
+    ],
+    "session.usage": [
+      "gateway/session_usage.py",
+      "tui_gateway/server.py"
+    ],
+    "skin.changed": [
+      "gateway/session_tui_config.py",
+      "tui_gateway/change_watcher.py",
+      "tui_gateway/methods_config_set.py"
+    ],
+    "status.update": [
+      "gateway/run_goals.py",
+      "gateway/run_turn_progress.py",
+      "tui_gateway/prompt_turn.py",
+      "tui_gateway/server.py",
+      "tui_gateway/session_auto_continue.py",
+      "tui_gateway/session_notifications.py"
+    ],
+    "terminal.close": [
+      "gateway/local_desktop_ui.py",
+      "tui_gateway/session_notifications.py"
+    ],
+    "thinking.delta": [
+      "gateway/local_viewer_events.py",
+      "tui_gateway/agent_callbacks.py"
+    ],
+    "todo.updated": [
+      "gateway/run_turn_progress.py",
+      "tui_gateway/tool_progress.py"
+    ],
+    "tool.complete": [
+      "gateway/run_turn_progress.py",
+      "tui_gateway/agent_callbacks.py",
+      "tui_gateway/tool_progress.py"
+    ],
+    "tool.generating": [
+      "gateway/local_viewer_events.py",
+      "tui_gateway/agent_callbacks.py"
+    ],
+    "tool.output_risk": [
+      "tui_gateway/tool_progress.py"
+    ],
+    "tool.progress": [
+      "tui_gateway/tool_progress.py"
+    ],
+    "tool.start": [
+      "gateway/run_turn_progress.py",
+      "tui_gateway/agent_callbacks.py",
+      "tui_gateway/tool_progress.py"
+    ],
+    "voice.interrupted": [
+      "tui_gateway/methods_voice.py"
+    ],
+    "voice.partial": [
+      "tui_gateway/methods_voice.py"
+    ],
+    "voice.status": [
+      "tui_gateway/methods_voice.py"
+    ],
+    "voice.transcript": [
+      "tui_gateway/methods_prompt.py",
+      "tui_gateway/methods_voice.py"
+    ],
+    "wake.detected": [
+      "tui_gateway/methods_voice.py"
+    ]
+  }
+}
