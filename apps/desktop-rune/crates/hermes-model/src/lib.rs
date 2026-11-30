@@ -1,0 +1,1026 @@
+//! The desktop app's state as a pure state machine (plan §2.2, principle 2): `step(&mut State,
+//! Event) -> Vec<Command>`. No IO, no clock, no ids of its own: the app feeds it what the user did
+//! and what `hermes_gateway::Gateway` reported, and carries out the [`Command`]s it returns.
+//!
+//! - [`transcript`]: one session's transcript from a snapshot and live events (the React stream
+//!   and hydration rules: rows with identities, the live turn, segment identity, completions,
+//!   tools by call id, this client's queued inputs).
+//! - [`State`]: the saved connections and the active one's status; the session list (read row by
+//!   row: a malformed row is set aside, not the whole list); the sessions this client has open,
+//!   each with its info (merged, never clobbered), revision, todos, usage, the prompts waiting for
+//!   the user and a [`OpenSession::version`] that moves on every change; the composer's drafts;
+//!   this client's journaled inputs; the server requests waiting for an answer.
+//!
+//! Rules carried over from `apps/desktop/ENGINEERING.md`:
+//! - **merge, never clobber**: partial updates (`session.info`) merge key by key; a snapshot keeps
+//!   the live turn and this client's inputs it does not hold yet;
+//! - **generations reject stale answers**: every answer the model waits for is tagged ([`Tag`])
+//!   with the connection epoch and the generation it was asked under; an older one changes nothing;
+//! - **explicit identity**: sessions by `session_id`, inputs by the `input_id` the journal keys
+//!   them with, prompts by `prompt_id`, server requests by their request id, rows by
+//!   [`transcript::RowId`].
+//!
+//! A gap ([`GatewayEvent::ReplayGap`]) marks the session stale; the gateway's own re-subscription
+//! brings the snapshot ([`GatewayEvent::Resumed`]) that clears it, and when that snapshot carries
+//! no transcript (or the re-subscription failed) the model reads the session itself. A turn that
+//! ends without its completion (the gateway said `running: false`) is read again, as the React
+//! renderer hydrates. Events that arrive while a read is in flight are applied and kept: the
+//! snapshot is older than those after its `last_sequence`, which are applied again on top of it.
+//!
+//! `Debug` of [`Command`], [`Event`] and [`State`] shows shapes, not content: answers to sudo and
+//! secret requests, drafts and prompts never reach a log through it.
+
+pub mod transcript;
+
+use hermes_gateway::{GatewayEvent, Status, SubmissionEvent};
+use hermes_wire::EventFrame;
+use hermes_wire::types::CanonicalSessionListRow;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::fmt;
+pub use transcript::Sending;
+use transcript::{Transcript, UserEntry, merge};
+
+/// A saved connection as the picker shows it (from the shared store; no secrets).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Connection {
+    pub id: String,
+    /// `local`, `ssh`, `remote` or `cloud`.
+    pub kind: String,
+    pub label: String,
+    /// Why it cannot be dialed now (a sealed `safeStorage` secret: sign in again in Electron).
+    pub unusable: Option<String>,
+}
+
+/// A prompt a running turn waits on (`approval.request`, `clarify.request`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    pub prompt_id: String,
+    /// `approval` or `clarify`.
+    pub kind: String,
+    pub execution_generation: Option<i64>,
+    /// The request's payload, as the gateway sent it (command, choices, question, ...).
+    pub payload: Value,
+    /// An answer was sent; the prompt stays until the gateway settles it.
+    pub answered: bool,
+}
+
+/// A server request the UI answers (`sudo`, `secret`, `display.install.sudo`, ...).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    pub id: String,
+    pub method: String,
+    pub params: Value,
+    pub session_id: Option<String>,
+}
+
+/// A call's failure: the gateway's error (with its `data`, e.g. a conflict's current revision)
+/// or why no answer came.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    /// The JSON-RPC code; `None` when no answer came (disconnected, timed out).
+    pub code: Option<i64>,
+    pub message: String,
+    pub data: Option<Value>,
+}
+
+impl Failure {
+    pub fn new(message: impl Into<String>) -> Failure {
+        Failure { code: None, message: message.into(), data: None }
+    }
+}
+
+/// One session this client has open.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenSession {
+    pub session_id: String,
+    pub transcript: Transcript,
+    /// `session.info`, merged.
+    pub info: Map<String, Value>,
+    pub revision: Option<i64>,
+    pub running: bool,
+    pub todos: Value,
+    pub usage: Value,
+    pub prompts: Vec<Prompt>,
+    /// Events were lost: the transcript is re-read.
+    pub stale: bool,
+    /// Why the last read failed (cleared by the next good one).
+    pub read_error: Option<String>,
+    /// Moves on every change to this session: the view redraws what moved.
+    pub version: u64,
+    /// The generation of the latest read; older answers are stale.
+    generation: u64,
+    /// A read is in flight: events applied meanwhile are kept in `since_read`.
+    reading: bool,
+    since_read: Vec<EventFrame>,
+}
+
+/// One prompt in the session's queue (`session.info` `pending`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Queued {
+    pub admission_id: String,
+    pub status: String,
+    pub text: String,
+    pub input_id: Option<String>,
+}
+
+impl OpenSession {
+    pub fn title(&self) -> Option<&str> {
+        self.info.get("title").and_then(Value::as_str).filter(|t| !t.is_empty())
+    }
+
+    /// The session's queue, typed.
+    pub fn queue(&self) -> Vec<Queued> {
+        self.info
+            .get("pending")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                Some(Queued {
+                    admission_id: p.get("admission_id")?.as_str()?.to_owned(),
+                    status: p.get("status").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    text: p.get("text").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    input_id: p.get("input_id").and_then(Value::as_str).map(str::to_owned),
+                })
+            })
+            .collect()
+    }
+}
+
+/// An input a crashed run left in the journal, until it is admitted or discarded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recovered {
+    pub input_id: String,
+    /// What the last retry came to (`None`: not retried yet).
+    pub sending: Option<Sending>,
+}
+
+/// The session list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionList {
+    pub rows: Vec<CanonicalSessionListRow>,
+    /// Rows the last answer carried that did not parse (left out; the app logs them).
+    pub rejected: Vec<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    generation: u64,
+    /// The list changed while a read was in flight: read again when it answers.
+    dirty: bool,
+}
+
+/// What an answer the model waits for belongs to. `epoch`: the connection it was asked on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tag {
+    ListSessions {
+        epoch: u64,
+        generation: u64,
+    },
+    /// `session.resume` for opening (or re-reading) a session.
+    ReadSession {
+        epoch: u64,
+        session_id: String,
+        generation: u64,
+    },
+    /// An answer to a prompt (`approval.respond`, `clarify.respond`).
+    AnswerPrompt {
+        epoch: u64,
+        session_id: String,
+        prompt_id: String,
+    },
+}
+
+impl Tag {
+    fn epoch(&self) -> u64 {
+        match self {
+            Tag::ListSessions { epoch, .. } | Tag::ReadSession { epoch, .. } | Tag::AnswerPrompt { epoch, .. } => {
+                *epoch
+            }
+        }
+    }
+}
+
+/// What the app carries out.
+#[derive(Clone, PartialEq)]
+pub enum Command {
+    /// Dial this saved connection (`None`: the local gateway) and remember it as last used. Every
+    /// event of the gateway it makes comes back as [`Event::Gateway`] with this `epoch`.
+    Connect {
+        epoch: u64,
+        connection_id: Option<String>,
+    },
+    /// A gateway call whose answer comes back as [`Event::Answered`] with `tag`.
+    Call {
+        tag: Tag,
+        method: &'static str,
+        params: Value,
+    },
+    /// Keep this session subscribed across reconnects (`Gateway::watch`), from this cursor.
+    Watch {
+        session_id: String,
+        cursor: Option<(u64, String)>,
+    },
+    /// Journal and send an input (`Gateway::submit`).
+    Submit {
+        input_id: String,
+        params: Value,
+    },
+    RetryInput {
+        input_id: String,
+    },
+    DiscardInput {
+        input_id: String,
+    },
+    /// Answer a server request (`Gateway::respond`); `Err` declines it with that message.
+    Respond {
+        request_id: String,
+        result: Result<Value, String>,
+    },
+}
+
+/// What happened.
+#[derive(Clone)]
+pub enum Event {
+    ConnectionsLoaded {
+        connections: Vec<Connection>,
+        last_used: Option<String>,
+    },
+    SelectConnection {
+        connection_id: Option<String>,
+    },
+    /// What the gateway of [`Command::Connect`] `epoch` reported (an earlier one's is ignored).
+    Gateway {
+        epoch: u64,
+        event: GatewayEvent,
+    },
+    /// The answer to a [`Command::Call`].
+    Answered {
+        tag: Tag,
+        result: Result<Value, Failure>,
+    },
+    OpenSession {
+        session_id: String,
+    },
+    DraftChanged {
+        session_id: String,
+        text: String,
+    },
+    /// Send the session's draft under `input_id` (a fresh id the app made).
+    Send {
+        session_id: String,
+        input_id: String,
+    },
+    RetryInput {
+        input_id: String,
+    },
+    DiscardInput {
+        input_id: String,
+    },
+    AnswerApproval {
+        session_id: String,
+        prompt_id: String,
+        choice: String,
+    },
+    AnswerClarify {
+        session_id: String,
+        prompt_id: String,
+        answer: String,
+    },
+    AnswerRequest {
+        request_id: String,
+        value: Value,
+    },
+    DeclineRequest {
+        request_id: String,
+        reason: String,
+    },
+}
+
+/// The whole app state.
+#[derive(Clone, Default, PartialEq)]
+pub struct State {
+    pub connections: Vec<Connection>,
+    /// The connection the app dials (`None`: the local gateway).
+    pub active_connection: Option<String>,
+    /// A connection was chosen (the first `ConnectionsLoaded`, or the user).
+    pub connected: bool,
+    pub status: Option<Status>,
+    pub sessions: SessionList,
+    pub open: BTreeMap<String, OpenSession>,
+    /// The session on screen.
+    pub active_session: Option<String>,
+    pub drafts: BTreeMap<String, String>,
+    /// This client's inputs not settled yet: input id → session id.
+    pub inputs: BTreeMap<String, String>,
+    /// Inputs a crashed run left in the journal, waiting for an explicit retry or discard.
+    pub recovered: Vec<Recovered>,
+    /// Journal keys whose entry did not parse (kept until discarded).
+    pub unreadable: Vec<String>,
+    pub requests: Vec<Request>,
+    /// Which connection answers belong to: moves when the user picks another.
+    epoch: u64,
+}
+
+impl State {
+    pub fn session(&self, session_id: &str) -> Option<&OpenSession> {
+        self.open.get(session_id)
+    }
+
+    /// The current connection's epoch (what [`Command::Connect`] carried).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+/// A JSON value's shape: `{3 keys}`, `[2 items]`, `<12 chars>`.
+struct Shape<'a>(&'a Value);
+
+impl fmt::Debug for Shape<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Value::Object(o) => write!(f, "{{{} keys}}", o.len()),
+            Value::Array(a) => write!(f, "[{} items]", a.len()),
+            Value::String(s) => write!(f, "<{} chars>", s.chars().count()),
+            other => write!(f, "{other}"),
+        }
+    }
+}
+
+/// Text by its length.
+struct Len<'a>(&'a str);
+
+impl fmt::Debug for Len<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} chars>", self.0.chars().count())
+    }
+}
+
+impl fmt::Debug for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Command::Connect { epoch, connection_id } => {
+                f.debug_struct("Connect").field("epoch", epoch).field("connection_id", connection_id).finish()
+            }
+            Command::Call { tag, method, params } => f
+                .debug_struct("Call")
+                .field("tag", tag)
+                .field("method", method)
+                .field("params", &Shape(params))
+                .finish(),
+            Command::Watch { session_id, cursor } => {
+                f.debug_struct("Watch").field("session_id", session_id).field("cursor", cursor).finish()
+            }
+            Command::Submit { input_id, params } => {
+                f.debug_struct("Submit").field("input_id", input_id).field("params", &Shape(params)).finish()
+            }
+            Command::RetryInput { input_id } => f.debug_struct("RetryInput").field("input_id", input_id).finish(),
+            Command::DiscardInput { input_id } => f.debug_struct("DiscardInput").field("input_id", input_id).finish(),
+            Command::Respond { request_id, result } => f
+                .debug_struct("Respond")
+                .field("request_id", request_id)
+                .field("result", &result.as_ref().map(Shape).map_err(|e| Len(e)))
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Event::ConnectionsLoaded { connections, last_used } => f
+                .debug_struct("ConnectionsLoaded")
+                .field("connections", connections)
+                .field("last_used", last_used)
+                .finish(),
+            Event::SelectConnection { connection_id } => {
+                f.debug_struct("SelectConnection").field("connection_id", connection_id).finish()
+            }
+            Event::Gateway { epoch, event } => {
+                f.debug_struct("Gateway").field("epoch", epoch).field("event", event).finish()
+            }
+            Event::Answered { tag, result } => f
+                .debug_struct("Answered")
+                .field("tag", tag)
+                .field("result", &result.as_ref().map(Shape).map_err(|e| (e.code, Len(&e.message))))
+                .finish(),
+            Event::OpenSession { session_id } => f.debug_struct("OpenSession").field("session_id", session_id).finish(),
+            Event::DraftChanged { session_id, text } => {
+                f.debug_struct("DraftChanged").field("session_id", session_id).field("text", &Len(text)).finish()
+            }
+            Event::Send { session_id, input_id } => {
+                f.debug_struct("Send").field("session_id", session_id).field("input_id", input_id).finish()
+            }
+            Event::RetryInput { input_id } => f.debug_struct("RetryInput").field("input_id", input_id).finish(),
+            Event::DiscardInput { input_id } => f.debug_struct("DiscardInput").field("input_id", input_id).finish(),
+            Event::AnswerApproval { session_id, prompt_id, choice } => f
+                .debug_struct("AnswerApproval")
+                .field("session_id", session_id)
+                .field("prompt_id", prompt_id)
+                .field("choice", choice)
+                .finish(),
+            Event::AnswerClarify { session_id, prompt_id, answer } => f
+                .debug_struct("AnswerClarify")
+                .field("session_id", session_id)
+                .field("prompt_id", prompt_id)
+                .field("answer", &Len(answer))
+                .finish(),
+            Event::AnswerRequest { request_id, value } => {
+                f.debug_struct("AnswerRequest").field("request_id", request_id).field("value", &Shape(value)).finish()
+            }
+            Event::DeclineRequest { request_id, reason } => {
+                f.debug_struct("DeclineRequest").field("request_id", request_id).field("reason", &Len(reason)).finish()
+            }
+        }
+    }
+}
+
+impl fmt::Debug for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let drafts: BTreeMap<&str, Len<'_>> = self.drafts.iter().map(|(k, v)| (k.as_str(), Len(v))).collect();
+        let open: Vec<(&str, usize, bool)> =
+            self.open.values().map(|o| (o.session_id.as_str(), o.transcript.rows.len(), o.running)).collect();
+        let requests: Vec<(&str, &str)> = self.requests.iter().map(|r| (r.id.as_str(), r.method.as_str())).collect();
+        f.debug_struct("State")
+            .field("active_connection", &self.active_connection)
+            .field("epoch", &self.epoch)
+            .field("status", &self.status)
+            .field("sessions", &self.sessions.rows.len())
+            .field("open (id, rows, running)", &open)
+            .field("active_session", &self.active_session)
+            .field("drafts", &drafts)
+            .field("inputs", &self.inputs)
+            .field("recovered", &self.recovered)
+            .field("requests", &requests)
+            .finish()
+    }
+}
+
+/// Apply `event`; the commands to carry out, in order.
+pub fn step(state: &mut State, event: Event) -> Vec<Command> {
+    let mut out = Vec::new();
+    match event {
+        Event::ConnectionsLoaded { connections, last_used } => {
+            state.connections = connections;
+            if !state.connected {
+                state.connected = true;
+                // Open what was used last, if it is still there and usable; else the local one.
+                let usable = |id: &String| state.connections.iter().any(|c| &c.id == id && c.unusable.is_none());
+                let pick = last_used.filter(usable).filter(|id| id != "local");
+                state.active_connection = pick.clone();
+                out.push(Command::Connect { epoch: state.epoch, connection_id: pick });
+            }
+        }
+        Event::SelectConnection { connection_id } => {
+            if connection_id != state.active_connection || !state.connected {
+                // Another gateway: nothing of this one carries over, and its late answers are
+                // recognised by their epoch.
+                *state = State {
+                    connections: std::mem::take(&mut state.connections),
+                    active_connection: connection_id.clone(),
+                    connected: true,
+                    drafts: std::mem::take(&mut state.drafts),
+                    epoch: state.epoch + 1,
+                    ..State::default()
+                };
+                out.push(Command::Connect { epoch: state.epoch, connection_id });
+            }
+        }
+        Event::Gateway { epoch, event } => {
+            if epoch == state.epoch {
+                gateway(state, event, &mut out);
+            }
+        }
+        Event::Answered { tag, result } => {
+            if tag.epoch() == state.epoch {
+                answered(state, tag, result, &mut out);
+            }
+        }
+        Event::OpenSession { session_id } => {
+            state.active_session = Some(session_id.clone());
+            match state.open.get(&session_id) {
+                None => {
+                    let open = OpenSession { session_id: session_id.clone(), ..OpenSession::default() };
+                    state.open.insert(session_id.clone(), open);
+                    read_session(state, &session_id, &mut out);
+                }
+                // Opening it again tries the read that failed again.
+                Some(open) if open.read_error.is_some() && !open.reading => read_session(state, &session_id, &mut out),
+                Some(_) => {}
+            }
+        }
+        Event::DraftChanged { session_id, text } => {
+            state.drafts.insert(session_id, text);
+        }
+        Event::Send { session_id, input_id } => send(state, session_id, input_id, &mut out),
+        Event::RetryInput { input_id } => retry(state, input_id, &mut out),
+        Event::DiscardInput { input_id } => {
+            if matches!(queued_sending(state, &input_id), Some(Sending::NotSent(_))) {
+                // Never journaled: nothing to discard but the row.
+                take_back(state, &input_id, false);
+            } else {
+                out.push(Command::DiscardInput { input_id });
+            }
+        }
+        Event::AnswerApproval { session_id, prompt_id, choice } => {
+            answer_prompt(state, &session_id, &prompt_id, "approval.respond", json!({"choice": choice}), &mut out);
+        }
+        Event::AnswerClarify { session_id, prompt_id, answer } => {
+            answer_prompt(state, &session_id, &prompt_id, "clarify.respond", json!({"answer": answer}), &mut out);
+        }
+        Event::AnswerRequest { request_id, value } => respond(state, request_id, Ok(value), &mut out),
+        Event::DeclineRequest { request_id, reason } => respond(state, request_id, Err(reason), &mut out),
+    }
+    out
+}
+
+fn retry(state: &mut State, input_id: String, out: &mut Vec<Command>) {
+    if let Some(r) = state.recovered.iter_mut().find(|r| r.input_id == input_id) {
+        // Listed until the gateway admits it or it is discarded.
+        r.sending = Some(Sending::Journaling);
+        out.push(Command::RetryInput { input_id });
+        return;
+    }
+    let Some(session_id) = state.inputs.get(&input_id).cloned() else { return };
+    let Some(user) = queued_mut(state, &input_id) else { return };
+    let never_sent = matches!(user.sending, Some(Sending::NotSent(_)));
+    user.sending = Some(Sending::Journaling);
+    if never_sent {
+        // Not in the journal: send it as new, under the same id.
+        let params = json!({"session_id": session_id, "text": user.text});
+        out.push(Command::Submit { input_id, params });
+    } else {
+        out.push(Command::RetryInput { input_id });
+    }
+}
+
+fn queued_sending(state: &State, input_id: &str) -> Option<Sending> {
+    let session_id = state.inputs.get(input_id)?;
+    let open = state.open.get(session_id)?;
+    open.transcript.queued.iter().find(|u| u.input_id.as_deref() == Some(input_id))?.sending.clone()
+}
+
+fn respond(state: &mut State, request_id: String, result: Result<Value, String>, out: &mut Vec<Command>) {
+    if let Some(i) = state.requests.iter().position(|r| r.id == request_id) {
+        state.requests.remove(i);
+        out.push(Command::Respond { request_id, result });
+    }
+}
+
+fn list_sessions(state: &mut State, out: &mut Vec<Command>) {
+    if state.sessions.loading {
+        // One read at a time: a change meanwhile is read once the answer is in.
+        state.sessions.dirty = true;
+        return;
+    }
+    state.sessions.generation += 1;
+    state.sessions.loading = true;
+    let tag = Tag::ListSessions { epoch: state.epoch, generation: state.sessions.generation };
+    out.push(Command::Call { tag, method: "session.list", params: json!({}) });
+}
+
+fn read_session(state: &mut State, session_id: &str, out: &mut Vec<Command>) {
+    let epoch = state.epoch;
+    let Some(open) = state.open.get_mut(session_id) else { return };
+    open.generation += 1;
+    open.reading = true;
+    open.since_read.clear();
+    let tag = Tag::ReadSession { epoch, session_id: session_id.to_owned(), generation: open.generation };
+    let params = json!({"session_id": session_id, "source": "gui"});
+    out.push(Command::Call { tag, method: "session.resume", params });
+}
+
+fn gateway(state: &mut State, event: GatewayEvent, out: &mut Vec<Command>) {
+    match event {
+        GatewayEvent::Status(status) => {
+            let ready = status == Status::Ready && state.status.as_ref() != Some(&Status::Ready);
+            state.status = Some(status);
+            if ready {
+                list_sessions(state, out);
+                // Sessions opened before the gateway came up are read now (watched ones the
+                // gateway re-subscribes by itself).
+                let unread: Vec<String> = state
+                    .open
+                    .values()
+                    .filter(|o| o.revision.is_none() || o.read_error.is_some())
+                    .map(|o| o.session_id.clone())
+                    .collect();
+                for session_id in unread {
+                    read_session(state, &session_id, out);
+                }
+            }
+        }
+        GatewayEvent::Event { frame, .. } => live(state, frame, out),
+        GatewayEvent::ReplayGap { session_id, .. } => {
+            // The gateway re-subscribes the session and its snapshot (`Resumed`) clears this.
+            if let Some(open) = state.open.get_mut(&session_id) {
+                open.stale = true;
+                open.version += 1;
+            }
+        }
+        GatewayEvent::Resumed { session_id, snapshot } => {
+            let Some(open) = state.open.get_mut(&session_id) else { return };
+            adopt_snapshot(open, &snapshot);
+            let unread = open.stale && !open.reading;
+            settle_requests(state, &session_id, &snapshot);
+            prune_inputs(state, &session_id);
+            // A snapshot without the transcript (`omit_messages`) leaves what was lost unread.
+            if unread {
+                read_session(state, &session_id, out);
+            }
+        }
+        GatewayEvent::ResumeFailed { session_id, .. } => {
+            if state.open.get(&session_id).is_some_and(|o| o.stale && !o.reading) {
+                read_session(state, &session_id, out);
+            }
+        }
+        GatewayEvent::SessionGone { session_id } => {
+            state.open.remove(&session_id);
+            if state.active_session.as_deref() == Some(&session_id) {
+                state.active_session = None;
+            }
+            state.sessions.rows.retain(|r| r.session_id != session_id);
+            state.requests.retain(|r| r.session_id.as_deref() != Some(session_id.as_str()));
+        }
+        GatewayEvent::ServerRequest { id, method, params, .. } => {
+            if !state.requests.iter().any(|r| r.id == id) {
+                let session_id = params.get("session_id").and_then(Value::as_str).map(str::to_owned);
+                state.requests.push(Request { id, method, params, session_id });
+            }
+        }
+        GatewayEvent::Submission(event) => submission(state, event),
+        _ => {}
+    }
+}
+
+/// The server requests the gateway still waits on for this session (a snapshot's
+/// `open_requests`): the others are over.
+fn settle_requests(state: &mut State, session_id: &str, snapshot: &Value) {
+    if let Some(open_requests) = snapshot.get("open_requests").and_then(Value::as_array) {
+        let waiting: Vec<&str> = open_requests.iter().filter_map(|r| r.get("id")?.as_str()).collect();
+        state.requests.retain(|r| r.session_id.as_deref() != Some(session_id) || waiting.contains(&r.id.as_str()));
+    }
+}
+
+/// This client's inputs of `session_id` that its transcript no longer shows queued are settled.
+fn prune_inputs(state: &mut State, session_id: &str) {
+    let Some(open) = state.open.get(session_id) else { return };
+    let queued: Vec<&str> = open.transcript.queued.iter().filter_map(|u| u.input_id.as_deref()).collect();
+    state.inputs.retain(|id, s| s != session_id || queued.contains(&id.as_str()));
+}
+
+/// A live event: the session's transcript and state, or the connection's own events.
+fn live(state: &mut State, frame: EventFrame, out: &mut Vec<Command>) {
+    match frame.kind.as_str() {
+        "sessions.changed" => return list_sessions(state, out),
+        // A server request timed out or was withdrawn (interrupt, close): its card goes.
+        "request.cancel" => {
+            if let Some(id) = frame.payload.get("id").and_then(Value::as_str) {
+                state.requests.retain(|r| r.id != id);
+            }
+            return;
+        }
+        _ => {}
+    }
+    let Some(session_id) = frame.session_id.clone().filter(|s| !s.is_empty()) else { return };
+    let Some(open) = state.open.get_mut(&session_id) else { return };
+    open.version += 1;
+    if open.reading {
+        open.since_read.push(frame.clone());
+    }
+    let payload = &frame.payload;
+    let mut reread = false;
+    let mut ended = false;
+    match frame.kind.as_str() {
+        "session.info" => {
+            merge(&mut open.info, payload);
+            if let Some(revision) = payload.get("revision").and_then(Value::as_i64) {
+                open.revision = open.revision.max(Some(revision));
+            }
+            // An earlier execution's report says nothing about the turn running now.
+            let generation = payload.get("execution_generation").and_then(Value::as_i64).or(frame.execution_generation);
+            let live_generation = open.transcript.live.as_ref().and_then(|l| l.execution_generation);
+            let older = matches!((generation, live_generation), (Some(g), Some(l)) if g < l);
+            if let Some(running) = payload.get("running").and_then(Value::as_bool)
+                && !older
+            {
+                open.running = running;
+                // Not running is the turn's last word: a turn that ended without its completion
+                // is over, and read again for what this client never saw.
+                if !running && open.transcript.settle() {
+                    ended = true;
+                    reread = true;
+                }
+            }
+        }
+        "session.updated" => {
+            let revision = payload.get("revision").and_then(Value::as_i64);
+            // An update older than what this client already has changes nothing.
+            if revision.is_none() || revision >= open.revision {
+                open.revision = revision.or(open.revision);
+                if let Some(title) = payload.get("title") {
+                    open.info.insert("title".into(), title.clone());
+                    if let (Some(row), Some(title)) =
+                        (state.sessions.rows.iter_mut().find(|r| r.session_id == session_id), title.as_str())
+                    {
+                        row.title = title.to_owned();
+                    }
+                }
+            }
+        }
+        "session.usage" => open.usage = payload.clone(),
+        "todo.updated" => open.todos = payload.get("todos").cloned().unwrap_or(Value::Null),
+        "approval.request" | "clarify.request" => {
+            let Some(prompt_id) = payload.get("prompt_id").and_then(Value::as_str) else { return };
+            let generation = payload.get("execution_generation").and_then(Value::as_i64).or(frame.execution_generation);
+            match open.prompts.iter_mut().find(|p| p.prompt_id == prompt_id) {
+                // A re-delivery (replay) keeps what this client already did with it.
+                Some(existing) => existing.payload = payload.clone(),
+                None => open.prompts.push(Prompt {
+                    prompt_id: prompt_id.to_owned(),
+                    kind: frame.kind.trim_end_matches(".request").to_owned(),
+                    execution_generation: generation,
+                    payload: payload.clone(),
+                    answered: false,
+                }),
+            }
+        }
+        "approval.settled" | "clarify.settled" => {
+            if let Some(prompt_id) = payload.get("prompt_id").and_then(Value::as_str) {
+                open.prompts.retain(|p| p.prompt_id != prompt_id);
+            }
+        }
+        "message.start" => {
+            let pending = open.info.get("pending").and_then(Value::as_array).cloned().unwrap_or_default();
+            let admission = frame.admission_id.as_deref();
+            open.transcript.start(admission, payload, frame.execution_generation, &pending);
+            open.running = true;
+        }
+        // An admission-only completion (the owner's epoch and a queued row's admission, no
+        // execution): that prompt was withdrawn before it ran. It is no turn's end.
+        "message.complete"
+            if frame.authority_epoch.is_some()
+                && frame.execution_generation.is_none()
+                && frame.admission_id.is_some() =>
+        {
+            open.transcript.cancel_queued(frame.admission_id.as_deref().unwrap_or_default());
+        }
+        kind => ended = open.transcript.apply(kind, payload, frame.admission_id.as_deref()),
+    }
+    if ended {
+        // The turn ended: nothing it asked can still be answered.
+        open.prompts.clear();
+        state.requests.retain(|r| r.session_id.as_deref() != Some(session_id.as_str()));
+    }
+    if matches!(frame.kind.as_str(), "message.start" | "message.complete") {
+        // This client's input that just started is in the transcript now; one cancelled before
+        // it ran is not waiting any more.
+        prune_inputs(state, &session_id);
+    }
+    if reread {
+        read_session(state, &session_id, out);
+    }
+}
+
+fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &mut Vec<Command>) {
+    match tag {
+        Tag::ListSessions { generation, .. } => {
+            if generation != state.sessions.generation {
+                return; // an older ask
+            }
+            state.sessions.loading = false;
+            match result {
+                Ok(answer) => {
+                    let read = hermes_wire::rows::<CanonicalSessionListRow>(&answer, "/sessions");
+                    state.sessions.rows = read.rows;
+                    state.sessions.rejected =
+                        read.rejected.into_iter().map(|(i, _, why)| format!("row {i}: {why}")).collect();
+                    state.sessions.error = None;
+                }
+                Err(e) => state.sessions.error = Some(e.message),
+            }
+            if std::mem::take(&mut state.sessions.dirty) {
+                list_sessions(state, out);
+            }
+        }
+        Tag::ReadSession { session_id, generation, .. } => {
+            let Some(open) = state.open.get_mut(&session_id) else { return };
+            if generation != open.generation {
+                return;
+            }
+            open.version += 1;
+            open.reading = false;
+            let since = std::mem::take(&mut open.since_read);
+            match result {
+                Ok(snapshot) => {
+                    adopt_snapshot(open, &snapshot);
+                    open.read_error = None;
+                    let seq = snapshot.get("last_sequence").and_then(Value::as_u64);
+                    let epoch = snapshot.get("replay_epoch").and_then(Value::as_str).map(str::to_owned);
+                    settle_requests(state, &session_id, &snapshot);
+                    prune_inputs(state, &session_id);
+                    // The snapshot was taken before the events numbered after it: those this
+                    // client already applied are applied again on top of it.
+                    if let Some(last) = seq {
+                        for frame in since {
+                            let newer = frame.seq.is_some_and(|s| s > last)
+                                && (epoch.is_none() || frame.replay_epoch.is_none() || frame.replay_epoch == epoch);
+                            if newer {
+                                live(state, frame, out);
+                            }
+                        }
+                    }
+                    let cursor = seq.zip(epoch);
+                    out.push(Command::Watch { session_id, cursor });
+                }
+                Err(e) => open.read_error = Some(e.message),
+            }
+        }
+        Tag::AnswerPrompt { session_id, prompt_id, .. } => {
+            // A refused answer leaves the prompt open to answer again.
+            if result.is_err()
+                && let Some(p) = state
+                    .open
+                    .get_mut(&session_id)
+                    .and_then(|o| o.prompts.iter_mut().find(|p| p.prompt_id == prompt_id))
+            {
+                p.answered = false;
+            }
+        }
+    }
+}
+
+/// Take a snapshot (`session.resume`/`session.create`): its transcript when it carries messages
+/// (keeping the live turn and this client's queued inputs), its info, revision, queue, prompts.
+fn adopt_snapshot(open: &mut OpenSession, snapshot: &Value) {
+    let running = snapshot.get("running").and_then(Value::as_bool);
+    if let Some(messages) = snapshot.get("messages").and_then(Value::as_array) {
+        let started = snapshot
+            .get("pending")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|p| p.get("status").and_then(Value::as_str) == Some("started"))
+            .and_then(|p| p.get("admission_id")?.as_str());
+        open.transcript.adopt(messages, running == Some(true), started);
+        open.stale = false;
+    }
+    if let Some(info) = snapshot.get("info") {
+        merge(&mut open.info, info);
+    }
+    if let Some(pending) = snapshot.get("pending") {
+        open.info.insert("pending".into(), pending.clone());
+    }
+    if let Some(revision) = snapshot.get("revision").and_then(Value::as_i64) {
+        open.revision = open.revision.max(Some(revision));
+    }
+    if let Some(running) = running {
+        open.running = running;
+    }
+    if let Some(todos) = snapshot.get("todo_state").and_then(|t| t.get("todos")) {
+        open.todos = todos.clone();
+    }
+    if let Some(prompts) = snapshot.get("prompts").and_then(Value::as_array) {
+        let previous = std::mem::take(&mut open.prompts);
+        open.prompts = prompts
+            .iter()
+            .filter_map(|p| {
+                let prompt_id = p.get("prompt_id")?.as_str()?.to_owned();
+                // What this client already did with it stays.
+                let answered = previous.iter().any(|q| q.prompt_id == prompt_id && q.answered);
+                Some(Prompt {
+                    prompt_id,
+                    kind: p.get("kind").and_then(Value::as_str).unwrap_or("approval").to_owned(),
+                    execution_generation: p.get("execution_generation").and_then(Value::as_i64),
+                    payload: p.clone(),
+                    answered,
+                })
+            })
+            .collect();
+    }
+}
+
+fn send(state: &mut State, session_id: String, input_id: String, out: &mut Vec<Command>) {
+    let text = state.drafts.get(&session_id).map(|t| t.trim().to_owned()).unwrap_or_default();
+    if text.is_empty() || state.inputs.contains_key(&input_id) {
+        return;
+    }
+    let Some(open) = state.open.get_mut(&session_id) else { return };
+    state.drafts.remove(&session_id);
+    state.inputs.insert(input_id.clone(), session_id.clone());
+    open.version += 1;
+    open.transcript.queue(UserEntry {
+        text: text.clone(),
+        input_id: Some(input_id.clone()),
+        admission_id: None,
+        sending: Some(Sending::Journaling),
+    });
+    out.push(Command::Submit { input_id, params: json!({"session_id": session_id, "text": text}) });
+}
+
+/// This client's queued input `input_id`.
+fn queued_mut<'a>(state: &'a mut State, input_id: &str) -> Option<&'a mut UserEntry> {
+    let session_id = state.inputs.get(input_id)?;
+    let open = state.open.get_mut(session_id)?;
+    open.version += 1;
+    open.transcript.queued_mut(input_id)
+}
+
+/// What became of an input: on its queued row, or on its recovered entry.
+fn set_sending(state: &mut State, input_id: &str, sending: Sending) {
+    if let Some(r) = state.recovered.iter_mut().find(|r| r.input_id == input_id) {
+        r.sending = Some(sending);
+    } else if let Some(user) = queued_mut(state, input_id) {
+        user.sending = Some(sending);
+    }
+}
+
+/// Take a queued input out; `restore_draft`: never sent, so its text goes back to the draft
+/// (when the draft is empty).
+fn take_back(state: &mut State, input_id: &str, restore_draft: bool) {
+    let Some(session_id) = state.inputs.remove(input_id) else { return };
+    let Some(open) = state.open.get_mut(&session_id) else { return };
+    open.version += 1;
+    if let Some(user) = open.transcript.unqueue(input_id)
+        && restore_draft
+        && state.drafts.get(&session_id).is_none_or(|d| d.trim().is_empty())
+    {
+        state.drafts.insert(session_id, user.text);
+    }
+}
+
+/// Nothing was journaled or sent: the text is the user's again. Into the draft when that is
+/// empty; otherwise (the user typed something new) it stays queued as not sent, to send again or
+/// drop, so neither text is lost.
+fn not_sent(state: &mut State, input_id: &str, reason: String) {
+    let Some(session_id) = state.inputs.get(input_id) else { return };
+    if state.drafts.get(session_id).is_none_or(|d| d.trim().is_empty()) {
+        take_back(state, input_id, true);
+    } else {
+        set_sending(state, input_id, Sending::NotSent(reason));
+    }
+}
+
+fn submission(state: &mut State, event: SubmissionEvent) {
+    match event {
+        SubmissionEvent::Loaded { input_ids, unreadable } => {
+            for input_id in input_ids {
+                if !state.recovered.iter().any(|r| r.input_id == input_id) {
+                    state.recovered.push(Recovered { input_id, sending: None });
+                }
+            }
+            for key in unreadable {
+                if !state.unreadable.contains(&key) {
+                    state.unreadable.push(key);
+                }
+            }
+        }
+        SubmissionEvent::LoadFailed { .. } | SubmissionEvent::StoreFailed { .. } => {}
+        SubmissionEvent::NotSent { input_id, reason } => not_sent(state, &input_id, reason),
+        SubmissionEvent::Deferred { input_id, reason } => set_sending(state, &input_id, Sending::Deferred(reason)),
+        SubmissionEvent::Admitted { input_id, admission_id, status, .. } => {
+            state.recovered.retain(|r| r.input_id != input_id);
+            if let Some(user) = queued_mut(state, &input_id) {
+                user.admission_id = admission_id;
+                user.sending = Some(Sending::Admitted { status });
+            }
+        }
+        SubmissionEvent::Refused { input_id, reason } => set_sending(state, &input_id, Sending::Refused(reason)),
+        SubmissionEvent::Uncertain { input_id, reason } => set_sending(state, &input_id, Sending::Uncertain(reason)),
+        SubmissionEvent::Discarded { input_id } => {
+            state.recovered.retain(|r| r.input_id != input_id);
+            state.unreadable.retain(|k| k != &input_id);
+            take_back(state, &input_id, false);
+        }
+    }
+}
+
+fn answer_prompt(
+    state: &mut State,
+    session_id: &str,
+    prompt_id: &str,
+    method: &'static str,
+    answer: Value,
+    out: &mut Vec<Command>,
+) {
+    let epoch = state.epoch;
+    let Some(prompt) = state
+        .open
+        .get_mut(session_id)
+        .and_then(|o| o.prompts.iter_mut().find(|p| p.prompt_id == prompt_id && !p.answered))
+    else {
+        return;
+    };
+    prompt.answered = true;
+    let mut params = Map::new();
+    params.insert("session_id".into(), json!(session_id));
+    params.insert("prompt_id".into(), json!(prompt_id));
+    merge(&mut params, &answer);
+    if let Some(generation) = prompt.execution_generation {
+        params.insert("execution_generation".into(), json!(generation));
+    }
+    let tag = Tag::AnswerPrompt { epoch, session_id: session_id.to_owned(), prompt_id: prompt_id.to_owned() };
+    out.push(Command::Call { tag, method, params: Value::Object(params) });
+}
+
+#[cfg(test)]
+mod tests;

@@ -1408,6 +1408,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermes-model"
+version = "0.0.0"
+dependencies = [
+ "hermes-gateway",
+ "hermes-platform",
+ "hermes-wire",
+ "serde_json",
+]
+
+[[package]]
 name = "hermes-native"
 version = "0.0.0"
 dependencies = [

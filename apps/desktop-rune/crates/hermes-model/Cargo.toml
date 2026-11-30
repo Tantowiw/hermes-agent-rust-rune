@@ -1,0 +1,19 @@
+[package]
+name = "hermes-model"
+description = "The desktop app's state as a pure state machine: connections, sessions, transcripts, the composer, journaled inputs and the prompts that wait for the user."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hermes-gateway.workspace = true
+hermes-wire.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+hermes-platform.workspace = true
+
+[lints]
+workspace = true

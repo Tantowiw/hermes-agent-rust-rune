@@ -1129,3 +1129,43 @@ fn debug_output_hides_an_errors_data_and_the_channels_own_events() {
     let printed = format!("{out:?}");
     assert!(!printed.contains("rahasia-delta-222") && printed.contains("message.delta"), "{printed}");
 }
+
+#[test]
+fn a_restarted_numbering_re_subscribes_the_session_for_its_snapshot() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    let first = h.sent_method("session.resume").expect("subscribed on ready");
+    h.answer(conn, &first, json!({"session_id": "s", "last_sequence": 6, "replay_epoch": "e1"}));
+    h.event(conn, "s", 7, "e1");
+    h.drain_effects();
+    h.drain_events();
+    // The backend restarted: the same session numbers from 1 under a new epoch.
+    h.event(conn, "s", 1, "e2");
+    assert!(h.gaps() >= 1, "the gap is reported");
+    let resume = h.sent_method("session.resume").expect("a fresh subscription");
+    assert!(resume["params"].get("omit_messages").is_none(), "with the transcript, to re-read");
+    h.drain_effects();
+    h.event(conn, "s", 2, "e2");
+    assert!(h.sent_method("session.resume").is_none(), "once");
+}
+
+#[test]
+fn a_restart_during_a_caught_up_re_subscription_still_asks_for_the_transcript() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    let first = h.sent_method("session.resume").expect("subscribed on ready");
+    h.answer(conn, &first, json!({"session_id": "s", "last_sequence": 3, "replay_epoch": "e1"}));
+    h.drain_effects();
+    let conn2 = h.reconnect(conn);
+    let since = h.sent_method("session.events.since").expect("replay request");
+    h.answer(conn2, &since, replay_answer(Vec::new(), "e1"));
+    let caught_up = h.sent_method("session.resume").expect("re-subscribed");
+    assert_eq!(caught_up["params"]["omit_messages"], json!(true));
+    h.drain_effects();
+    // Before that answers, the backend restarts: the caught-up snapshot will carry no transcript.
+    h.event(conn2, "s", 1, "e2");
+    let full = h.sent_method("session.resume").expect("a full re-subscription");
+    assert!(full["params"].get("omit_messages").is_none());
+}

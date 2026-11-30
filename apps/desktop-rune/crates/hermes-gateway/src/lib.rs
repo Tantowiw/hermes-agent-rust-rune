@@ -1576,6 +1576,19 @@ impl Gateway {
                 parked.push(frame);
                 return;
             }
+            // The session's numbering restarted (the backend restarted): `dispatch` reports the
+            // gap; re-subscribe for the full snapshot, as after any other gap. (Even with a resume
+            // in flight: that one may be a caught-up one, without the transcript.)
+            let restarted = frame.seq.is_some()
+                && self.watched.get(&session_id).and_then(|w| w.cursor.as_ref()).is_some_and(
+                    |c| matches!((&c.epoch, &frame.replay_epoch), (Some(known), Some(now)) if known != now),
+                );
+            self.dispatch(frame, false, out);
+            if restarted {
+                self.resuming.insert(session_id.clone());
+                self.resume(now, session_id, false, out);
+            }
+            return;
         }
         self.dispatch(frame, false, out);
     }

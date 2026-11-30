@@ -30,6 +30,7 @@ serde_json = "1"
 
 hermes-platform = { path = "crates/hermes-platform" }
 hermes-gateway = { path = "crates/hermes-gateway" }
+hermes-model = { path = "crates/hermes-model" }
 hermes-native = { path = "platform/native" }
 hermes-wire = { path = "crates/hermes-wire" }
 hermes-proto = { path = "crates/hermes-proto" }
