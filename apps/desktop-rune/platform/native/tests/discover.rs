@@ -5,7 +5,7 @@
 mod common;
 
 use hermes_native::{Driver, HermesCommand};
-use hermes_platform::{DiscoverFailure, Effect, Input, OpId};
+use hermes_platform::{DiscoverFailure, Effect, Input, OpId, TicketFailure, TicketPurpose, TicketRequest, TicketScope};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -16,7 +16,9 @@ use tokio::sync::mpsc;
 /// `instance`, `sha` (the owner's code), `client` (this CLI's code), and the flags `paused`
 /// (the CLI's update fence), `old_runtime` (rejects `--detach`), `pinned` (a restart does not
 /// move the owner), `slow_restart` (the restart takes a while), `restart_wait` (while restarting,
-/// the old owner hands out its endpoint in its after-turn wait). Every call is logged to `log`.
+/// the old owner hands out its endpoint in its after-turn wait), `slow_attach` (seconds `attach`
+/// takes), `tickets_die` (`tickets --serve` exits after that many tickets). Every call is logged
+/// to `log`.
 const FAKE: &str = r#"
 import json, os, sys, time
 state = os.environ["FAKE_STATE"]
@@ -44,6 +46,8 @@ if args == ["--version"]:
     print("Hermes Agent v0.0.0-fake")
     sys.exit(0)
 if args[:2] == ["gateway", "attach"]:
+    if read("slow_attach"):
+        time.sleep(float(read("slow_attach")))
     if read("paused"):
         print(json.dumps({"state": "draining", "reason_code": "update_paused", "endpoint": None,
                           "message": "gateway draining: update_paused"}))
@@ -78,6 +82,8 @@ if args[:3] == ["gateway", "tickets", "--serve"]:
     for n, line in enumerate(sys.stdin, 1):
         req = json.loads(line)
         print(json.dumps({"id": req["id"], "ok": True, "ticket": "tk-%d" % n}), flush=True)
+        if read("tickets_die") and n >= int(read("tickets_die")):
+            sys.exit(1)
     sys.exit(0)
 sys.stderr.write("fake hermes: unexpected %r\n" % args)
 sys.exit(9)
@@ -402,4 +408,38 @@ async fn a_profile_home_is_gated_by_its_roots_marker() {
     updater.kill().expect("kill");
     updater.wait().expect("reap");
     assert!(matches!(answer, Input::DiscoverFailed { failure: DiscoverFailure::UpdateInProgress, .. }), "{answer:?}");
+}
+
+async fn mint(driver: &mut Driver, rx: &mut mpsc::UnboundedReceiver<Input>, op: u64) -> Input {
+    let ticket = TicketRequest { purpose: TicketPurpose::NativeHttp, scope: TicketScope::Launch };
+    driver.execute(Effect::MintTicket { op: OpId(op), ticket });
+    tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.expect("mint answered").expect("input")
+}
+
+#[tokio::test]
+async fn every_discovery_that_says_discovered_leaves_a_working_ticket_channel() {
+    let fake = Fake::new("overlap");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut driver = Driver::new(tx).with_discovery(fake.command());
+    instance(&discover(&mut driver, &mut rx, 1).await);
+    // The channel breaks: the next mint poisons it.
+    fake.set("tickets_die", "1");
+    assert!(matches!(mint(&mut driver, &mut rx, 10).await, Input::TicketMinted { .. }));
+    let broken = mint(&mut driver, &mut rx, 11).await;
+    assert!(matches!(broken, Input::TicketFailed { failure: TicketFailure::Unavailable, .. }), "{broken:?}");
+    std::fs::remove_file(fake.state.join("tickets_die")).expect("clear flag");
+
+    // Two discoveries overlap; the older one (op 2) answers first.
+    fake.set("slow_attach", "1.5");
+    driver.execute(Effect::Discover { op: OpId(3), start: false });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::remove_file(fake.state.join("slow_attach")).expect("clear flag");
+    driver.execute(Effect::Discover { op: OpId(2), start: false });
+    let first = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.expect("answer").expect("input");
+    assert!(matches!(first, Input::Discovered { op: OpId(2), .. }), "{first:?}");
+    let minted = mint(&mut driver, &mut rx, 12).await;
+    assert!(matches!(minted, Input::TicketMinted { .. }), "the older discovery's channel serves: {minted:?}");
+    let second = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.expect("answer").expect("input");
+    assert!(matches!(second, Input::Discovered { op: OpId(3), .. }), "{second:?}");
+    assert!(matches!(mint(&mut driver, &mut rx, 13).await, Input::TicketMinted { .. }));
 }

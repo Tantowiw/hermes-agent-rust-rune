@@ -5,7 +5,7 @@
 //! (the contract says the same for a `ticket_unavailable` reply: close, attach again, reopen).
 
 use crate::attach::{Endpoint, HermesCommand};
-use hermes_platform::{Sensitive, TicketPurpose};
+use hermes_platform::{Sensitive, TicketFailure, TicketPurpose};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::process::Stdio;
@@ -27,6 +27,17 @@ pub struct TicketError {
     /// `io` when the channel itself failed and `timeout` when it did not answer.
     pub code: String,
     pub message: String,
+}
+
+impl TicketError {
+    /// What the core should make of it.
+    pub fn failure(&self) -> TicketFailure {
+        match self.code.as_str() {
+            "invalid_request" | "unsupported_purpose" | "unknown_profile" => TicketFailure::Refused,
+            "profile_not_served" => TicketFailure::ProfileNotServed,
+            _ => TicketFailure::Unavailable,
+        }
+    }
 }
 
 impl std::fmt::Display for TicketError {

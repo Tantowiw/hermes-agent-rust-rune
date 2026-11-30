@@ -121,7 +121,12 @@ impl Harness {
 
     fn open_socket(&mut self) -> ConnId {
         let (op, _) = self.discover_op();
-        self.feed(Input::Discovered { op, url: "ws://127.0.0.1:1/api/ws".into(), instance_id: "i".into() });
+        self.feed(Input::Discovered {
+            op,
+            url: "ws://127.0.0.1:1/api/ws".into(),
+            api_origin: "http://127.0.0.1:1".into(),
+            instance_id: "i".into(),
+        });
         let op = self.mint_op();
         self.feed(Input::TicketMinted { op, ticket: Sensitive("tk".into()) });
         let conn = self.conn();
@@ -264,7 +269,7 @@ fn a_socket_refused_before_opening_backs_off() {
     let mut h = Harness::new();
     h.start();
     let (op, _) = h.discover_op();
-    h.feed(Input::Discovered { op, url: "ws://x".into(), instance_id: "i".into() });
+    h.feed(Input::Discovered { op, url: "ws://x".into(), api_origin: "http://x".into(), instance_id: "i".into() });
     let op = h.mint_op();
     h.feed(Input::TicketMinted { op, ticket: Sensitive("tk".into()) });
     let conn = h.conn();
@@ -295,10 +300,15 @@ fn calls_fail_fast_when_not_ready_and_route_answers_when_ready() {
 fn stale_inputs_from_an_old_discovery_or_ticket_are_ignored() {
     let mut h = Harness::new();
     h.start();
-    h.feed(Input::Discovered { op: OpId(999), url: "ws://x".into(), instance_id: "old".into() });
+    h.feed(Input::Discovered {
+        op: OpId(999),
+        url: "ws://x".into(),
+        api_origin: "http://x".into(),
+        instance_id: "old".into(),
+    });
     assert_eq!(*h.gw.status(), Status::Discovering);
     let (op, _) = h.discover_op();
-    h.feed(Input::Discovered { op, url: "ws://x".into(), instance_id: "i".into() });
+    h.feed(Input::Discovered { op, url: "ws://x".into(), api_origin: "http://x".into(), instance_id: "i".into() });
     assert_eq!(*h.gw.status(), Status::Minting);
     // A ticket from an older mint, while minting.
     h.feed(Input::TicketMinted { op: OpId(998), ticket: Sensitive("old".into()) });
@@ -485,9 +495,13 @@ fn a_host_that_cannot_mint_the_socket_ticket_fails_instead_of_looping() {
     let mut h = Harness::new();
     h.start();
     let (op, _) = h.discover_op();
-    h.feed(Input::Discovered { op, url: "ws://x".into(), instance_id: "i".into() });
+    h.feed(Input::Discovered { op, url: "ws://x".into(), api_origin: "http://x".into(), instance_id: "i".into() });
     let op = h.mint_op();
-    h.feed(Input::TicketFailed { op, reason: "unsupported_purpose: interactive".into() });
+    h.feed(Input::TicketFailed {
+        op,
+        reason: "unsupported_purpose: interactive".into(),
+        failure: hermes_platform::TicketFailure::Refused,
+    });
     assert!(matches!(h.gw.status(), Status::Failed { .. }));
 }
 

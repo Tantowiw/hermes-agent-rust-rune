@@ -9,8 +9,9 @@
 //! Keeping async out of the core sidesteps the `Send` / `!Send` split between tokio and
 //! `web_sys`, and makes every protocol rule testable with plain values and a fake clock.
 //!
-//! Fase 0 defines the WebSocket, timer and ticket effects the gateway channel needs. HTTP,
-//! shared stores, secrets, audio and PTY effects join as their phases start (plan §2.4).
+//! Fase 0 defined the WebSocket, timer and ticket effects the gateway channel needs; Fase 1 adds
+//! HTTP ([`http`]). Shared stores, secrets, audio and PTY effects join as their phases start
+//! (plan §2.4).
 //!
 //! # Ids
 //!
@@ -20,6 +21,10 @@
 //! cancelled or re-armed; owners must ignore fires for timers they no longer hold.
 
 use std::fmt;
+
+pub mod http;
+
+pub use http::{HttpFailure, HttpMethod, HttpRequest, HttpResponse};
 
 /// Time in milliseconds, supplied by the driver with every input.
 ///
@@ -73,7 +78,7 @@ impl TimerId {
     }
 }
 
-/// One asynchronous operation the core asked a driver for (a ticket mint, later an HTTP
+/// One asynchronous operation the core asked a driver for (a discovery, a ticket mint, an HTTP
 /// request). Not a JSON-RPC request id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpId(pub u64);
@@ -131,7 +136,9 @@ impl TicketPurpose {
 /// Which profiles a ticket opens.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TicketScope {
-    /// One profile, as `hermes gateway attach` mints.
+    /// The profile the ticket issuer runs in (`tickets --serve` asked without a `profile`).
+    Launch,
+    /// The named profile (as `GET /api/profiles` lists it; the root profile is `default`).
     Profile(String),
     /// Every profile the gateway serves; each frame then names its profile. Bot Mode needs this
     /// (minted by `hermes gateway tickets --serve`).
@@ -168,6 +175,9 @@ pub enum Effect {
     /// [`Input::Discovered`] or [`Input::DiscoverFailed`]; drivers also open their ticket channel
     /// here, since a ticket must come from the instance that was discovered.
     Discover { op: OpId, start: bool },
+    /// Send one HTTP request (see [`http`]). Answer with [`Input::HttpDone`] or
+    /// [`Input::HttpFailed`].
+    Http { op: OpId, request: HttpRequest },
 }
 
 /// Why discovery failed, as far as retrying is concerned.
@@ -182,6 +192,21 @@ pub enum DiscoverFailure {
     /// `update_paused` fence): nothing may start or restart a local gateway until it finishes.
     /// Look again soon, without backing off; the reason is the text to show while waiting.
     UpdateInProgress,
+}
+
+/// Why a ticket was not minted, as far as asking again is concerned (the error codes of
+/// `hermes gateway tickets --serve`, `gateway-ssh-clients.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TicketFailure {
+    /// The request itself is refused (`invalid_request`, `unsupported_purpose`,
+    /// `unknown_profile`): asking again will not help.
+    Refused,
+    /// The profile exists but the gateway does not serve it (`profile_not_served`); right after a
+    /// profile is created or renamed, it may shortly. The ticket channel is still good.
+    ProfileNotServed,
+    /// The ticket channel failed or has none, or the gateway behind it stopped or was replaced
+    /// (`ticket_unavailable`, a broken or silent channel): discover the gateway again.
+    Unavailable,
 }
 
 /// Something that happened, reported by the driver.
@@ -203,11 +228,16 @@ pub enum Input {
     /// A ticket was minted.
     TicketMinted { op: OpId, ticket: Sensitive<String> },
     /// A ticket could not be minted.
-    TicketFailed { op: OpId, reason: String },
-    /// The gateway was found: its WebSocket URL and the identity of the instance behind it.
-    Discovered { op: OpId, url: String, instance_id: String },
+    TicketFailed { op: OpId, reason: String, failure: TicketFailure },
+    /// The gateway was found: its WebSocket URL, the origin of its HTTP API, and the identity of
+    /// the instance behind it.
+    Discovered { op: OpId, url: String, api_origin: String, instance_id: String },
     /// No gateway could be found (or started).
     DiscoverFailed { op: OpId, reason: String, failure: DiscoverFailure },
+    /// An HTTP request got a response (any status).
+    HttpDone { op: OpId, response: HttpResponse },
+    /// An HTTP request got no response.
+    HttpFailed { op: OpId, failure: HttpFailure, message: String },
 }
 
 #[cfg(test)]

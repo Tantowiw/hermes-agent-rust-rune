@@ -13,7 +13,7 @@ use crate::update_gate::{HostFacts, read_marker, update_hold};
 use futures_util::{SinkExt, StreamExt};
 use hermes_gateway::update_marker::MarkerFile;
 use hermes_platform::{
-    ConnId, DiscoverFailure, Effect, Input, Millis, OpId, Sensitive, TicketPurpose, TicketScope, TimerId,
+    ConnId, DiscoverFailure, Effect, Input, Millis, OpId, Sensitive, TicketFailure, TicketPurpose, TicketScope, TimerId,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -116,6 +116,8 @@ pub struct Driver {
     /// The newest [`Effect::Discover`]; only its ticket channel may be installed, so a slow,
     /// older discovery cannot replace the channel of a newer one.
     newest_discover: Arc<AtomicU64>,
+    /// The HTTP client, built on the first [`Effect::Http`] (loading the system trust store).
+    http: Option<Result<reqwest::Client, String>>,
 }
 
 impl Driver {
@@ -128,6 +130,7 @@ impl Driver {
             tickets: Arc::new(Mutex::new(None)),
             local: None,
             newest_discover: Arc::new(AtomicU64::new(0)),
+            http: None,
         }
     }
 
@@ -206,15 +209,26 @@ impl Driver {
                 }
             }
             Effect::Discover { op, start } => self.discover(op, start),
+            Effect::Http { op, request } => {
+                // A client that failed to build (no trust store yet) is built again next time.
+                if !matches!(self.http, Some(Ok(_))) {
+                    self.http = Some(crate::http::client());
+                }
+                let client = self.http.clone().unwrap_or_else(|| Err("no HTTP client".into()));
+                let inputs = self.inputs.clone();
+                tokio::spawn(async move {
+                    let _ = inputs.send(crate::http::send(client, op, request).await);
+                });
+            }
             Effect::MintTicket { op, ticket } => {
                 let inputs = self.inputs.clone();
                 let profile = match &ticket.scope {
-                    TicketScope::Host => None,
+                    TicketScope::Host | TicketScope::Launch => None,
                     TicketScope::Profile(p) => Some(p.clone()),
                 };
                 if ticket.purpose == TicketPurpose::Interactive && profile.is_some() {
                     let reason = "invalid_request: an interactive ticket is host scope".to_owned();
-                    let _ = inputs.send(Input::TicketFailed { op, reason });
+                    let _ = inputs.send(Input::TicketFailed { op, reason, failure: TicketFailure::Refused });
                     return;
                 }
                 let server = self.tickets.clone();
@@ -222,14 +236,18 @@ impl Driver {
                 tokio::spawn(async move {
                     let mut slot = server.lock().await;
                     let minted = match slot.as_mut() {
-                        Some(server) => {
-                            server.mint(ticket.purpose, profile.as_deref()).await.map_err(|e| e.to_string())
-                        }
-                        None => Err("no ticket channel: discover the gateway first".to_owned()),
+                        Some(server) => server
+                            .mint(ticket.purpose, profile.as_deref())
+                            .await
+                            .map_err(|e| (e.to_string(), e.failure())),
+                        None => Err((
+                            "no ticket channel: discover the gateway first".to_owned(),
+                            TicketFailure::Unavailable,
+                        )),
                     };
                     let _ = inputs.send(match minted {
                         Ok(t) => Input::TicketMinted { op, ticket: t },
-                        Err(reason) => Input::TicketFailed { op, reason },
+                        Err((reason, failure)) => Input::TicketFailed { op, reason, failure },
                     });
                 });
             }
@@ -449,7 +467,7 @@ impl Discover<'_> {
             current.as_ref().is_some_and(|s| !s.is_poisoned() && s.endpoint.instance_id == endpoint.instance_id)
         };
         if reusable(&*self.slot.lock().await) {
-            return Input::Discovered { op, url, instance_id: endpoint.instance_id };
+            return Input::Discovered { op, url, api_origin: endpoint.api_origin, instance_id: endpoint.instance_id };
         }
         let server = match TicketServer::start(hermes).await {
             Ok(server) => server,
@@ -462,14 +480,22 @@ impl Discover<'_> {
             return self.failed("the gateway was replaced while attaching".into(), DiscoverFailure::Retryable);
         }
         let mut current = self.slot.lock().await;
-        // A newer discovery owns the slot now; the core ignores this op's answer anyway.
-        if self.newest.load(Ordering::SeqCst) != op.0 || reusable(&current) {
+        if reusable(&current) {
             drop(current);
             server.shutdown().await;
+        } else if self.newest.load(Ordering::SeqCst) != op.0 && current.as_ref().is_some_and(|s| !s.is_poisoned()) {
+            // A newer discovery installed a working channel (of another instance, or `reusable`
+            // would have said so): this older answer must not replace it. Nor may it say
+            // `Discovered`: its caller would mint from a channel for another gateway.
+            drop(current);
+            server.shutdown().await;
+            return self.failed("superseded by a newer discovery".into(), DiscoverFailure::Retryable);
         } else if let Some(previous) = current.replace(server) {
+            // No working channel at all (none yet, or poisoned): this one is better than nothing,
+            // older or not. Every concurrent discovery that says `Discovered` leaves one behind.
             tokio::spawn(previous.shutdown());
         }
-        Input::Discovered { op, url, instance_id: endpoint.instance_id }
+        Input::Discovered { op, url, api_origin: endpoint.api_origin, instance_id: endpoint.instance_id }
     }
 }
 

@@ -26,19 +26,28 @@
 //!   `session.replay_gap`) is reported as [`GatewayEvent::ReplayGap`]: re-read the session.
 //!   Requests carry the session's profile, since one host-scope socket serves every profile.
 //!
+//! - **REST**: [`Gateway::request`] calls the discovered gateway's HTTP API with a fresh one-use
+//!   ticket per attempt and the Electron transport's retry rule ([`rest`]). It works whenever a
+//!   gateway was discovered, including while the socket reconnects.
+//!
 //! The gateway expects the canonical session authority (`attach` checks `session-authority-v1`):
 //! frames without `replay_epoch` are deduplicated by `seq` only. Like the channel, it never
 //! performs IO: feed it [`Input`]s with the current time and execute the [`Effect`]s it returns.
 
 use hermes_platform::{
-    ConnId, DiscoverFailure, Effect, Input, Millis, OpId, Sensitive, TicketPurpose, TicketRequest, TicketScope, TimerId,
+    ConnId, DiscoverFailure, Effect, Input, Millis, OpId, Sensitive, TicketFailure, TicketPurpose, TicketRequest,
+    TicketScope, TimerId,
 };
 use hermes_proto::{Channel, ChannelConfig, Event, FailCause, GATEWAY_SUBPROTOCOL, RpcError, Timeout};
 use hermes_wire::EventFrame;
+use rest::{Rest, RestOutput};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 
+pub mod rest;
 pub mod update_marker;
+
+pub use rest::{RestError, RestId, RestRequest, RestResult};
 
 /// Tunables.
 #[derive(Clone, Debug)]
@@ -166,6 +175,11 @@ pub enum GatewayEvent {
         params: Value,
         replayed: bool,
     },
+    /// A [`Gateway::request`] ended.
+    Rest {
+        id: RestId,
+        result: RestResult,
+    },
 }
 
 /// Effects to execute plus events to deliver, in order.
@@ -179,6 +193,37 @@ pub struct Output {
 impl Output {
     fn absorb(&mut self, effects: Vec<Effect>) {
         self.effects.extend(effects);
+    }
+
+    fn absorb_rest(&mut self, rest: RestOutput) {
+        self.effects.extend(rest.effects);
+        self.events.extend(rest.done.into_iter().map(|(id, result)| GatewayEvent::Rest { id, result }));
+    }
+}
+
+/// Operation and timer ids, shared by everything the gateway runs so none collide.
+#[derive(Debug)]
+pub(crate) struct Ids {
+    next_op: u64,
+    next_timer: u32,
+}
+
+impl Ids {
+    fn new() -> Ids {
+        Ids { next_op: 1, next_timer: 1 }
+    }
+
+    pub(crate) fn op(&mut self) -> OpId {
+        let op = OpId(self.next_op);
+        self.next_op += 1;
+        op
+    }
+
+    /// A gateway-owned timer id (namespace 0), never reused.
+    pub(crate) fn timer(&mut self) -> TimerId {
+        let seq = self.next_timer;
+        self.next_timer = self.next_timer.wrapping_add(1).max(1);
+        TimerId::scoped(0, seq)
     }
 }
 
@@ -242,9 +287,8 @@ pub struct Gateway {
     phase: Phase,
     status: Status,
     next_conn: u32,
-    next_op: u64,
+    ids: Ids,
     next_call: u64,
-    next_timer: u32,
     /// Consecutive connection attempts without a stable `Ready`.
     attempt: u32,
     /// When recent discoveries were allowed to start a gateway.
@@ -254,6 +298,7 @@ pub struct Gateway {
     watched: BTreeMap<String, Watch>,
     /// Sessions whose replay is in flight, with the live frames parked meanwhile.
     parked: BTreeMap<String, Vec<EventFrame>>,
+    rest: Rest,
 }
 
 fn is_not_found(e: &RpcError) -> bool {
@@ -267,19 +312,24 @@ impl Gateway {
             phase: Phase::Idle,
             status: Status::Idle,
             next_conn: 1,
-            next_op: 1,
+            ids: Ids::new(),
             next_call: 1,
-            next_timer: 1,
             attempt: 0,
             starts: VecDeque::new(),
             requests: BTreeMap::new(),
             watched: BTreeMap::new(),
             parked: BTreeMap::new(),
+            rest: Rest::default(),
         }
     }
 
     pub fn status(&self) -> &Status {
         &self.status
+    }
+
+    /// The HTTP API origin of the gateway last discovered (REST goes there), until stopped.
+    pub fn api_origin(&self) -> Option<&str> {
+        self.rest.origin.as_deref()
     }
 
     /// Start connecting. Idle or failed: from scratch. Waiting to reconnect: right now.
@@ -319,6 +369,9 @@ impl Gateway {
             _ => {}
         }
         self.phase = Phase::Idle;
+        let mut rest = RestOutput::default();
+        self.rest.stop(&mut rest);
+        out.absorb_rest(rest);
         self.fail_requests(&mut out);
         self.parked.clear();
         self.set_status(Status::Idle, &mut out);
@@ -377,6 +430,16 @@ impl Gateway {
         (id, out)
     }
 
+    /// Call the gateway's HTTP API. The answer arrives as [`GatewayEvent::Rest`] (immediately,
+    /// with [`RestError::NotReady`], when no gateway was discovered yet).
+    pub fn request(&mut self, request: RestRequest) -> (RestId, Output) {
+        let mut rest = RestOutput::default();
+        let id = self.rest.request(&mut self.ids, request, &mut rest);
+        let mut out = Output::default();
+        out.absorb_rest(rest);
+        (id, out)
+    }
+
     /// Answer a server request on the current socket (first answer wins). Returns whether a
     /// frame was sent.
     pub fn respond(&mut self, id: &str, result: Result<Value, RpcError>) -> (bool, Output) {
@@ -401,16 +464,43 @@ impl Gateway {
     /// Feed one driver input.
     pub fn handle(&mut self, now: Millis, input: Input) -> Output {
         let mut out = Output::default();
+        let connection_discovery = match self.phase {
+            Phase::Discovering { op, .. } => Some(op),
+            _ => None,
+        };
+        // REST calls waiting on the connection's discovery see it after the connection did (its
+        // `Discovered` records the origin they mint for); REST's own discovery is REST's alone.
+        let rest_input = self.rest.waits_for(&input).then(|| input.clone());
+        let discovery = match &input {
+            Input::Discovered { op, .. } | Input::DiscoverFailed { op, .. } => Some(*op),
+            _ => None,
+        };
+        // Ops and timers are never shared, except a connection discovery REST calls joined.
+        let rest_discovery = discovery.is_some_and(|op| self.rest.owns_discovery(op));
+        if !rest_discovery && (rest_input.is_none() || discovery.is_some()) {
+            self.handle_connection(now, input, &mut out);
+        }
+        if let Some(rest_input) = rest_input {
+            let mut rest = RestOutput::default();
+            self.rest.handle(now, &mut self.ids, rest_input, connection_discovery, &mut rest);
+            out.absorb_rest(rest);
+        }
+        out
+    }
+
+    /// An input for the connection itself.
+    fn handle_connection(&mut self, now: Millis, input: Input, out: &mut Output) {
         match input {
-            Input::Discovered { op, url, .. } => {
+            Input::Discovered { op, url, api_origin, .. } => {
                 if matches!(self.phase, Phase::Discovering { op: o, .. } if o == op) {
-                    let op = self.op();
+                    self.rest.origin = Some(api_origin);
+                    let op = self.ids.op();
                     out.effects.push(Effect::MintTicket {
                         op,
                         ticket: TicketRequest { purpose: TicketPurpose::Interactive, scope: TicketScope::Host },
                     });
                     self.phase = Phase::Minting { op, url };
-                    self.set_status(Status::Minting, &mut out);
+                    self.set_status(Status::Minting, out);
                 }
             }
             Input::DiscoverFailed { op, reason, failure } => {
@@ -418,9 +508,9 @@ impl Gateway {
                     && o == op
                 {
                     match failure {
-                        DiscoverFailure::Permanent => self.fail(reason, &mut out),
-                        DiscoverFailure::Retryable => self.back_off(now, reason, &mut out),
-                        DiscoverFailure::UpdateInProgress => self.wait_for_update(now, start, reason, &mut out),
+                        DiscoverFailure::Permanent => self.fail(reason, out),
+                        DiscoverFailure::Retryable => self.back_off(now, reason, out),
+                        DiscoverFailure::UpdateInProgress => self.wait_for_update(now, start, reason, out),
                     }
                 }
             }
@@ -429,18 +519,18 @@ impl Gateway {
                     && *o == op
                 {
                     let url = url.clone();
-                    self.dial(now, url, ticket, &mut out);
+                    self.dial(now, url, ticket, out);
                 }
             }
-            Input::TicketFailed { op, reason } => {
+            Input::TicketFailed { op, reason, failure } => {
                 if matches!(&self.phase, Phase::Minting { op: o, .. } if *o == op) {
-                    if reason.starts_with("unsupported_purpose") || reason.starts_with("invalid_request") {
+                    if failure == TicketFailure::Refused {
                         // This host cannot mint the host-scope socket ticket: retrying will not
                         // change that.
-                        self.fail(format!("ticket: {reason}"), &mut out);
+                        self.fail(format!("ticket: {reason}"), out);
                     } else {
                         // A ticket channel that failed needs a fresh discovery (attach again).
-                        self.back_off(now, format!("ticket: {reason}"), &mut out);
+                        self.back_off(now, format!("ticket: {reason}"), out);
                     }
                 }
             }
@@ -464,20 +554,20 @@ impl Gateway {
                     _ => Fired::Stale,
                 };
                 match fired {
-                    Fired::Backoff => self.discover(now, &mut out),
+                    Fired::Backoff => self.discover(now, out),
                     // Each look keeps showing the wait, so the UI does not flicker once a second.
-                    Fired::UpdatePoll => self.look(now, &mut out),
+                    Fired::UpdatePoll => self.look(now, out),
                     Fired::ReadyDeadline => {
                         let secs = self.config.ready_timeout_ms / 1000;
                         if let Phase::Connecting { channel, .. } = &mut self.phase {
                             let closed = channel.close(&format!("no gateway.ready within {secs} s"));
-                            self.channel_output(now, closed, &mut out);
+                            self.channel_output(now, closed, out);
                         }
                     }
                     Fired::Channel => {
                         if let Phase::Connecting { channel, .. } | Phase::Ready { channel, .. } = &mut self.phase {
                             let produced = channel.handle(now, input);
-                            self.channel_output(now, produced, &mut out);
+                            self.channel_output(now, produced, out);
                         }
                     }
                     Fired::Stale => {}
@@ -486,26 +576,12 @@ impl Gateway {
             other => {
                 let channel = match &mut self.phase {
                     Phase::Connecting { channel, .. } | Phase::Ready { channel, .. } => channel,
-                    _ => return out,
+                    _ => return,
                 };
                 let produced = channel.handle(now, other);
-                self.channel_output(now, produced, &mut out);
+                self.channel_output(now, produced, out);
             }
         }
-        out
-    }
-
-    fn op(&mut self) -> OpId {
-        let op = OpId(self.next_op);
-        self.next_op += 1;
-        op
-    }
-
-    /// A gateway-owned timer id (namespace 0), never reused.
-    fn timer(&mut self) -> TimerId {
-        let seq = self.next_timer;
-        self.next_timer = self.next_timer.wrapping_add(1).max(1);
-        TimerId::scoped(0, seq)
     }
 
     fn set_status(&mut self, status: Status, out: &mut Output) {
@@ -517,6 +593,9 @@ impl Gateway {
 
     fn fail(&mut self, reason: String, out: &mut Output) {
         self.phase = Phase::Failed;
+        let mut rest = RestOutput::default();
+        self.rest.stop(&mut rest);
+        out.absorb_rest(rest);
         self.set_status(Status::Failed { reason }, out);
     }
 
@@ -535,7 +614,7 @@ impl Gateway {
         if start {
             self.starts.push_back(now);
         }
-        let op = self.op();
+        let op = self.ids.op();
         out.effects.push(Effect::Discover { op, start });
         self.phase = Phase::Discovering { op, start };
     }
@@ -549,7 +628,7 @@ impl Gateway {
             subprotocols: vec![GATEWAY_SUBPROTOCOL.to_owned()],
             secret_subprotocols: vec![Sensitive(format!("hermes-gateway-ticket.{}", ticket.0))],
         });
-        let ready_timer = self.timer();
+        let ready_timer = self.ids.timer();
         out.effects.push(Effect::TimerSet { timer: ready_timer, at: now.plus(self.config.ready_timeout_ms) });
         let channel = Box::new(Channel::new(conn, self.config.channel.clone()));
         self.phase = Phase::Connecting { channel, ready_timer };
@@ -562,7 +641,7 @@ impl Gateway {
         if started {
             self.starts.pop_back();
         }
-        let timer = self.timer();
+        let timer = self.ids.timer();
         out.effects.push(Effect::TimerSet { timer, at: now.plus(self.config.update_poll_ms) });
         self.phase = Phase::UpdateWait { timer };
         self.set_status(Status::WaitingForUpdate { reason }, out);
@@ -573,7 +652,7 @@ impl Gateway {
         let exp = self.attempt.saturating_sub(1).min(16);
         let delay = self.config.backoff_initial_ms.saturating_mul(1u64 << exp).min(self.config.backoff_max_ms);
         let retry_at = now.plus(delay);
-        let timer = self.timer();
+        let timer = self.ids.timer();
         out.effects.push(Effect::TimerSet { timer, at: retry_at });
         self.phase = Phase::Backoff { timer };
         self.set_status(Status::Reconnecting { attempt: self.attempt, retry_at, last_error: reason }, out);

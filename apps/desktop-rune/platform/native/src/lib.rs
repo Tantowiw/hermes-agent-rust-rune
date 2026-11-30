@@ -1,7 +1,8 @@
 //! Desktop driver for the Hermes portable core (plan §2.4, `platform/native`).
 //!
-//! - [`Driver`] executes core [`Effect`]s with tokio: WebSockets (tokio-tungstenite), timers and
-//!   ticket mints, and reports what happens as [`Input`]s on a channel.
+//! - [`Driver`] executes core [`Effect`]s with tokio: WebSockets (tokio-tungstenite), HTTP
+//!   (reqwest, system trust store, no proxy, no redirects), timers and ticket mints, and reports
+//!   what happens as [`Input`]s on a channel.
 //! - [`attach`] runs `hermes gateway attach --json` to find (or start) the local gateway.
 //! - [`TicketServer`] keeps `hermes gateway tickets --serve --json` open and mints tickets over
 //!   it, including the host-scope `interactive` ticket the WebSocket needs (one socket serves
@@ -21,6 +22,7 @@ mod attach;
 mod clock;
 mod driver;
 mod home;
+mod http;
 mod resolve;
 pub mod store;
 mod tickets;
@@ -30,6 +32,7 @@ pub use attach::{ATTACH_TIMEOUT, Attach, AttachError, Endpoint, HermesCommand, a
 pub use clock::Clock;
 pub use driver::{CONNECT_TIMEOUT, Driver};
 pub use home::resolve_hermes_home;
+pub use http::HTTP_CONNECT_TIMEOUT;
 pub use resolve::{HermesSource, LocalFacts, ResolveError, ResolvedHermes, resolve_hermes, user_bin_launchers};
 pub use tickets::{HELLO_TIMEOUT, MINT_TIMEOUT, Probe, TicketError, TicketServer};
 

@@ -18,6 +18,11 @@ tokio-tungstenite = "0.28"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # Process facts for the update gate (alive, zombie, creation time) on every desktop OS.
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
+# REST (`http.rs`): HTTP/1.1 over rustls with the ring provider, verified against the OS trust
+# store; reqwest's proxy, HTTP/2 and aws-lc defaults stay off.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23.4", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
 
 # The suspend-aware clocks (`clock.rs`: CLOCK_BOOTTIME / Darwin CLOCK_MONOTONIC) and the update
 # gate's `kill(pid, 0)`, without unsafe.

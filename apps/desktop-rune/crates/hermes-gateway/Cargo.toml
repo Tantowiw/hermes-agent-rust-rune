@@ -12,6 +12,9 @@ hermes-platform.workspace = true
 hermes-proto.workspace = true
 hermes-wire.workspace = true
 serde_json.workspace = true
+# REST paths: join onto the gateway origin and read profile selectors as a browser URL does.
+percent-encoding = "2.3"
+url = "2.5"
 
 [lints]
 workspace = true
