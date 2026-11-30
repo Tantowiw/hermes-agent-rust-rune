@@ -108,7 +108,9 @@ fn item(s: &App, i: usize) -> Option<Item<'_>> {
 fn item_key(s: &App, i: usize) -> String {
     match item(s, i) {
         Some(Item::Row(row)) => format!("row-{}", row.id),
-        Some(Item::Queued(u)) => format!("queued-{}", u.input_id.as_deref().unwrap_or("?")),
+        Some(Item::Queued(u)) => {
+            format!("queued-{}", u.input_id.as_deref().or(u.admission_id.as_deref()).unwrap_or("?"))
+        }
         Some(Item::Status(_)) | None => "turn-status".to_owned(),
     }
 }
@@ -149,7 +151,7 @@ fn user_bubble(s: &App, user: &UserEntry, caption: Option<El>) -> El {
 /// This client's input that has not started yet, with where it is.
 fn queued(s: &App, user: &UserEntry) -> El {
     let t = tok::theme(s.dark);
-    let id = user.input_id.clone().unwrap_or_default();
+    let id = user.input_id.clone().or_else(|| user.admission_id.clone()).unwrap_or_default();
     let (what, needs_user) = match &user.sending {
         None | Some(Sending::Admitted { .. }) => ("Waiting for its turn".to_owned(), false),
         Some(Sending::Journaling) => ("Sending…".to_owned(), false),

@@ -30,10 +30,12 @@
 //! `Debug` of [`Command`], [`Event`] and [`State`] shows shapes, not content: answers to sudo and
 //! secret requests, drafts and prompts never reach a log through it.
 
+pub mod composer;
 pub mod edits;
 pub mod sessions;
 pub mod transcript;
 
+use composer::{AttachItem, BusyLoad, CompletionKind, Composer, Control, FileData, SendHow};
 use edits::{Edit, ModelCatalog, ModelConfirm, PendingEdit, Retained};
 use hermes_gateway::{GatewayEvent, Status, SubmissionEvent};
 use hermes_wire::EventFrame;
@@ -118,6 +120,8 @@ pub struct OpenSession {
     pub edit: Option<PendingEdit>,
     /// A guarded model waiting for the user's confirmation.
     pub model_confirm: Option<ModelConfirm>,
+    /// Why the last stop, cancel or steer failed (cleared by the next one that starts).
+    pub control_error: Option<String>,
     /// Edits sent and not settled, for an exact retry.
     retained: Vec<Retained>,
     /// The generation of the latest read; older answers are stale.
@@ -134,6 +138,8 @@ pub struct Queued {
     pub status: String,
     pub text: String,
     pub input_id: Option<String>,
+    /// What the gateway offers for this row (`steer`, `replace`): never assumed.
+    pub controls: Vec<String>,
 }
 
 impl OpenSession {
@@ -154,6 +160,13 @@ impl OpenSession {
                     status: p.get("status").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     text: p.get("text").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     input_id: p.get("input_id").and_then(Value::as_str).map(str::to_owned),
+                    controls: p
+                        .get("controls")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c.as_str().map(str::to_owned))
+                        .collect(),
                 })
             })
             .collect()
@@ -199,6 +212,37 @@ pub enum Tag {
         session_id: String,
         prompt_id: String,
     },
+    /// `config.get` of the session's busy-input mode.
+    BusyMode {
+        epoch: u64,
+        session_id: String,
+    },
+    /// Staging an attachment on the gateway (`image.attach_bytes`, `file.attach`).
+    Attach {
+        epoch: u64,
+        session_id: String,
+        id: String,
+    },
+    /// `complete.slash` / `complete.path`; only the latest `generation` is shown.
+    Complete {
+        epoch: u64,
+        session_id: String,
+        generation: u64,
+    },
+    /// Stop, cancel a queued prompt, steer one, or discard a lost turn.
+    Control {
+        epoch: u64,
+        session_id: String,
+        what: Control,
+    },
+    /// `session.steer` / `session.redirect` of a message sent while a turn runs.
+    Steer {
+        epoch: u64,
+        session_id: String,
+        input_id: String,
+        text: String,
+        mode: composer::BusyMode,
+    },
 }
 
 impl Tag {
@@ -208,7 +252,12 @@ impl Tag {
             | Tag::ModelOptions { epoch, .. }
             | Tag::Mutate { epoch, .. }
             | Tag::ReadSession { epoch, .. }
-            | Tag::AnswerPrompt { epoch, .. } => *epoch,
+            | Tag::AnswerPrompt { epoch, .. }
+            | Tag::BusyMode { epoch, .. }
+            | Tag::Attach { epoch, .. }
+            | Tag::Complete { epoch, .. }
+            | Tag::Control { epoch, .. }
+            | Tag::Steer { epoch, .. } => *epoch,
         }
     }
 }
@@ -254,6 +303,13 @@ pub enum Command {
     /// Try the connection again now (`Gateway::start`: after a permanent failure, or to skip a
     /// reconnect's wait).
     Reconnect,
+    /// Read a file for an attachment (at most `max_bytes`); the answer is [`Event::FileRead`].
+    ReadFile {
+        session_id: String,
+        id: String,
+        path: String,
+        max_bytes: usize,
+    },
 }
 
 /// What happened.
@@ -283,10 +339,64 @@ pub enum Event {
         session_id: String,
         text: String,
     },
-    /// Send the session's draft under `input_id` (a fresh id the app made).
+    /// Send the session's draft under `input_id` (a fresh id the app made): while a turn runs,
+    /// the session's busy mode decides what that means.
     Send {
         session_id: String,
         input_id: String,
+    },
+    /// Send behind the running turn, whatever the busy mode (Cmd+Enter).
+    SendQueued {
+        session_id: String,
+        input_id: String,
+    },
+    /// Steer the running turn with the draft (the Steer button).
+    Steer {
+        session_id: String,
+        input_id: String,
+    },
+    /// Stop the running turn.
+    Interrupt {
+        session_id: String,
+    },
+    /// Withdraw a queued prompt.
+    CancelQueued {
+        session_id: String,
+        admission_id: String,
+    },
+    /// Hand a queued prompt to the running turn as a steer.
+    SteerQueued {
+        session_id: String,
+        admission_id: String,
+    },
+    /// Discard a prompt whose turn was lost in a restart.
+    ResolveUnknown {
+        session_id: String,
+        admission_id: String,
+    },
+    /// Attach files or pasted images to the session's next message.
+    Attach {
+        session_id: String,
+        items: Vec<AttachItem>,
+    },
+    /// A file the model asked to read ([`Command::ReadFile`]).
+    FileRead {
+        session_id: String,
+        id: String,
+        result: Result<FileData, String>,
+    },
+    RemoveAttachment {
+        session_id: String,
+        id: String,
+    },
+    /// The user is typing a `/command` or `@path`: `query` is the text to complete.
+    Complete {
+        session_id: String,
+        kind: CompletionKind,
+        query: String,
+    },
+    CloseCompletion {
+        session_id: String,
     },
     RetryInput {
         input_id: String,
@@ -373,8 +483,14 @@ pub struct State {
     /// The session on screen.
     pub active_session: Option<String>,
     pub drafts: BTreeMap<String, String>,
+    /// Attachments and completions, per session.
+    pub composers: BTreeMap<String, Composer>,
+    /// Each session's busy-input mode, once asked.
+    pub busy_modes: BTreeMap<String, BusyLoad>,
     /// This client's inputs not settled yet: input id → session id.
     pub inputs: BTreeMap<String, String>,
+    /// What each unsettled input sent (a send that never reached the journal is sent again as it was).
+    sent_params: BTreeMap<String, Value>,
     /// Inputs a crashed run left in the journal, waiting for an explicit retry or discard.
     pub recovered: Vec<Recovered>,
     /// Journal keys whose entry did not parse (kept until discarded).
@@ -442,6 +558,12 @@ impl fmt::Debug for Command {
             Command::RetryInput { input_id } => f.debug_struct("RetryInput").field("input_id", input_id).finish(),
             Command::DiscardInput { input_id } => f.debug_struct("DiscardInput").field("input_id", input_id).finish(),
             Command::Reconnect => f.write_str("Reconnect"),
+            Command::ReadFile { session_id, id, max_bytes, .. } => f
+                .debug_struct("ReadFile")
+                .field("session_id", session_id)
+                .field("id", id)
+                .field("max_bytes", max_bytes)
+                .finish(),
             Command::Respond { request_id, result } => f
                 .debug_struct("Respond")
                 .field("request_id", request_id)
@@ -476,6 +598,49 @@ impl fmt::Debug for Event {
             }
             Event::Send { session_id, input_id } => {
                 f.debug_struct("Send").field("session_id", session_id).field("input_id", input_id).finish()
+            }
+            Event::SendQueued { session_id, input_id } => {
+                f.debug_struct("SendQueued").field("session_id", session_id).field("input_id", input_id).finish()
+            }
+            Event::Steer { session_id, input_id } => {
+                f.debug_struct("Steer").field("session_id", session_id).field("input_id", input_id).finish()
+            }
+            Event::Interrupt { session_id } => f.debug_struct("Interrupt").field("session_id", session_id).finish(),
+            Event::CancelQueued { session_id, admission_id } => f
+                .debug_struct("CancelQueued")
+                .field("session_id", session_id)
+                .field("admission_id", admission_id)
+                .finish(),
+            Event::SteerQueued { session_id, admission_id } => f
+                .debug_struct("SteerQueued")
+                .field("session_id", session_id)
+                .field("admission_id", admission_id)
+                .finish(),
+            Event::ResolveUnknown { session_id, admission_id } => f
+                .debug_struct("ResolveUnknown")
+                .field("session_id", session_id)
+                .field("admission_id", admission_id)
+                .finish(),
+            Event::Attach { session_id, items } => {
+                f.debug_struct("Attach").field("session_id", session_id).field("items", &items.len()).finish()
+            }
+            Event::FileRead { session_id, id, result } => f
+                .debug_struct("FileRead")
+                .field("session_id", session_id)
+                .field("id", id)
+                .field("result", &result.as_ref().map(|d| d.bytes.len()).map_err(|e| Len(e)))
+                .finish(),
+            Event::RemoveAttachment { session_id, id } => {
+                f.debug_struct("RemoveAttachment").field("session_id", session_id).field("id", id).finish()
+            }
+            Event::Complete { session_id, kind, query } => f
+                .debug_struct("Complete")
+                .field("session_id", session_id)
+                .field("kind", kind)
+                .field("query", &Len(query))
+                .finish(),
+            Event::CloseCompletion { session_id } => {
+                f.debug_struct("CloseCompletion").field("session_id", session_id).finish()
             }
             Event::RetryInput { input_id } => f.debug_struct("RetryInput").field("input_id", input_id).finish(),
             Event::DiscardInput { input_id } => f.debug_struct("DiscardInput").field("input_id", input_id).finish(),
@@ -610,7 +775,28 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         Event::DraftChanged { session_id, text } => {
             state.drafts.insert(session_id, text);
         }
-        Event::Send { session_id, input_id } => send(state, session_id, input_id, &mut out),
+        Event::Send { session_id, input_id } => {
+            composer::send(state, session_id, input_id, SendHow::Default, &mut out);
+        }
+        Event::SendQueued { session_id, input_id } => {
+            composer::send(state, session_id, input_id, SendHow::Queue, &mut out);
+        }
+        Event::Steer { session_id, input_id } => composer::send(state, session_id, input_id, SendHow::Steer, &mut out),
+        Event::Interrupt { session_id } => composer::control(state, &session_id, Control::Interrupt, &mut out),
+        Event::CancelQueued { session_id, admission_id } => {
+            composer::control(state, &session_id, Control::Cancel { admission_id }, &mut out);
+        }
+        Event::SteerQueued { session_id, admission_id } => {
+            composer::control(state, &session_id, Control::SteerQueued { admission_id }, &mut out);
+        }
+        Event::ResolveUnknown { session_id, admission_id } => {
+            composer::control(state, &session_id, Control::ResolveUnknown { admission_id }, &mut out);
+        }
+        Event::Attach { session_id, items } => composer::attach(state, &session_id, items, &mut out),
+        Event::FileRead { session_id, id, result } => composer::file_read(state, &session_id, id, result, &mut out),
+        Event::RemoveAttachment { session_id, id } => composer::remove_attachment(state, &session_id, &id),
+        Event::Complete { session_id, kind, query } => composer::complete(state, &session_id, kind, query, &mut out),
+        Event::CloseCompletion { session_id } => composer::close_completion(state, &session_id),
         Event::RetryInput { input_id } => retry(state, input_id, &mut out),
         Event::DiscardInput { input_id } => {
             if matches!(queued_sending(state, &input_id), Some(Sending::NotSent(_))) {
@@ -665,12 +851,13 @@ fn retry(state: &mut State, input_id: String, out: &mut Vec<Command>) {
         return;
     }
     let Some(session_id) = state.inputs.get(&input_id).cloned() else { return };
+    let kept = state.sent_params.get(&input_id).cloned();
     let Some(user) = queued_mut(state, &input_id) else { return };
     let never_sent = matches!(user.sending, Some(Sending::NotSent(_)));
     user.sending = Some(Sending::Journaling);
     if never_sent {
-        // Not in the journal: send it as new, under the same id.
-        let params = json!({"session_id": session_id, "text": user.text});
+        // Not in the journal: send it as new, under the same id, as it was (its attachments too).
+        let params = kept.unwrap_or_else(|| json!({"session_id": session_id, "text": user.text}));
         out.push(Command::Submit { input_id, params });
     } else {
         out.push(Command::RetryInput { input_id });
@@ -748,6 +935,8 @@ fn gateway(state: &mut State, event: GatewayEvent, out: &mut Vec<Command>) {
         }
         GatewayEvent::SessionGone { session_id } => {
             state.open.remove(&session_id);
+            state.composers.remove(&session_id);
+            state.busy_modes.remove(&session_id);
             if state.active_session.as_deref() == Some(&session_id) {
                 state.active_session = None;
             }
@@ -779,6 +968,8 @@ fn prune_inputs(state: &mut State, session_id: &str) {
     let Some(open) = state.open.get(session_id) else { return };
     let queued: Vec<&str> = open.transcript.queued.iter().filter_map(|u| u.input_id.as_deref()).collect();
     state.inputs.retain(|id, s| s != session_id || queued.contains(&id.as_str()));
+    let inputs = &state.inputs;
+    state.sent_params.retain(|id, _| inputs.contains_key(id));
 }
 
 /// A live event: the session's transcript and state, or the connection's own events.
@@ -797,6 +988,8 @@ fn live(state: &mut State, frame: EventFrame, out: &mut Vec<Command>) {
     let Some(session_id) = frame.session_id.clone().filter(|s| !s.is_empty()) else { return };
     let Some(open) = state.open.get_mut(&session_id) else { return };
     open.version += 1;
+    // The generation controls fence on (monotonic: an earlier execution's frame never lowers it).
+    open.execution_generation = open.execution_generation.max(frame.execution_generation);
     if open.reading {
         open.since_read.push(frame.clone());
     }
@@ -933,10 +1126,20 @@ fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &m
                         }
                     }
                     let cursor = seq.zip(epoch);
+                    composer::load_busy_mode(state, &session_id, out);
                     out.push(Command::Watch { session_id, cursor });
                 }
                 Err(e) => open.read_error = Some(e.message),
             }
+        }
+        Tag::BusyMode { session_id, .. } => composer::busy_mode_answered(state, &session_id, result),
+        Tag::Attach { session_id, id, .. } => composer::attach_answered(state, &session_id, &id, result),
+        Tag::Complete { session_id, generation, .. } => {
+            composer::complete_answered(state, &session_id, generation, result, out);
+        }
+        Tag::Control { session_id, what, .. } => composer::control_answered(state, &session_id, what, result),
+        Tag::Steer { session_id, input_id, text, mode, .. } => {
+            composer::steer_answered(state, &session_id, input_id, text, mode, result, out);
         }
         Tag::AnswerPrompt { session_id, prompt_id, .. } => {
             // A refused answer leaves the prompt open to answer again.
@@ -1005,24 +1208,6 @@ fn adopt_snapshot(open: &mut OpenSession, snapshot: &Value) {
     }
 }
 
-fn send(state: &mut State, session_id: String, input_id: String, out: &mut Vec<Command>) {
-    let text = state.drafts.get(&session_id).map(|t| t.trim().to_owned()).unwrap_or_default();
-    if text.is_empty() || state.inputs.contains_key(&input_id) {
-        return;
-    }
-    let Some(open) = state.open.get_mut(&session_id) else { return };
-    state.drafts.remove(&session_id);
-    state.inputs.insert(input_id.clone(), session_id.clone());
-    open.version += 1;
-    open.transcript.queue(UserEntry {
-        text: text.clone(),
-        input_id: Some(input_id.clone()),
-        admission_id: None,
-        sending: Some(Sending::Journaling),
-    });
-    out.push(Command::Submit { input_id, params: json!({"session_id": session_id, "text": text}) });
-}
-
 /// This client's queued input `input_id`.
 fn queued_mut<'a>(state: &'a mut State, input_id: &str) -> Option<&'a mut UserEntry> {
     let session_id = state.inputs.get(input_id)?;
@@ -1044,6 +1229,7 @@ fn set_sending(state: &mut State, input_id: &str, sending: Sending) {
 /// (when the draft is empty).
 fn take_back(state: &mut State, input_id: &str, restore_draft: bool) {
     let Some(session_id) = state.inputs.remove(input_id) else { return };
+    state.sent_params.remove(input_id);
     let Some(open) = state.open.get_mut(&session_id) else { return };
     open.version += 1;
     if let Some(user) = open.transcript.unqueue(input_id)

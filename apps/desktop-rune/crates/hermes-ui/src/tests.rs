@@ -437,6 +437,7 @@ fn uncertain_input(app: &mut App) {
     use hermes_gateway::SubmissionEvent;
     scenes::connected(app, 4, false);
     scenes::open(app, scenes::messages(2), json!({"running": true}));
+    scenes::busy_mode(app, scenes::SESSION, "queue");
     app.dispatch(Event::DraftChanged { session_id: scenes::SESSION.into(), text: "antre".into() });
     app.dispatch(Event::Send { session_id: scenes::SESSION.into(), input_id: "in-7".into() });
     let epoch = app.model.epoch();
@@ -586,4 +587,354 @@ fn the_list_says_why_it_is_empty_and_can_be_read_again() {
     press(&mut rt, "sessions-retry");
     let commands = sent(&mut rt, &fake);
     assert_eq!(commands.len(), 2, "a refresh reads the live feed and the first stored page: {commands:?}");
+}
+
+// ── the composer ────────────────────────────────────────────────────────────
+
+use hermes_model::composer::{CompletionKind, SendHow};
+use rune::{Key, KeyEvent, Mods};
+
+fn key(rt: &mut Runtime<App>, k: Key) {
+    rt.key(KeyEvent { key: k, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+}
+
+fn chord(rt: &mut Runtime<App>, k: Key, mods: Mods) {
+    rt.key(KeyEvent { key: k, mods });
+    rt.frame(1.0 / 60.0);
+}
+
+fn typed(rt: &mut Runtime<App>, text: &str) {
+    for ch in text.chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+}
+
+/// An open session with the composer focused.
+fn composing(build: impl FnOnce(&mut App)) -> (Runtime<App>, Fake) {
+    let (mut rt, fake) = scene(build);
+    rt.frame(0.0);
+    rt.update(|s, _| s.draft_mut().focused = true);
+    rt.frame(1.0 / 60.0);
+    (rt, fake)
+}
+
+fn idle_session(app: &mut App) {
+    scenes::connected(app, 6, false);
+    scenes::open(app, scenes::messages(2), json!({}));
+}
+
+fn running_session(app: &mut App) {
+    scenes::connected(app, 6, false);
+    scenes::open(app, scenes::messages(2), json!({"running": true}));
+}
+
+fn call_of(commands: &[Command], method: &str) -> Option<serde_json::Value> {
+    commands.iter().find_map(|c| match c {
+        Command::Call { method: m, params, .. } if *m == method => Some(params.clone()),
+        _ => None,
+    })
+}
+
+fn submits_of(commands: &[Command]) -> Vec<serde_json::Value> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            Command::Submit { params, .. } => Some(params.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Hand the app an answer to the call `method` among `commands`.
+fn answer(rt: &mut Runtime<App>, fake: &Fake, commands: &[Command], method: &str, result: serde_json::Value) {
+    let tag = commands
+        .iter()
+        .find_map(|c| match c {
+            Command::Call { tag, method: m, .. } if *m == method => Some(tag.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {method} in {commands:?}"));
+    fake.events.borrow_mut().push(Event::Answered { tag, result: Ok(result) });
+    rt.update(|s, _| {
+        s.poll();
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn typing_and_enter_send_and_shift_enter_breaks_the_line() {
+    let (mut rt, fake) = composing(idle_session);
+    typed(&mut rt, "halo");
+    chord(&mut rt, Key::Enter, Mods { shift: true, ..Mods::default() });
+    typed(&mut rt, "dunia");
+    assert_eq!(rt.state.model.drafts.get(scenes::SESSION).map(String::as_str), Some("halo\ndunia"));
+    assert!(sent(&mut rt, &fake).is_empty(), "Shift+Enter sends nothing");
+    key(&mut rt, Key::Enter);
+    let out = sent(&mut rt, &fake);
+    assert_eq!(submits_of(&out), [json!({"session_id": scenes::SESSION, "text": "halo\ndunia"})]);
+    // The field emptied, and the transcript shows the message waiting.
+    assert!(rt.state.drafts[scenes::SESSION].edit.text.is_empty());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("send").is_some());
+}
+
+#[test]
+fn a_message_the_journal_refused_goes_back_into_the_field() {
+    let (mut rt, fake) = composing(idle_session);
+    typed(&mut rt, "jangan hilang");
+    key(&mut rt, Key::Enter);
+    let out = sent(&mut rt, &fake);
+    let Some(Command::Submit { input_id, .. }) = out.iter().find(|c| matches!(c, Command::Submit { .. })) else {
+        panic!("{out:?}")
+    };
+    let epoch = rt.state.model.epoch();
+    let event = GatewayEvent::Submission(hermes_gateway::SubmissionEvent::NotSent {
+        input_id: input_id.clone(),
+        reason: "the journal is full".into(),
+    });
+    fake.events.borrow_mut().push(Event::Gateway { epoch, event });
+    rt.state.poll();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.drafts[scenes::SESSION].edit.text, "jangan hilang");
+}
+
+#[test]
+fn while_a_turn_runs_the_button_and_the_keys_follow_the_busy_mode() {
+    // `interrupt` (the default): Enter redirects, the button says so, Esc stops.
+    let (mut rt, fake) = composing(running_session);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(crate::composer::primary(&rt.state, rt.state.active().expect("open"), false, false).label(), "Stop");
+    typed(&mut rt, "lebih singkat");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(crate::composer::primary(&rt.state, rt.state.active().expect("open"), true, false).label(), "Redirect");
+    key(&mut rt, Key::Enter);
+    let out = sent(&mut rt, &fake);
+    let redirect = call_of(&out, "session.redirect").expect("redirected");
+    assert_eq!(redirect["text"], "lebih singkat");
+    assert_eq!(redirect["execution_generation"], 8);
+
+    // Cmd+Enter queues whatever the mode is.
+    typed(&mut rt, "nanti saja");
+    chord(&mut rt, Key::Enter, Mods { cmd: true, ..Mods::default() });
+    let out = sent(&mut rt, &fake);
+    assert_eq!(submits_of(&out), [json!({"session_id": scenes::SESSION, "text": "nanti saja", "queued": true})]);
+
+    // Esc with a running turn stops it.
+    key(&mut rt, Key::Escape);
+    let out = sent(&mut rt, &fake);
+    assert_eq!(
+        call_of(&out, "session.interrupt"),
+        Some(json!({"session_id": scenes::SESSION, "execution_generation": 8}))
+    );
+
+    // The Steer button is its own while another mode is the default.
+    typed(&mut rt, "pakai tabel");
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, "steer");
+    let out = sent(&mut rt, &fake);
+    assert!(call_of(&out, "session.steer").is_some(), "{out:?}");
+}
+
+#[test]
+fn the_stop_button_stops_and_an_unknown_busy_mode_holds_the_send() {
+    let (mut rt, fake) = composing(running_session);
+    press(&mut rt, "send");
+    let out = sent(&mut rt, &fake);
+    assert!(call_of(&out, "session.interrupt").is_some(), "{out:?}");
+
+    // The mode is not known yet: the button is off and says why, and Enter sends nothing.
+    let (mut rt, fake) = composing(|app| {
+        scenes::connected(app, 4, false);
+        scenes::open(app, scenes::messages(2), json!({"running": true}));
+        app.model.busy_modes.clear();
+    });
+    typed(&mut rt, "halo");
+    key(&mut rt, Key::Enter);
+    let out = sent(&mut rt, &fake);
+    assert!(submits_of(&out).is_empty() && call_of(&out, "session.redirect").is_none(), "{out:?}");
+    assert_eq!(rt.state.drafts[scenes::SESSION].edit.text, "halo", "the words stay");
+}
+
+#[test]
+fn slash_completion_opens_at_the_caret_and_tab_or_enter_takes_the_highlighted_item() {
+    let (mut rt, fake) = composing(idle_session);
+    typed(&mut rt, "/he");
+    // One request at a time: the first asks for what was typed first, the newest goes next.
+    let out = sent(&mut rt, &fake);
+    assert_eq!(call_of(&out, "complete.slash"), Some(json!({"text": "/", "session_id": scenes::SESSION})));
+    answer(
+        &mut rt,
+        &fake,
+        &out,
+        "complete.slash",
+        json!({"items": [{"text": "help", "display": "/help", "meta": ""}]}),
+    );
+    let out = sent(&mut rt, &fake);
+    assert_eq!(call_of(&out, "complete.slash"), Some(json!({"text": "/he", "session_id": scenes::SESSION})));
+    let items = json!({"items": [
+        {"text": "help", "display": "/help", "meta": "Show available commands"},
+        {"text": "heartbeat", "display": "/heartbeat", "meta": ""}]});
+    answer(&mut rt, &fake, &out, "complete.slash", items);
+    assert!(rt.find("completion-popover").is_some() && rt.find("completion-1").is_some());
+
+    // Down moves, Tab takes it: the token becomes the command and a space.
+    key(&mut rt, Key::Down);
+    key(&mut rt, Key::Tab);
+    assert_eq!(rt.state.drafts[scenes::SESSION].edit.text, "/heartbeat ");
+    assert!(rt.state.model.drafts.get(scenes::SESSION).is_some_and(|d| d == "/heartbeat "));
+    // Enter with the popover closed sends.
+    rt.frame(1.0 / 60.0);
+    let out = sent(&mut rt, &fake);
+    assert!(submits_of(&out).is_empty());
+    key(&mut rt, Key::Enter);
+    assert_eq!(submits_of(&sent(&mut rt, &fake)).len(), 1);
+}
+
+#[test]
+fn path_completion_replaces_only_the_token_enters_folders_and_escape_closes() {
+    let (mut rt, fake) = composing(idle_session);
+    typed(&mut rt, "lihat @sr");
+    let out = sent(&mut rt, &fake);
+    assert_eq!(call_of(&out, "complete.path"), Some(json!({"word": "@", "session_id": scenes::SESSION})));
+    answer(&mut rt, &fake, &out, "complete.path", json!({"items": []}));
+    let out = sent(&mut rt, &fake);
+    assert_eq!(call_of(&out, "complete.path"), Some(json!({"word": "@sr", "session_id": scenes::SESSION})));
+    let items = json!({"items": [
+        {"text": "@folder:src/", "display": "src/", "meta": "dir"},
+        {"text": "@file:srv.md", "display": "srv.md", "meta": ""}]});
+    answer(&mut rt, &fake, &out, "complete.path", items);
+    // A click takes an item; a folder is entered: no space, and its children are asked next.
+    press(&mut rt, "completion-0");
+    assert_eq!(rt.state.drafts[scenes::SESSION].edit.text, "lihat @folder:src/");
+    let out = sent(&mut rt, &fake);
+    assert_eq!(call_of(&out, "complete.path").map(|p| p["word"].clone()), Some(json!("@folder:src/")));
+
+    // Escape closes the popover and leaves the text.
+    answer(
+        &mut rt,
+        &fake,
+        &out,
+        "complete.path",
+        json!({"items": [{"text": "@file:src/a.rs", "display": "a.rs", "meta": ""}]}),
+    );
+    assert!(rt.find("completion-popover").is_some());
+    key(&mut rt, Key::Escape);
+    assert!(rt.find("completion-popover").is_none());
+    assert_eq!(rt.state.drafts[scenes::SESSION].edit.text, "lihat @folder:src/");
+    assert_eq!(rt.state.model.composers[scenes::SESSION].completion, None);
+}
+
+#[test]
+fn each_session_keeps_its_own_draft_while_the_user_looks_elsewhere() {
+    let (mut rt, _fake) = composing(|app| {
+        scenes::connected(app, 6, false);
+        scenes::open(app, scenes::messages(2), json!({}));
+    });
+    typed(&mut rt, "separuh pesan");
+    rt.update(|s, _| scenes::open_other(s, "s-3", scenes::messages(2)));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.drafts.get("s-3").is_none_or(|d| d.edit.text.is_empty()));
+    rt.update(|s, _| s.open_session(scenes::SESSION));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.drafts[scenes::SESSION].edit.text, "separuh pesan");
+    assert_eq!(rt.state.model.drafts.get(scenes::SESSION).map(String::as_str), Some("separuh pesan"));
+}
+
+#[test]
+fn dropped_files_and_a_pasted_image_become_attachments_that_hold_the_send_until_staged() {
+    use hermes_model::composer::AttachState;
+    let (mut rt, fake) = composing(idle_session);
+    let at = rt.find("composer");
+    rt.drop_files(
+        vec![std::path::PathBuf::from("/Users/me/titik.png"), std::path::PathBuf::from("/Users/me/notes.txt")],
+        at,
+    );
+    rt.frame(1.0 / 60.0);
+    let out = sent(&mut rt, &fake);
+    // The scene's gateway is the VPS: it cannot read this computer's disk, so both are read here.
+    let reads: Vec<&str> = out
+        .iter()
+        .filter_map(|c| match c {
+            Command::ReadFile { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads, ["/Users/me/titik.png", "/Users/me/notes.txt"], "{out:?}");
+    assert!(call_of(&out, "file.attach").is_none());
+    rt.update(|_, _| {});
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("attachments").is_some());
+
+    typed(&mut rt, "lihat");
+    key(&mut rt, Key::Enter);
+    assert!(submits_of(&sent(&mut rt, &fake)).is_empty(), "held while they are read and uploaded");
+    assert!(rt.state.model.composers[scenes::SESSION].attachments.iter().any(|a| a.state != AttachState::Ready));
+    // The first attachment can be removed.
+    let id = rt.state.model.composers[scenes::SESSION].attachments[0].id.clone();
+    press(&mut rt, &format!("remove-attachment-{id}"));
+    assert_eq!(rt.state.model.composers[scenes::SESSION].attachments.len(), 1);
+
+    // A pasted image goes to the gateway as base64.
+    let (mut rt, fake) = composing(idle_session);
+    let image = rune::ClipboardImage::from_rgba(2, 2, &[255u8; 16]).expect("an image");
+    rt.paste_content(rune::ClipboardContent::new("").with_image(image));
+    rt.frame(1.0 / 60.0);
+    let out = sent(&mut rt, &fake);
+    let params = call_of(&out, "image.attach_bytes").expect("staged");
+    assert_eq!(params["filename"], "pasted-image.png");
+}
+
+fn lost_and_queued(app: &mut App) {
+    scenes::connected(app, 4, false);
+    let pending = json!([
+        {"admission_id": "adm-q", "status": "queued", "text": "nanti", "input_id": "in-q", "controls": ["steer", "replace"]},
+        {"admission_id": "adm-x", "status": "queued", "text": "dari jendela lain", "controls": []},
+        {"admission_id": "adm-lost", "status": "unknown", "text": "hilang", "input_id": "in-l"}]);
+    scenes::open(app, scenes::messages(2), json!({"running": true, "pending": pending}));
+}
+
+#[test]
+fn queued_prompts_can_be_withdrawn_steered_when_offered_or_a_lost_turn_discarded() {
+    let (mut rt, fake) = scene(lost_and_queued);
+    rt.frame(0.0);
+    // The queue lists what waits behind the running turn, from any client; steer only where the
+    // gateway offers it for that row.
+    assert!(rt.find("queue").is_some() && rt.find("queue-row-adm-x").is_some());
+    assert!(rt.find("steer-queued-adm-q").is_some() && rt.find("steer-queued-adm-x").is_none());
+    press(&mut rt, "cancel-queued-adm-q");
+    let out = sent(&mut rt, &fake);
+    assert_eq!(call_of(&out, "prompt.cancel"), Some(json!({"session_id": scenes::SESSION, "admission_id": "adm-q"})));
+    press(&mut rt, "steer-queued-adm-q");
+    assert!(call_of(&sent(&mut rt, &fake), "prompt.steer_queued").is_some());
+    // The lost turn says so and is discarded, not cancelled.
+    assert!(rt.find("cancel-queued-adm-lost").is_none());
+    press(&mut rt, "discard-lost-adm-lost");
+    let out = sent(&mut rt, &fake);
+    assert_eq!(call_of(&out, "prompt.resolve_unknown").map(|p| p["admission_id"].clone()), Some(json!("adm-lost")));
+}
+
+#[test]
+fn a_failed_stop_says_why() {
+    let (mut rt, fake) = composing(running_session);
+    key(&mut rt, Key::Escape);
+    let out = sent(&mut rt, &fake);
+    let tag = out
+        .iter()
+        .find_map(|c| match c {
+            Command::Call { tag, method: "session.interrupt", .. } => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("interrupt");
+    fake.events.borrow_mut().push(Event::Answered {
+        tag,
+        result: Err(hermes_model::Failure::new("Session execution identity unavailable")),
+    });
+    rt.update(|s, _| {
+        s.poll();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("control-error").is_some());
+    let _ = (SendHow::Default, CompletionKind::Slash);
 }

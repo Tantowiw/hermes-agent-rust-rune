@@ -186,6 +186,29 @@ impl Conn {
     }
 }
 
+/// A file the user attached, read whole unless it is over `max_bytes` (its size is checked first,
+/// and the read itself is capped, so a file that grows meanwhile cannot fill memory).
+fn read_capped(path: &str, max_bytes: usize) -> Result<hermes_model::composer::FileData, String> {
+    use std::io::Read as _;
+    let name =
+        std::path::Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
+    let too_big = || format!("{name} is over {} MB.", max_bytes / (1024 * 1024));
+    let file = std::fs::File::open(path).map_err(|e| format!("{name} could not be read: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{name} could not be read: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{name} is not a file."));
+    }
+    if usize::try_from(meta.len()).map_or(true, |len| len > max_bytes) {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{name} could not be read: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(too_big());
+    }
+    Ok(hermes_model::composer::FileData { name, bytes })
+}
+
 fn failure_of(e: RpcError) -> Failure {
     Failure { code: Some(e.code), message: e.message, data: e.data }
 }
@@ -309,6 +332,15 @@ impl Worker {
                 self.wanted = Some(Wanted { epoch, connection_id, remember });
                 return self.connect().await;
             }
+            Command::ReadFile { session_id, id, path, max_bytes } => {
+                // Disk, not the gateway: it needs no connection, and never blocks the loop.
+                let queue = self.queue.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = read_capped(&path, max_bytes);
+                    queue.push_all([Event::FileRead { session_id, id, result }]);
+                });
+                return;
+            }
             Command::Reconnect => {
                 // A connection that could not be built, gave up, or needs a sign-in is built again
                 // from the store (a sign-in or a fixed entry lands there); a live one retries now.
@@ -329,7 +361,7 @@ impl Worker {
         };
         let now = conn.driver.now();
         let out = match command {
-            Command::Connect { .. } => return,
+            Command::Connect { .. } | Command::ReadFile { .. } => return,
             Command::Call { tag, method, params } => {
                 let (id, out) = conn.gateway.call(now, method, params, Timeout::Default);
                 // Before `apply`: an answer can already be in `out` (not connected).

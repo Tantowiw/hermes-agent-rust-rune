@@ -189,6 +189,12 @@ const SCENES: &[Scene] = &[
     ("replay-gap", scenes::replay_gap),
     ("model-picker", scenes::model_picker),
     ("model-confirm", scenes::model_confirm),
+    ("composer", scenes::composer),
+    ("composer-busy", scenes::composer_busy),
+    ("composer-slash", scenes::composer_slash),
+    ("composer-path", scenes::composer_path),
+    ("composer-attachments", scenes::composer_attachments),
+    ("queue", scenes::queue),
     ("streaming-dark", |s| {
         s.dark = true;
         scenes::streaming(s);

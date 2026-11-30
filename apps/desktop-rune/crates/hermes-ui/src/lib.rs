@@ -13,9 +13,12 @@
 //!   a failed edit), the transcript and the turn's status.
 //! - [`transcript`]: the rows of a transcript (a virtual list in a bottom-sticking scroll:
 //!   Markdown replies, tool pills, collapsible reasoning, notices, queued inputs).
+//! - [`composer`]: the message field (a draft per session), completions at the caret, attachments
+//!   and the send / queue / steer / stop buttons.
 //! - [`model_menu`]: the model picker and the confirmation a guarded model asks for.
 
 pub mod chat;
+pub mod composer;
 pub mod connection;
 pub mod model_menu;
 pub mod scenes;
@@ -76,6 +79,15 @@ pub struct App {
     pub width: f32,
     /// On a narrow window the session list and the open session take turns: which is shown.
     pub show_sessions: bool,
+    /// Each session's message field.
+    pub drafts: std::collections::BTreeMap<String, composer::Draft>,
+    /// The field before a session is open.
+    pub scratch: TextEdit,
+    /// The token the completion popover is for, and which of its items is highlighted.
+    pub trigger: Option<composer::Trigger>,
+    pub pick: usize,
+    /// The user moved the highlight (Enter then takes it).
+    pub moved: bool,
     markdown: [MarkdownStyle; 2],
     outbox: Vec<Command>,
     port: Option<Box<dyn Port>>,
@@ -93,6 +105,11 @@ impl Default for App {
             menu: Menu::Closed,
             width: 960.0,
             show_sessions: true,
+            drafts: std::collections::BTreeMap::new(),
+            scratch: TextEdit::default(),
+            trigger: None,
+            pick: 0,
+            moved: false,
             markdown: [MarkdownStyle::neutral(false), MarkdownStyle::neutral(true)],
             outbox: Vec::new(),
             port: None,
@@ -133,6 +150,8 @@ impl App {
         for event in events {
             self.dispatch(event);
         }
+        // A refused send gave the words back, or the model changed the draft some other way.
+        self.reconcile_drafts();
         if let Some(port) = &self.port
             && !self.outbox.is_empty()
         {
@@ -164,10 +183,12 @@ impl App {
 
     /// Show a session: read it, watch it.
     pub fn open_session(&mut self, session_id: &str) {
+        self.close_popover();
         self.rename = None;
         self.menu = Menu::Closed;
         self.show_sessions = false;
         self.dispatch(Event::OpenSession { session_id: session_id.to_owned() });
+        self.reconcile_drafts();
     }
 
     /// Open or close a transcript row's details.
@@ -284,6 +305,10 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if !list_only {
         root = root.child(main);
+    }
+    // After everything else, so it is above it.
+    if let Some(popover) = composer::popover(s, cx) {
+        root = root.child(popover);
     }
     root
 }

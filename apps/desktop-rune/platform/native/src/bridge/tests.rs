@@ -235,3 +235,24 @@ fn the_bridge_lists_the_connections_then_reports_a_connection_it_cannot_dial_und
     );
     drop(bridge);
 }
+
+#[test]
+fn an_attached_file_is_read_whole_unless_it_is_too_big_missing_or_not_a_file() {
+    let dir = std::env::temp_dir().join(format!("hermes-readfile-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let small = dir.join("catatan.txt");
+    std::fs::write(&small, b"halo").expect("file");
+    let read = read_capped(small.to_str().expect("utf-8 path"), 1024).expect("read");
+    assert_eq!((read.name.as_str(), read.bytes.as_slice()), ("catatan.txt", &b"halo"[..]));
+
+    // Exactly the cap is fine; one byte over is refused (by name, in words).
+    assert!(read_capped(small.to_str().expect("path"), 4).is_ok());
+    let why = read_capped(small.to_str().expect("path"), 3).expect_err("over the cap");
+    assert!(why.contains("catatan.txt is over"), "{why}");
+
+    let missing = read_capped(dir.join("nope.txt").to_str().expect("path"), 1024).expect_err("missing");
+    assert!(missing.contains("nope.txt could not be read"), "{missing}");
+    let not_a_file = read_capped(dir.to_str().expect("path"), 1024).expect_err("a directory");
+    assert!(not_a_file.contains("is not a file"), "{not_a_file}");
+    let _ = std::fs::remove_dir_all(dir);
+}

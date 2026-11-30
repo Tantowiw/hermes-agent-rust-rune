@@ -18,7 +18,19 @@ const AT: &str = "1";
 /// A phone-width window: these scenes are also captured at it (`<scene>@narrow.png`), where the
 /// list and the session take turns.
 const NARROW_SIZE: &str = "390x700";
-const NARROW: &[&str] = &["ready", "empty-session", "streaming", "tools", "model-picker", "model-confirm"];
+const NARROW: &[&str] = &[
+    "ready",
+    "empty-session",
+    "streaming",
+    "tools",
+    "model-picker",
+    "model-confirm",
+    "composer",
+    "composer-busy",
+    "composer-slash",
+    "composer-attachments",
+    "queue",
+];
 
 pub fn golden(args: &[String]) -> ExitCode {
     let update = args.iter().any(|a| a == "--update");

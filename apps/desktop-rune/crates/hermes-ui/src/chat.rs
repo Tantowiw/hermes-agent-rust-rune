@@ -1,7 +1,7 @@
 //! The main pane: the open session, or what to do when none is.
 
-use crate::widgets::{button, dot, link, muted};
-use crate::{App, Menu, connection, model_menu, transcript};
+use crate::widgets::{button, dot, link};
+use crate::{App, Menu, composer, connection, model_menu, transcript};
 use hermes_gateway::Status;
 use hermes_model::edits::{Edit, EditState};
 use hermes_model::{Event, OpenSession};
@@ -42,7 +42,7 @@ fn session_pane(s: &App, open: &OpenSession, cx: &mut Cx<App>) -> El {
     if let Some(todos) = todos(s, open) {
         out = out.child(todos);
     }
-    out.child(transcript::view(s, cx)).child(footer(s))
+    out.child(transcript::view(s, cx)).child(composer::view(s, open, cx))
 }
 
 fn header(s: &App, open: &OpenSession) -> El {
@@ -228,14 +228,4 @@ fn todos(s: &App, open: &OpenSession) -> Option<El> {
         );
     }
     Some(panel)
-}
-
-/// Where the composer will be.
-fn footer(s: &App) -> El {
-    col()
-        .key("composer-placeholder")
-        .w_full()
-        .px(16.0)
-        .py(12.0)
-        .child(muted("Sending messages comes next. For now, reply in the Hermes app.", s.dark))
 }

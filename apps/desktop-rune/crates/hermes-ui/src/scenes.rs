@@ -75,6 +75,17 @@ pub fn open(app: &mut App, messages: Vec<Value>, extra: Value) {
             app.dispatch(Event::Answered { tag, result: Ok(snapshot.clone()) });
         }
     }
+    // Reading the session asks for how it takes messages while it works: `interrupt`, the
+    // desktop's default, unless a scene says otherwise (`busy_mode`).
+    busy_mode(app, SESSION, "interrupt");
+}
+
+/// The busy-input mode (`interrupt`, `queue` or `steer`) the gateway says `session` has: the
+/// answer to the `config.get` that reading it asked.
+pub fn busy_mode(app: &mut App, session: &str, mode: &str) {
+    take(app);
+    let tag = Tag::BusyMode { epoch: epoch(app), session_id: session.to_owned() };
+    app.dispatch(Event::Answered { tag, result: Ok(json!({"key": "busy", "value": mode})) });
     take(app);
 }
 
@@ -258,5 +269,105 @@ pub fn open_other(app: &mut App, id: &str, messages: Vec<Value>) {
             app.dispatch(Event::Answered { tag, result: Ok(snapshot.clone()) });
         }
     }
+    busy_mode(app, id, "interrupt");
+}
+
+/// Put `text` in the open session's field, the caret at its end, as typing it would.
+fn type_text(app: &mut App, text: &str) {
+    let edit = app.draft_mut();
+    edit.replace_text(text);
+    edit.anchor = edit.text.len();
+    edit.focus = edit.text.len();
+    edit.focused = true;
+    app.draft_changed();
+}
+
+/// Answer the completion the typing asked for.
+fn completed(app: &mut App, answer: Value) {
+    for command in take(app) {
+        if let Command::Call { tag: tag @ Tag::Complete { .. }, .. } = command {
+            app.dispatch(Event::Answered { tag, result: Ok(answer.clone()) });
+        }
+    }
+    take(app);
+}
+
+/// An idle session with a message half typed.
+pub fn composer(app: &mut App) {
+    connected(app, 12, false);
+    open(app, messages(4), json!({}));
+    type_text(app, "Tolong ringkas bagian reconnect di gateway, lalu bandingkan dengan Electron.");
+    take(app);
+}
+
+/// A turn running and a message typed: the main button redirects, and Steer is a button of its own.
+pub fn composer_busy(app: &mut App) {
+    streaming(app);
+    type_text(app, "Singkat saja, tanpa kode.");
+    take(app);
+}
+
+/// `/he` typed, its completions on offer above the caret.
+pub fn composer_slash(app: &mut App) {
+    connected(app, 12, false);
+    open(app, messages(4), json!({}));
+    type_text(app, "/he");
+    completed(
+        app,
+        json!({"items": [
+            {"text": "help", "display": "/help", "meta": "Show available commands"},
+            {"text": "heartbeat", "display": "/heartbeat", "meta": "Check the gateway heartbeat"},
+            {"text": "history", "display": "/history", "meta": "Show this session's history"}]}),
+    );
+}
+
+/// A path being completed in the middle of a message.
+pub fn composer_path(app: &mut App) {
+    connected(app, 12, false);
+    open(app, messages(4), json!({}));
+    type_text(app, "Baca @src/");
+    completed(
+        app,
+        json!({"items": [
+            {"text": "@file:src/lib.rs", "display": "src/lib.rs", "meta": ""},
+            {"text": "@file:src/main.rs", "display": "src/main.rs", "meta": ""},
+            {"text": "@folder:src/bin/", "display": "src/bin/", "meta": "dir"}]}),
+    );
+}
+
+/// Attachments: one staged, one still being read, one the gateway cannot take.
+pub fn composer_attachments(app: &mut App) {
+    use hermes_model::composer::{AttachItem, Source};
+    connected(app, 12, false);
+    open(app, messages(4), json!({}));
+    let item = |id: &str, source: Source| AttachItem { id: id.into(), source };
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    app.dispatch(Event::Attach {
+        session_id: SESSION.into(),
+        items: vec![
+            item("a1", Source::Bytes { name: "layar-error.png".into(), bytes: png }),
+            item("a2", Source::Bytes { name: "dokumen.pdf".into(), bytes: b"%PDF-1.4".to_vec() }),
+            item("a3", Source::Path("/Users/me/Desktop/catatan-rapat.txt".into())),
+        ],
+    });
+    for command in take(app) {
+        if let Command::Call { tag: tag @ Tag::Attach { .. }, method: "image.attach_bytes", .. } = command {
+            let staged = json!({"attached": true, "path": "/cache/images/up_1.png", "mime": "image/png"});
+            app.dispatch(Event::Answered { tag, result: Ok(staged) });
+        }
+    }
+    take(app);
+    type_text(app, "Apa yang salah di layar ini?");
+    take(app);
+}
+
+/// The queue behind a running turn: two waiting prompts (one steerable) and a lost one.
+pub fn queue(app: &mut App) {
+    connected(app, 12, false);
+    let pending = json!([
+        {"admission_id": "adm-q", "status": "queued", "text": "Setelah itu, jalankan tesnya", "controls": ["steer", "replace"]},
+        {"admission_id": "adm-x", "status": "queued", "text": "Dari jendela lain: ringkas hasilnya", "controls": []},
+        {"admission_id": "adm-lost", "status": "unknown", "text": "Turn yang hilang saat restart"}]);
+    open(app, messages(4), json!({"running": true, "pending": pending}));
     take(app);
 }

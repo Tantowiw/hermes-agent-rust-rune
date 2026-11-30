@@ -54,7 +54,8 @@ async fn run(iso: &mut Isolation) -> R<()> {
     let (found, facts) = iso.resolve().await?;
     let facts = facts.ok_or("resolve gave no facts")?;
     ok("hermes", found);
-    iso.start_mock(5, 0.01).await?;
+    // Long enough (about 6 s) to send, queue, steer and stop while a turn runs.
+    iso.start_mock(40, 0.15).await?;
     let sid = make_session(iso, &facts).await?;
     ok("a session with a reply", &sid);
     // The rest happens on the bridge's thread; this one only drives the UI loop.
@@ -286,6 +287,8 @@ fn operate(
     let rows = rt.state.active().map_or(0, |o| o.transcript.rows.len());
     ok("a stored session opens", format!("{rows} rows, revision {:?}", rt.state.active().and_then(|o| o.revision)));
 
+    compose(rt, seen, frame)?;
+
     rt.update(|s, _| {
         s.start_rename();
         if let Some(draft) = s.rename.as_mut() {
@@ -358,4 +361,198 @@ fn operate(
     }
     ok("archive", "gone from the list, and still gone after a refresh");
     Ok(())
+}
+
+/// Type `text` into the open session's field, as a user would, and leave the caret at its end.
+fn type_into(rt: &mut Runtime<App>, text: &str) {
+    let text = text.to_owned();
+    rt.update(move |s, _| {
+        let edit = s.draft_mut();
+        edit.replace_text(&text);
+        edit.anchor = edit.text.len();
+        edit.focus = edit.text.len();
+        edit.focused = true;
+        s.draft_changed();
+    });
+}
+
+fn control_error(s: &App) -> Option<String> {
+    s.active().and_then(|o| o.control_error.clone())
+}
+
+fn queue_texts(s: &App) -> Vec<String> {
+    s.active().map(|o| o.queue().into_iter().map(|q| q.text).collect()).unwrap_or_default()
+}
+
+/// What a user does in the composer, against the real gateway: send, redirect, queue and withdraw,
+/// steer, stop, complete, attach. The gateway's own rules answer each one.
+fn compose(
+    rt: &mut Runtime<App>,
+    seen: &mut Vec<String>,
+    frame: &dyn Fn(&mut Runtime<App>, &mut Vec<String>),
+) -> R<()> {
+    use hermes_model::composer::{AttachItem, AttachState, BusyLoad, SendHow, Source};
+    let running = |s: &App| s.active().is_some_and(|o| o.running);
+    let idle_with = |s: &App, text: &str| {
+        s.active().is_some_and(|o| {
+            !o.running
+                && o.transcript
+                    .rows
+                    .iter()
+                    .any(|r| matches!(&r.entry, hermes_model::transcript::Entry::User(u) if u.text.contains(text)))
+        })
+    };
+    let sid = rt.state.model.active_session.clone().ok_or("no session on screen")?;
+
+    // How this session takes messages while it works: asked once the session was read.
+    until(rt, seen, frame, "the busy mode", |s| matches!(s.model.busy_modes.get(&sid), Some(BusyLoad::Loaded(_))))?;
+    let mode = rt.state.model.busy_modes.get(&sid).copied();
+    ok("busy mode read (config.get busy)", format!("{mode:?}"));
+
+    // 1. A plain send, through the journal, starts a turn.
+    type_into(rt, "halo lagi");
+    rt.update(|s, _| s.send(SendHow::Default));
+    until(rt, seen, frame, "the turn starts", |s| running(s))?;
+    ok("send while idle", "journaled, admitted, the turn runs");
+
+    // 2. A message while it runs: redirected (the desktop default), accepted by the gateway.
+    type_into(rt, "lebih singkat");
+    rt.update(|s, _| s.send(SendHow::Default));
+    until(rt, seen, frame, "the redirect or its refusal", |s| {
+        control_error(s).is_some()
+            || s.active().is_some_and(|o| {
+                o.transcript.rows.iter().any(|r| {
+                    matches!(&r.entry, hermes_model::transcript::Entry::Notice { text, .. } if text.contains("lebih singkat"))
+                }) || o.transcript.queued.iter().any(|u| u.text == "lebih singkat")
+            })
+    })?;
+    if let Some(why) = control_error(&rt.state) {
+        return Err(format!("the redirect failed: {why}"));
+    }
+    ok("send while running (the busy mode)", format!("{mode:?} accepted by the gateway"));
+
+    // 3. Queue behind the turn with Cmd+Enter, see it in the gateway's queue, withdraw it.
+    until(rt, seen, frame, "a turn is running", |s| running(s))?;
+    type_into(rt, "antre satu");
+    rt.update(|s, _| s.send(SendHow::Queue));
+    until(rt, seen, frame, "the queued prompt shows in the queue", |s| {
+        queue_texts(s).iter().any(|t| t == "antre satu")
+    })?;
+    let admission = rt
+        .state
+        .active()
+        .and_then(|o| o.queue().into_iter().find(|q| q.text == "antre satu"))
+        .map(|q| q.admission_id)
+        .ok_or("no admission for the queued prompt")?;
+    let id = sid.clone();
+    rt.update(move |s, _| s.dispatch(hermes_model::Event::CancelQueued { session_id: id, admission_id: admission }));
+    until(rt, seen, frame, "the queued prompt is withdrawn", |s| !queue_texts(s).iter().any(|t| t == "antre satu"))?;
+    if let Some(why) = control_error(&rt.state) {
+        return Err(format!("prompt.cancel failed: {why}"));
+    }
+    ok("queue, then cancel (prompt.cancel)", "it reached the gateway's queue and left it");
+
+    // 4. Steer the running turn with the button.
+    until(rt, seen, frame, "a turn is running", |s| running(s))?;
+    type_into(rt, "pakai bahasa Indonesia");
+    rt.update(|s, _| s.send(SendHow::Steer));
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(3) {
+        frame(rt, seen);
+    }
+    if let Some(why) = control_error(&rt.state) {
+        return Err(format!("the steer failed: {why}"));
+    }
+    ok("steer (session.steer)", "accepted at the generation the app tracked");
+
+    // 5. Stop with Esc-equivalent: the turn ends.
+    until(rt, seen, frame, "a turn is running", |s| running(s))?;
+    rt.update(|s, _| s.stop());
+    until(rt, seen, frame, "the turn stops", |s| !running(s))?;
+    if let Some(why) = control_error(&rt.state) {
+        return Err(format!("session.interrupt failed: {why}"));
+    }
+    ok("stop (session.interrupt)", "the turn ended");
+
+    // 6. Completions from the gateway: a slash command and a path.
+    type_into(rt, "/he");
+    until(rt, seen, frame, "slash completions", |s| s.completions().iter().any(|i| i.display == "/help"))?;
+    ok("slash completion (complete.slash)", format!("{} items", rt.state.completions().len()));
+    type_into(rt, "lihat @");
+    until(rt, seen, frame, "path completions", |s| !s.completions().is_empty())?;
+    ok("path completion (complete.path)", format!("{} items", rt.state.completions().len()));
+    type_into(rt, "");
+    rt.update(|s, _| s.close_popover());
+
+    // 7. Attachments: an image from the clipboard, a file by path; both staged by the gateway, and
+    // both ride in the next message.
+    let png = base64_png();
+    /// The attached file's directory goes on every path out, a failed check included.
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("hermes-f2-attach-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _cleanup = Dir(dir.clone());
+    let note = dir.join("catatan.txt");
+    std::fs::write(&note, "isi catatan").map_err(|e| e.to_string())?;
+    let (id, note_path) = (sid.clone(), note.to_string_lossy().into_owned());
+    rt.update(move |s, _| {
+        let items = vec![
+            AttachItem { id: "img".into(), source: Source::Bytes { name: "titik.png".into(), bytes: png } },
+            AttachItem { id: "txt".into(), source: Source::Path(note_path) },
+        ];
+        s.dispatch(hermes_model::Event::Attach { session_id: id, items });
+    });
+    until(rt, seen, frame, "the attachments are staged", |s| {
+        s.model.composers.get(&sid).is_some_and(|c| {
+            c.attachments.len() == 2
+                && c.attachments.iter().all(|a| matches!(a.state, AttachState::Ready | AttachState::Failed(_)))
+        })
+    })?;
+    let states: Vec<String> = rt
+        .state
+        .model
+        .composers
+        .get(&sid)
+        .map(|c| c.attachments.iter().map(|a| format!("{} {:?}", a.name, a.state)).collect())
+        .unwrap_or_default();
+    if rt.state.model.composers.get(&sid).is_none_or(|c| c.attachments.iter().any(|a| a.state != AttachState::Ready)) {
+        return Err(format!("an attachment was not staged: {states:?}"));
+    }
+    ok("attachments staged by the gateway", states.join(", "));
+    type_into(rt, "apa isi lampiran ini?");
+    rt.update(|s, _| s.send(SendHow::Default));
+    until(rt, seen, frame, "the message with attachments is answered", |s| {
+        idle_with(s, "apa isi lampiran") && !running(s)
+    })?;
+    let text = rt
+        .state
+        .active()
+        .and_then(|o| {
+            o.transcript.rows.iter().rev().find_map(|r| match &r.entry {
+                hermes_model::transcript::Entry::User(u) if u.text.contains("apa isi lampiran") => Some(u.text.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default();
+    // The gateway names the file by the path it stored it under.
+    if !(text.contains("@file:") && text.contains("catatan.txt")) {
+        return Err(format!("the file reference is not in the message: {text:?}"));
+    }
+    ok("send with attachments", format!("the message carries {:?}", text.lines().next().unwrap_or_default()));
+    Ok(())
+}
+
+/// A 1x1 PNG.
+fn base64_png() -> Vec<u8> {
+    vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+        0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc, 0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80,
+        0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]
 }
