@@ -1,5 +1,7 @@
 //! Desktop driver for the Hermes portable core (plan §2.4, `platform/native`).
 //!
+//! - [`bridge`] runs the active connection's `Driver` + `Gateway` on a thread of its own for the
+//!   app: model commands in, model events out, one UI wake per batch.
 //! - [`Driver`] executes core [`Effect`]s with tokio: WebSockets (tokio-tungstenite), HTTP
 //!   (reqwest, system trust store, no proxy, no redirects), timers and ticket mints, and reports
 //!   what happens as [`Input`]s on a channel.
@@ -26,6 +28,7 @@
 //! the probe of what the host supports and the forward of the gateway's loopback port.
 
 mod attach;
+pub mod bridge;
 mod browser;
 mod clock;
 /// The gateway's local control socket (POSIX hosts with peer credentials).

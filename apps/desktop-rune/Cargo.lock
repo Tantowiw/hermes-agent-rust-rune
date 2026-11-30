@@ -1386,6 +1386,8 @@ dependencies = [
 name = "hermes-desktop"
 version = "0.0.0"
 dependencies = [
+ "hermes-gateway",
+ "hermes-model",
  "hermes-native",
  "hermes-ui",
  "rune",
@@ -1426,6 +1428,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hermes-gateway",
+ "hermes-model",
  "hermes-platform",
  "hermes-proto",
  "hermes-store",
@@ -1473,6 +1476,8 @@ dependencies = [
 name = "hermes-ui"
 version = "0.0.0"
 dependencies = [
+ "hermes-gateway",
+ "hermes-model",
  "rune",
 ]
 
@@ -4060,9 +4065,11 @@ name = "spike-gate"
 version = "0.0.0"
 dependencies = [
  "hermes-gateway",
+ "hermes-model",
  "hermes-native",
  "hermes-platform",
  "hermes-proto",
+ "hermes-ui",
  "hermes-wire",
  "rune",
  "rune-kit",

@@ -12,9 +12,11 @@ rune = { workspace = true, default-features = true }
 rune-kit = { workspace = true, features = ["markdown"] }
 tokio = { version = "1", features = ["rt", "time", "macros", "process", "io-util", "sync", "signal"] }
 hermes-gateway.workspace = true
+hermes-model.workspace = true
 hermes-native.workspace = true
 hermes-platform.workspace = true
 hermes-proto.workspace = true
+hermes-ui.workspace = true
 hermes-wire.workspace = true
 serde_json.workspace = true
 sha2 = { version = "0.10", default-features = false }

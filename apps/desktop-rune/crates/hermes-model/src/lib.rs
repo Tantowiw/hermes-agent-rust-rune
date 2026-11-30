@@ -203,11 +203,13 @@ impl Tag {
 /// What the app carries out.
 #[derive(Clone, PartialEq)]
 pub enum Command {
-    /// Dial this saved connection (`None`: the local gateway) and remember it as last used. Every
-    /// event of the gateway it makes comes back as [`Event::Gateway`] with this `epoch`.
+    /// Dial this saved connection (`None`: the local gateway). Every event of the gateway it makes
+    /// comes back as [`Event::Gateway`] with this `epoch`. `remember`: the user chose it, so once
+    /// it connects it is saved as the last used (the launch pick is not: it may be a fallback).
     Connect {
         epoch: u64,
         connection_id: Option<String>,
+        remember: bool,
     },
     /// A gateway call whose answer comes back as [`Event::Answered`] with `tag`.
     Call {
@@ -236,6 +238,9 @@ pub enum Command {
         request_id: String,
         result: Result<Value, String>,
     },
+    /// Try the connection again now (`Gateway::start`: after a permanent failure, or to skip a
+    /// reconnect's wait).
+    Reconnect,
 }
 
 /// What happened.
@@ -294,6 +299,8 @@ pub enum Event {
         request_id: String,
         reason: String,
     },
+    /// The user asks to try the connection again.
+    Reconnect,
 }
 
 /// The whole app state.
@@ -305,6 +312,8 @@ pub struct State {
     /// A connection was chosen (the first `ConnectionsLoaded`, or the user).
     pub connected: bool,
     pub status: Option<Status>,
+    /// This connection was ready at least once (a reconnect is then a drop, not a first try).
+    pub ever_ready: bool,
     pub sessions: SessionList,
     pub open: BTreeMap<String, OpenSession>,
     /// The session on screen.
@@ -358,9 +367,12 @@ impl fmt::Debug for Len<'_> {
 impl fmt::Debug for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Command::Connect { epoch, connection_id } => {
-                f.debug_struct("Connect").field("epoch", epoch).field("connection_id", connection_id).finish()
-            }
+            Command::Connect { epoch, connection_id, remember } => f
+                .debug_struct("Connect")
+                .field("epoch", epoch)
+                .field("connection_id", connection_id)
+                .field("remember", remember)
+                .finish(),
             Command::Call { tag, method, params } => f
                 .debug_struct("Call")
                 .field("tag", tag)
@@ -375,6 +387,7 @@ impl fmt::Debug for Command {
             }
             Command::RetryInput { input_id } => f.debug_struct("RetryInput").field("input_id", input_id).finish(),
             Command::DiscardInput { input_id } => f.debug_struct("DiscardInput").field("input_id", input_id).finish(),
+            Command::Reconnect => f.write_str("Reconnect"),
             Command::Respond { request_id, result } => f
                 .debug_struct("Respond")
                 .field("request_id", request_id)
@@ -430,6 +443,7 @@ impl fmt::Debug for Event {
             Event::DeclineRequest { request_id, reason } => {
                 f.debug_struct("DeclineRequest").field("request_id", request_id).field("reason", &Len(reason)).finish()
             }
+            Event::Reconnect => f.write_str("Reconnect"),
         }
     }
 }
@@ -467,7 +481,7 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
                 let usable = |id: &String| state.connections.iter().any(|c| &c.id == id && c.unusable.is_none());
                 let pick = last_used.filter(usable).filter(|id| id != "local");
                 state.active_connection = pick.clone();
-                out.push(Command::Connect { epoch: state.epoch, connection_id: pick });
+                out.push(Command::Connect { epoch: state.epoch, connection_id: pick, remember: false });
             }
         }
         Event::SelectConnection { connection_id } => {
@@ -482,7 +496,7 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
                     epoch: state.epoch + 1,
                     ..State::default()
                 };
-                out.push(Command::Connect { epoch: state.epoch, connection_id });
+                out.push(Command::Connect { epoch: state.epoch, connection_id, remember: true });
             }
         }
         Event::Gateway { epoch, event } => {
@@ -529,6 +543,11 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         }
         Event::AnswerRequest { request_id, value } => respond(state, request_id, Ok(value), &mut out),
         Event::DeclineRequest { request_id, reason } => respond(state, request_id, Err(reason), &mut out),
+        Event::Reconnect => {
+            if state.connected {
+                out.push(Command::Reconnect);
+            }
+        }
     }
     out
 }
@@ -593,6 +612,7 @@ fn gateway(state: &mut State, event: GatewayEvent, out: &mut Vec<Command>) {
     match event {
         GatewayEvent::Status(status) => {
             let ready = status == Status::Ready && state.status.as_ref() != Some(&Status::Ready);
+            state.ever_ready |= status == Status::Ready;
             state.status = Some(status);
             if ready {
                 list_sessions(state, out);

@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 rune.workspace = true
+hermes-model.workspace = true
+hermes-gateway.workspace = true
 
 [lints]
 workspace = true

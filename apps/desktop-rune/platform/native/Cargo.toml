@@ -9,7 +9,9 @@ publish.workspace = true
 
 [dependencies]
 hermes-gateway.workspace = true
+hermes-model.workspace = true
 hermes-platform.workspace = true
+hermes-proto.workspace = true
 hermes-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true

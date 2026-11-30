@@ -94,11 +94,17 @@ fn the_last_used_connection_opens_unless_it_cannot_be_used_and_only_once() {
     let loaded =
         |last: &str| Event::ConnectionsLoaded { connections: connections.clone(), last_used: Some(last.into()) };
     let mut state = State::default();
-    assert_eq!(step(&mut state, loaded("vps")), [Command::Connect { epoch: 0, connection_id: Some("vps".into()) }]);
+    assert_eq!(
+        step(&mut state, loaded("vps")),
+        [Command::Connect { epoch: 0, connection_id: Some("vps".into()), remember: false }]
+    );
     assert!(step(&mut state, loaded("vps")).is_empty(), "a reload connects nothing");
 
     let mut state = State::default();
-    assert_eq!(step(&mut state, loaded("sealed")), [Command::Connect { epoch: 0, connection_id: None }]);
+    assert_eq!(
+        step(&mut state, loaded("sealed")),
+        [Command::Connect { epoch: 0, connection_id: None, remember: false }]
+    );
     // Nothing saved at all: the local gateway, once.
     let mut state = State::default();
     let none = Event::ConnectionsLoaded { connections: vec![], last_used: None };
@@ -112,7 +118,7 @@ fn switching_gateways_carries_only_the_drafts_and_the_old_ones_answers_are_ignor
     let list = call_tag(&ready(&mut state), "session.list");
     step(&mut state, Event::DraftChanged { session_id: "s1".into(), text: "belum terkirim".into() });
     let out = step(&mut state, Event::SelectConnection { connection_id: Some("vps".into()) });
-    assert_eq!(out, [Command::Connect { epoch: 1, connection_id: Some("vps".into()) }]);
+    assert_eq!(out, [Command::Connect { epoch: 1, connection_id: Some("vps".into()), remember: true }]);
     assert!(state.open.is_empty() && state.status.is_none());
     assert_eq!(state.drafts["s1"], "belum terkirim");
     // The new gateway lists first; the old one's late answer (same generation 1) changes nothing.

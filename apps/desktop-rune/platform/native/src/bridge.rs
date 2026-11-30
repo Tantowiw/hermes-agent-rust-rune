@@ -1,0 +1,498 @@
+//! The app's bridge between `hermes_model` and the gateway (plan §2.4, the pattern spike S1
+//! measured): a thread of its own runs a tokio runtime holding one [`Driver`] and one [`Gateway`]
+//! for the active connection. What the gateway reports is turned into model [`Event`]s and
+//! collected in a [`Queue`] that wakes the UI once per batch; the UI's `poll` drains it into
+//! `hermes_model::step` and sends the [`Command`]s that returns back here over a channel.
+//!
+//! - One driver per gateway (`Driver`'s contract): a [`Command::Connect`] drops the previous pair
+//!   (after `Gateway::stop`) and builds a new one for that saved connection: the local gateway
+//!   (found and started like Electron does), an SSH host (`Driver::with_ssh`), or a remote URL
+//!   with a token or an OAuth sign-in (`Gateway::remote`, its sign-in in the shared token store).
+//! - Every event of a connection carries the epoch its `Connect` named, so the model ignores a
+//!   gateway it already left.
+//! - A call's answer comes back as [`Event::Answered`] with the [`Tag`] it was asked with.
+//! - The registry is read at start and again whenever its file changes
+//!   ([`Event::ConnectionsLoaded`]: the connections, and the one the user's launch mode opens). A
+//!   connection the user picked is saved as `lastUsed` once it connects, as Electron does.
+//! - "Try again" ([`Command::Reconnect`]) rebuilds a connection that could not be built, gave up
+//!   or needs a sign-in, from what the store holds now; a command with no connection is answered
+//!   (a call fails, an input is not sent), so the model never waits on it.
+
+use crate::attach::HermesCommand;
+use crate::driver::Driver;
+use crate::remote;
+use crate::resolve::LocalFacts;
+use crate::ssh::{SshEntry, SshLink};
+use crate::store::Stores;
+use hermes_gateway::{CallFailure, CallId, Gateway, GatewayConfig, GatewayEvent, Output, Status, SubmissionEvent};
+use hermes_model::{Command, Connection, Event, Failure, Tag};
+use hermes_platform::Input;
+use hermes_proto::{RpcError, Timeout};
+use hermes_store::registry;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use tokio::sync::mpsc;
+
+/// What the bridge needs to dial.
+#[derive(Clone)]
+pub struct BridgeConfig {
+    /// The version the client announces.
+    pub version: String,
+    /// The machine's shared stores (saved connections, sign-ins).
+    pub stores: Stores,
+    /// How to run the local `hermes` (its program is found by `resolve_hermes`; its home and
+    /// environment are used as given).
+    pub local: HermesCommand,
+    pub facts: LocalFacts,
+    /// The app's durable store (the input journal); `None` journals nothing.
+    pub kv_root: Option<PathBuf>,
+    /// Where SSH control sockets live (short: `sun_path` is 104 bytes on macOS).
+    pub ssh_control_dir: PathBuf,
+}
+
+/// Events for the UI, waking it once per batch: a push onto an empty queue wakes it; pushes onto
+/// a queue the UI has not drained yet do not.
+pub struct Queue<T> {
+    items: Mutex<Vec<T>>,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+impl<T> Queue<T> {
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Queue<T> {
+        Queue { items: Mutex::new(Vec::new()), wake: Box::new(wake) }
+    }
+
+    /// Add a batch, in order; whether it woke the UI.
+    pub fn push_all(&self, batch: impl IntoIterator<Item = T>) -> bool {
+        let mut items = self.items.lock().unwrap_or_else(PoisonError::into_inner);
+        let was_empty = items.is_empty();
+        items.extend(batch);
+        let wake = was_empty && !items.is_empty();
+        drop(items);
+        if wake {
+            (self.wake)();
+        }
+        wake
+    }
+
+    /// Everything pushed so far, in order.
+    pub fn drain(&self) -> Vec<T> {
+        std::mem::take(&mut *self.items.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// The running bridge. Dropping it stops the gateway and joins the thread.
+pub struct Bridge {
+    commands: Option<mpsc::UnboundedSender<Command>>,
+    events: Arc<Queue<Event>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Bridge {
+    /// Start the thread; `wake` is called (from that thread) when events wait in an empty queue.
+    pub fn start(config: BridgeConfig, wake: impl Fn() + Send + Sync + 'static) -> std::io::Result<Bridge> {
+        let events = Arc::new(Queue::new(wake));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queue = events.clone();
+        let thread = std::thread::Builder::new().name("hermes-bridge".into()).spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            match runtime {
+                Ok(rt) => rt.block_on(Worker::new(config, queue).run(rx)),
+                Err(e) => {
+                    let reason = format!("the network runtime did not start: {e}");
+                    queue.push_all([Event::Gateway {
+                        epoch: 0,
+                        event: GatewayEvent::Status(Status::Failed { reason }),
+                    }]);
+                }
+            }
+        })?;
+        Ok(Bridge { commands: Some(tx), events, thread: Some(thread) })
+    }
+
+    /// Carry out the model's commands, in order.
+    pub fn send(&self, commands: impl IntoIterator<Item = Command>) {
+        if let Some(tx) = &self.commands {
+            for command in commands {
+                let _ = tx.send(command);
+            }
+        }
+    }
+
+    /// The events reported since the last drain, in order.
+    pub fn drain(&self) -> Vec<Event> {
+        self.events.drain()
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        // Closing the channel ends the worker's loop, which stops the gateway.
+        self.commands = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// One connection: its gateway, the driver serving it, and the calls waiting for an answer.
+struct Conn {
+    epoch: u64,
+    gateway: Gateway,
+    driver: Driver,
+    inputs: mpsc::UnboundedReceiver<Input>,
+    tags: HashMap<CallId, Tag>,
+}
+
+impl Conn {
+    /// Run the gateway's effects and turn its events into model events.
+    fn apply(&mut self, out: Output) -> Vec<Event> {
+        for effect in out.effects {
+            self.driver.execute(effect);
+        }
+        out.events.into_iter().filter_map(|event| self.event(event)).collect()
+    }
+
+    fn event(&mut self, event: GatewayEvent) -> Option<Event> {
+        Some(match event {
+            GatewayEvent::Response { id, result, .. } => {
+                let tag = self.tags.remove(&id)?;
+                Event::Answered { tag, result: result.map_err(failure_of) }
+            }
+            GatewayEvent::Failed { id, failure, .. } => {
+                let tag = self.tags.remove(&id)?;
+                Event::Answered { tag, result: Err(Failure::new(call_failure(failure))) }
+            }
+            event => Event::Gateway { epoch: self.epoch, event },
+        })
+    }
+}
+
+fn failure_of(e: RpcError) -> Failure {
+    Failure { code: Some(e.code), message: e.message, data: e.data }
+}
+
+fn call_failure(failure: CallFailure) -> String {
+    match failure {
+        CallFailure::NotReady => "not connected".into(),
+        CallFailure::Disconnected => "the connection dropped before the answer".into(),
+        CallFailure::TimedOut { after_ms } => format!("no answer after {} s", after_ms / 1000),
+    }
+}
+
+/// The connection the model asked for last: what "try again" rebuilds.
+#[derive(Clone)]
+struct Wanted {
+    epoch: u64,
+    connection_id: Option<String>,
+    /// Save it as `lastUsed` once it connects.
+    remember: bool,
+}
+
+/// How often the saved connections are looked at for changes (Electron hears its own writes;
+/// this app also sees Electron's and the Webapp's).
+const REGISTRY_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct Worker {
+    config: BridgeConfig,
+    queue: Arc<Queue<Event>>,
+    conn: Option<Conn>,
+    wanted: Option<Wanted>,
+    /// The registry file's modification time at the last good read (`None`: none yet, or the
+    /// last read failed: read again).
+    registry_stamp: Option<Option<std::time::SystemTime>>,
+    /// The model has been given a list (the empty one, when the first read failed).
+    listed: bool,
+}
+
+impl Worker {
+    fn new(config: BridgeConfig, queue: Arc<Queue<Event>>) -> Worker {
+        Worker { config, queue, conn: None, wanted: None, registry_stamp: None, listed: false }
+    }
+
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+        let mut registry_poll = tokio::time::interval(REGISTRY_POLL);
+        registry_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => self.command(command).await,
+                    None => break,
+                },
+                input = next_input(&mut self.conn) => self.input(input),
+                _ = registry_poll.tick() => self.refresh_connections().await,
+            }
+        }
+        self.disconnect();
+    }
+
+    /// Read the saved connections when the file changed since the last good read (the first tick
+    /// reads them at start).
+    async fn refresh_connections(&mut self) {
+        let path = self.config.stores.registry_path();
+        let stamp = tokio::task::spawn_blocking(move || std::fs::metadata(path).and_then(|m| m.modified()).ok())
+            .await
+            .unwrap_or(None);
+        if self.registry_stamp == Some(stamp) {
+            return;
+        }
+        let stores = self.config.stores.clone();
+        let read = tokio::task::spawn_blocking(move || stores.read_registry()).await;
+        let (event, read_ok) = match read {
+            Ok(Ok(reg)) => {
+                let (connections, launch) = connections_of(&reg);
+                (Event::ConnectionsLoaded { connections, last_used: launch }, true)
+            }
+            // An unreadable registry still leaves the local gateway; it is read again next tick.
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "the saved connections could not be read");
+                (Event::ConnectionsLoaded { connections: Vec::new(), last_used: None }, false)
+            }
+            Err(_) => (Event::ConnectionsLoaded { connections: Vec::new(), last_used: None }, false),
+        };
+        // A failed first read still lets the app start (on this device); a failed later one keeps
+        // the list the model has.
+        if read_ok || !self.listed {
+            self.queue.push_all([event]);
+            self.listed = true;
+        }
+        self.registry_stamp = read_ok.then_some(stamp);
+    }
+
+    fn input(&mut self, input: Input) {
+        let Some(conn) = &mut self.conn else { return };
+        let was_ready = matches!(conn.gateway.status(), Status::Ready);
+        let out = conn.gateway.handle(conn.driver.now(), input);
+        let events = conn.apply(out);
+        let ready = matches!(conn.gateway.status(), Status::Ready);
+        self.queue.push_all(events);
+        if ready && !was_ready {
+            self.connected();
+        }
+    }
+
+    /// The connection is up: a connection the user chose is the last used now (Electron saves
+    /// only a source that worked).
+    fn connected(&mut self) {
+        let Some(wanted) = self.wanted.as_mut().filter(|w| w.remember) else { return };
+        wanted.remember = false;
+        let id = wanted.connection_id.clone().unwrap_or_else(|| registry::LOCAL_CONNECTION_ID.to_owned());
+        let stores = self.config.stores.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = stores.set_last_used(&id) {
+                tracing::warn!(error = %e, "the connection used could not be remembered");
+            }
+        });
+    }
+
+    async fn command(&mut self, command: Command) {
+        match command {
+            Command::Connect { epoch, connection_id, remember } => {
+                self.wanted = Some(Wanted { epoch, connection_id, remember });
+                return self.connect().await;
+            }
+            Command::Reconnect => {
+                // A connection that could not be built, gave up, or needs a sign-in is built again
+                // from the store (a sign-in or a fixed entry lands there); a live one retries now.
+                let rebuild = match &self.conn {
+                    None => true,
+                    Some(conn) => {
+                        matches!(conn.gateway.status(), Status::Failed { .. } | Status::SignInRequired { .. })
+                    }
+                };
+                if rebuild {
+                    return self.connect().await;
+                }
+            }
+            _ => {}
+        }
+        let Some(conn) = &mut self.conn else {
+            return self.unconnected(command);
+        };
+        let now = conn.driver.now();
+        let out = match command {
+            Command::Connect { .. } => return,
+            Command::Call { tag, method, params } => {
+                let (id, out) = conn.gateway.call(now, method, params, Timeout::Default);
+                // Before `apply`: an answer can already be in `out` (not connected).
+                conn.tags.insert(id, tag);
+                out
+            }
+            Command::Watch { session_id, cursor } => {
+                conn.gateway.watch(&session_id, None, cursor);
+                return;
+            }
+            Command::Submit { input_id, params } => conn.gateway.submit(now, &input_id, params),
+            Command::RetryInput { input_id } => conn.gateway.retry_submission(now, &input_id).1,
+            Command::DiscardInput { input_id } => conn.gateway.discard_submission(now, &input_id).1,
+            Command::Respond { request_id, result } => {
+                // A refusal is the client failing the request (Electron's `request.fail`), not the
+                // "not shown here" abstention `Gateway::decline` sends.
+                let result = result.map_err(|message| RpcError { code: RpcError::INTERNAL_ERROR, message, data: None });
+                conn.gateway.respond(&request_id, result).1
+            }
+            Command::Reconnect => conn.gateway.start(now),
+        };
+        let events = conn.apply(out);
+        self.queue.push_all(events);
+    }
+
+    /// A command with no connection to carry it: the model still hears back, so nothing waits.
+    fn unconnected(&mut self, command: Command) {
+        let epoch = self.wanted.as_ref().map_or(0, |w| w.epoch);
+        let event = match command {
+            Command::Call { tag, .. } => Event::Answered { tag, result: Err(Failure::new("not connected")) },
+            Command::Submit { input_id, .. } => {
+                let reason = "not connected to a gateway".to_owned();
+                let event = GatewayEvent::Submission(SubmissionEvent::NotSent { input_id, reason });
+                Event::Gateway { epoch, event }
+            }
+            _ => return,
+        };
+        self.queue.push_all([event]);
+    }
+
+    /// Leave the current gateway and dial the wanted connection (`None`: the local one).
+    async fn connect(&mut self) {
+        self.disconnect();
+        let Some(Wanted { epoch, connection_id, .. }) = self.wanted.clone() else { return };
+        let id = connection_id.clone().unwrap_or_else(|| registry::LOCAL_CONNECTION_ID.to_owned());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let built = match connection_id {
+            None => Ok(self.local(tx)),
+            Some(id) => self.saved(&id, tx).await,
+        };
+        let (gateway, driver) = match built {
+            Ok(pair) => pair,
+            Err(reason) => {
+                let event = GatewayEvent::Status(Status::Failed { reason });
+                self.queue.push_all([Event::Gateway { epoch, event }]);
+                return;
+            }
+        };
+        let journal = journal_store(&id);
+        let gateway = match &self.config.kv_root {
+            Some(_) => gateway.with_journal(journal),
+            None => gateway,
+        };
+        let mut conn = Conn { epoch, gateway, driver, inputs: rx, tags: HashMap::new() };
+        let now = conn.driver.now();
+        let mut out = conn.gateway.start(now);
+        if self.config.kv_root.is_some() {
+            let loaded = conn.gateway.load_journal(now);
+            out.effects.extend(loaded.effects);
+            out.events.extend(loaded.events);
+        }
+        let events = conn.apply(out);
+        self.conn = Some(conn);
+        self.queue.push_all(events);
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            let now = conn.driver.now();
+            let out = conn.gateway.stop(now);
+            for effect in out.effects {
+                conn.driver.execute(effect);
+            }
+            // Its events are the old epoch's: the model has left it.
+        }
+    }
+
+    fn config(&self) -> GatewayConfig {
+        GatewayConfig::desktop(&self.config.version)
+    }
+
+    fn driver(&self, tx: mpsc::UnboundedSender<Input>) -> Driver {
+        let driver = Driver::new(tx).with_stores(self.config.stores.clone());
+        match &self.config.kv_root {
+            Some(root) => driver.with_kv(root.clone()),
+            None => driver,
+        }
+    }
+
+    fn local(&self, tx: mpsc::UnboundedSender<Input>) -> (Gateway, Driver) {
+        let driver = self.driver(tx).with_local(self.config.local.clone(), self.config.facts.clone());
+        (Gateway::new(self.config()), driver)
+    }
+
+    async fn saved(&self, id: &str, tx: mpsc::UnboundedSender<Input>) -> Result<(Gateway, Driver), String> {
+        let stores = self.config.stores.clone();
+        let wanted = id.to_owned();
+        let snapshot = tokio::task::spawn_blocking(move || stores.dial_snapshot(&wanted))
+            .await
+            .map_err(|_| "reading the saved connection failed".to_owned())?
+            .map_err(|e| e.to_string())?;
+        match snapshot.entry["kind"].as_str() {
+            Some("local") => Ok(self.local(tx)),
+            Some("ssh") => {
+                let entry = SshEntry::from_entry(&snapshot.entry)?;
+                let link = SshLink::new(entry.target.clone(), &self.config.ssh_control_dir);
+                // The host's own `hermes`, home and environment.
+                let driver = self.driver(tx).with_ssh(&entry, link, HermesCommand::new("hermes"));
+                Ok((Gateway::new(self.config()), driver))
+            }
+            Some("remote" | "cloud") => {
+                let target = remote::target(&snapshot)?;
+                let driver = self.driver(tx);
+                let wall = remote::wall_clock(driver.wall_clock());
+                Ok((Gateway::remote(self.config(), target, wall), driver))
+            }
+            other => Err(format!("unknown connection kind {other:?}")),
+        }
+    }
+}
+
+/// The current connection's next input; never, without one.
+async fn next_input(conn: &mut Option<Conn>) -> Input {
+    match conn {
+        Some(conn) => match conn.inputs.recv().await {
+            Some(input) => input,
+            None => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
+}
+
+/// The journal's store name for a connection (letters, digits, `.`, `_`, `-`).
+fn journal_store(connection_id: &str) -> String {
+    let id: String = connection_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    format!("journal-{id}")
+}
+
+/// The saved connections as the picker shows them, and the one the launch mode opens
+/// (`launchMode`: `last-used` opens `lastUsed`, otherwise `primary`).
+pub fn connections_of(registry: &Value) -> (Vec<Connection>, Option<String>) {
+    let connections = registry::connections(registry)
+        .iter()
+        .filter_map(|entry| {
+            let id = entry["id"].as_str()?.to_owned();
+            let kind = entry["kind"].as_str().unwrap_or("local").to_owned();
+            let label = entry["label"].as_str().filter(|l| !l.is_empty()).unwrap_or(&id).to_owned();
+            Some(Connection { unusable: unusable(entry), id, kind, label })
+        })
+        .collect();
+    let key = if registry["launchMode"] == "last-used" { "lastUsed" } else { "primary" };
+    let launch = registry[key].as_str().map(str::to_owned);
+    (connections, launch)
+}
+
+/// Why a saved connection cannot be dialed by this app (its secret is sealed in Electron's
+/// keychain, or missing).
+fn unusable(entry: &Value) -> Option<String> {
+    let remote = matches!(entry["kind"].as_str(), Some("remote" | "cloud"));
+    if !remote || entry["authMode"] == "oauth" {
+        return None;
+    }
+    let (token, _) = hermes_store::connection::secrets(entry);
+    token.is_none().then(|| "its token is kept in the Electron app's keychain: enter it again there".to_owned())
+}
+
+#[cfg(test)]
+mod tests;
