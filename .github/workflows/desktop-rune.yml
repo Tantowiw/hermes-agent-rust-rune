@@ -9,7 +9,8 @@ name: Desktop (Rune)
 
 on:
   push:
-    branches: ["desktop-rune/**"]
+    # main too, so pull requests can restore a cache saved on the default branch.
+    branches: [main, "desktop-rune/**"]
     paths:
       - "apps/desktop-rune/**"
       - ".github/workflows/desktop-rune.yml"
@@ -49,6 +50,14 @@ jobs:
       # Installs the channel and components from apps/desktop-rune/rust-toolchain.toml.
       - name: Rust toolchain
         run: rustup toolchain install
+
+      # winit's xkbcommon crate links -lxkbcommon, so test and app binaries need the dev package
+      # on Linux (cargo check alone does not link, which is why the portable job passes without).
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install --no-install-recommends -y libxkbcommon-dev
 
       - name: Restore cargo cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -94,5 +103,6 @@ jobs:
           key: cargo-desktop-rune-portable-${{ hashFiles('apps/desktop-rune/Cargo.lock', 'apps/desktop-rune/rust-toolchain.toml') }}
           restore-keys: cargo-desktop-rune-portable-
 
+      # --strict: a target that cannot be installed fails the job instead of being skipped.
       - name: check-portable
-        run: cargo xtask check-portable --install
+        run: cargo xtask check-portable --install --strict

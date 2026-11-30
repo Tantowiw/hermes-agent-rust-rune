@@ -11,18 +11,33 @@
 //!
 //! Fase 0 defines the WebSocket, timer and ticket effects the gateway channel needs. HTTP,
 //! shared stores, secrets, audio and PTY effects join as their phases start (plan §2.4).
+//!
+//! # Ids
+//!
+//! [`ConnId`], [`TimerId`] and [`OpId`] are chosen by the core and **never reused**. A reconnect
+//! opens a new [`ConnId`], so inputs that a driver reports late for a dead socket can be told
+//! apart. Drivers may deliver a [`Input::TimerFired`] that was already queued when the timer was
+//! cancelled or re-armed; owners must ignore fires for timers they no longer hold.
 
 use std::fmt;
 
-/// Monotonic time in milliseconds, supplied by the driver with every input.
+/// Time in milliseconds, supplied by the driver with every input.
 ///
 /// The core never reads a clock itself: `std::time::Instant` panics on
 /// `wasm32-unknown-unknown`, and a supplied clock keeps tests deterministic.
+///
+/// The clock must be monotonic **and keep advancing while the machine sleeps**, so that a gap
+/// after a laptop wakes up is visible (the gateway heartbeat's stall detection depends on it).
+/// `std::time::Instant` does not qualify everywhere: it stops during sleep on macOS
+/// (`CLOCK_UPTIME_RAW`) and Linux (`CLOCK_MONOTONIC`). Drivers use a suspend-aware source such as
+/// `CLOCK_MONOTONIC_RAW`/`mach_continuous_time` on Apple platforms, `CLOCK_BOOTTIME` on Linux and
+/// Android, `QueryInterruptTime` on Windows, and `performance.now()` in browsers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Millis(pub u64);
 
 impl Millis {
-    pub const fn add(self, ms: u64) -> Millis {
+    /// `self` plus `ms`, saturating.
+    pub const fn plus(self, ms: u64) -> Millis {
         Millis(self.0.saturating_add(ms))
     }
 
@@ -32,33 +47,59 @@ impl Millis {
     }
 }
 
-macro_rules! id_type {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(pub u32);
+/// One WebSocket connection. Owners allocate these from 1 up and never reuse one; 0 is reserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnId(pub u32);
 
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}#{}", stringify!($name), self.0)
-            }
-        }
-    };
+/// One timer.
+///
+/// The high 32 bits name the owner's namespace: a gateway channel uses its [`ConnId`] there
+/// (see [`TimerId::scoped`]), so timers of different connections can never collide. Owners that
+/// are not tied to a connection use namespace 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimerId(pub u64);
+
+impl TimerId {
+    /// Timer `seq` in the namespace of `scope`.
+    pub const fn scoped(scope: u32, seq: u32) -> TimerId {
+        TimerId(((scope as u64) << 32) | seq as u64)
+    }
+
+    /// The namespace half.
+    pub const fn scope(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
 }
 
-id_type!(
-    /// One WebSocket connection, chosen by the core. A reconnect uses a new id, so late inputs
-    /// from a dead socket can be told apart and ignored.
-    ConnId
-);
-id_type!(
-    /// One timer, chosen by the core.
-    TimerId
-);
-id_type!(
-    /// One ticket mint (and later one HTTP request), chosen by the core.
-    RequestId
-);
+/// One asynchronous operation the core asked a driver for (a ticket mint, later an HTTP
+/// request). Not a JSON-RPC request id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OpId(pub u64);
+
+impl fmt::Display for ConnId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "conn#{}", self.0)
+    }
+}
+
+/// A value that must never appear in logs: `Debug` and `Display` print `<redacted>`.
+///
+/// Gateway tickets are single-use, but they grant a session while they live, and effects and
+/// inputs get logged.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Sensitive<T>(pub T);
+
+impl<T> fmt::Debug for Sensitive<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl<T> fmt::Display for Sensitive<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
 
 /// What a gateway ticket may be used for (`gateway/runtime_bootstrap.py`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -105,19 +146,21 @@ pub struct TicketRequest {
 /// Something the core asks the driver to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
-    /// Open a WebSocket. Answer with [`Input::WsOpened`] or [`Input::WsFailed`].
-    WsOpen { conn: ConnId, url: String, subprotocols: Vec<String> },
+    /// Open a WebSocket offering `subprotocols` followed by `secret_subprotocols` (such as
+    /// `hermes-gateway-ticket.<ticket>`). Answer with [`Input::WsOpened`], or with
+    /// [`Input::WsFailed`] / [`Input::WsClosed`] if it never opens.
+    WsOpen { conn: ConnId, url: String, subprotocols: Vec<String>, secret_subprotocols: Vec<Sensitive<String>> },
     /// Send one text frame on an open socket.
     WsSendText { conn: ConnId, text: String },
-    /// Close a socket. No input follows for this connection.
+    /// Close a socket. No further input is expected for this connection; any that arrives is
+    /// ignored.
     WsClose { conn: ConnId, code: u16, reason: String },
-    /// Fire [`Input::TimerFired`] at `at` (or as soon as possible after). Setting an id that is
-    /// already armed re-arms it.
+    /// Fire [`Input::TimerFired`] at `at` (or as soon as possible after).
     TimerSet { timer: TimerId, at: Millis },
-    /// Disarm a timer. A cancelled timer never fires.
+    /// Disarm a timer. A fire already queued may still arrive; owners ignore it.
     TimerCancel { timer: TimerId },
     /// Mint a gateway ticket. Answer with [`Input::TicketMinted`] or [`Input::TicketFailed`].
-    MintTicket { request: RequestId, ticket: TicketRequest },
+    MintTicket { op: OpId, ticket: TicketRequest },
 }
 
 /// Something that happened, reported by the driver.
@@ -127,16 +170,19 @@ pub enum Input {
     WsOpened { conn: ConnId, protocol: Option<String> },
     /// One text frame arrived.
     WsText { conn: ConnId, text: String },
-    /// The peer closed the socket (or it dropped); `code` is absent when no close frame arrived.
+    /// One binary frame arrived (the gateway may send UTF-8 JSON in binary frames).
+    WsBinary { conn: ConnId, bytes: Vec<u8> },
+    /// The peer closed the socket, or it dropped; `code` is absent when no close frame arrived.
+    /// May arrive before [`Input::WsOpened`] when the handshake is refused.
     WsClosed { conn: ConnId, code: Option<u16>, reason: String },
-    /// Opening or using the socket failed before or without a close frame.
+    /// Opening or using the socket failed without a close frame.
     WsFailed { conn: ConnId, message: String },
-    /// A timer the core set is due.
+    /// A timer the core set is due (or was, before it was cancelled: see the module docs).
     TimerFired { timer: TimerId },
     /// A ticket was minted.
-    TicketMinted { request: RequestId, ticket: String },
+    TicketMinted { op: OpId, ticket: Sensitive<String> },
     /// A ticket could not be minted.
-    TicketFailed { request: RequestId, reason: String },
+    TicketFailed { op: OpId, reason: String },
 }
 
 #[cfg(test)]
@@ -160,6 +206,27 @@ mod tests {
     #[test]
     fn millis_saturate_instead_of_wrapping() {
         assert_eq!(Millis(5).since(Millis(9)), 0);
-        assert_eq!(Millis(u64::MAX).add(1), Millis(u64::MAX));
+        assert_eq!(Millis(u64::MAX).plus(1), Millis(u64::MAX));
+    }
+
+    #[test]
+    fn scoped_timer_ids_never_collide_across_scopes() {
+        assert_ne!(TimerId::scoped(1, 7), TimerId::scoped(2, 7));
+        assert_eq!(TimerId::scoped(3, 9).scope(), 3);
+    }
+
+    #[test]
+    fn tickets_never_reach_debug_output() {
+        let input = Input::TicketMinted { op: OpId(1), ticket: Sensitive("t0p-secret".into()) };
+        let effect = Effect::WsOpen {
+            conn: ConnId(1),
+            url: "ws://127.0.0.1/api/ws".into(),
+            subprotocols: vec!["hermes-gateway-v1".into()],
+            secret_subprotocols: vec![Sensitive("hermes-gateway-ticket.t0p-secret".into())],
+        };
+        for text in [format!("{input:?}"), format!("{effect:?}")] {
+            assert!(!text.contains("t0p-secret"), "{text}");
+            assert!(text.contains("<redacted>"));
+        }
     }
 }

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/*",
     "apps/hermes-desktop",
+    "spikes/*",
     "xtask",
 ]
 
@@ -23,9 +24,7 @@ publish = false
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458", default-features = false }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458", default-features = false }
 
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 
 hermes-platform = { path = "crates/hermes-platform" }
 hermes-proto = { path = "crates/hermes-proto" }
@@ -42,6 +41,11 @@ parley_engine = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec6
 accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
+
+# Same as Rune: line tables keep backtraces readable at a fraction of full debug info (the
+# target dir and the CI cache shrink by gigabytes).
+[profile.dev]
+debug = "line-tables-only"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

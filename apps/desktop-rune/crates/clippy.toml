@@ -1,0 +1,31 @@
+# Applies to every crate under crates/ (clippy reads the nearest clippy.toml up from a crate's
+# manifest directory). The portable core performs no IO and reads no clock: drivers in platform/
+# do, and hand results in as inputs with a supplied `Millis` (plan §2.2, §2.4). These calls all
+# compile for wasm32, so `xtask check-portable` cannot catch them; CI's `clippy -D warnings` does.
+
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "the core takes time as a supplied Millis" },
+    { path = "std::time::SystemTime::now", reason = "the core takes time as a supplied Millis" },
+    { path = "std::thread::spawn", reason = "no threads in the core; drivers own concurrency" },
+    { path = "std::thread::sleep", reason = "the core never blocks; ask for a timer effect" },
+    { path = "std::process::Command::new", reason = "processes belong to platform/native" },
+    { path = "std::fs::read", reason = "file IO belongs to drivers" },
+    { path = "std::fs::read_to_string", reason = "file IO belongs to drivers" },
+    { path = "std::fs::write", reason = "file IO belongs to drivers" },
+    { path = "std::fs::read_dir", reason = "file IO belongs to drivers" },
+    { path = "std::fs::create_dir_all", reason = "file IO belongs to drivers" },
+    { path = "std::fs::remove_file", reason = "file IO belongs to drivers" },
+    { path = "std::fs::rename", reason = "file IO belongs to drivers" },
+    { path = "std::fs::File::open", reason = "file IO belongs to drivers" },
+    { path = "std::fs::File::create", reason = "file IO belongs to drivers" },
+    { path = "std::net::TcpStream::connect", reason = "network IO belongs to drivers" },
+    { path = "std::net::TcpListener::bind", reason = "network IO belongs to drivers" },
+    { path = "std::net::UdpSocket::bind", reason = "network IO belongs to drivers" },
+]
+
+disallowed-types = [
+    { path = "std::time::Instant", reason = "the core takes time as a supplied Millis" },
+    { path = "std::fs::File", reason = "file IO belongs to drivers" },
+    { path = "std::net::TcpStream", reason = "network IO belongs to drivers" },
+    { path = "std::process::Command", reason = "processes belong to platform/native" },
+]

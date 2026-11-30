@@ -1,33 +1,49 @@
 //! Repository tasks for the Hermes Rune client. Run with `cargo xtask <task>`.
 //!
-//! - `check-portable [--install]`: keep `crates/*` portable (plan §2.4). Fails when a core crate
-//!   depends, directly or transitively, on a native-only crate, or does not `cargo check` for the
-//!   portable targets. Targets that are not installed are skipped with a notice unless
-//!   `--install` adds them (CI passes it).
+//! - `check-portable [--install] [--strict]`: keep `crates/*` portable (plan §2.4).
+//!   1. For each core crate and each target (the three desktop triples plus wasm32, iOS and
+//!      Android), `cargo tree -p <crate> --target <t> -e normal` must not reach a native-only
+//!      crate or an async runtime. `cargo tree -p` resolves features for that crate alone, so a
+//!      feature an app binary turns on does not hide or fake a violation.
+//!   2. Each core crate must `cargo check` for wasm32, and the non-UI ones for iOS and Android.
+//!      A target that is not installed is skipped with a notice; `--install` adds it, and
+//!      `--strict` (CI) fails on any skip.
+//!
+//!   Std IO and clock calls (`std::fs`, `std::net`, `std::process`, `std::thread::spawn`,
+//!   `Instant::now`) compile fine for wasm32, so `crates/clippy.toml` forbids them instead; CI's
+//!   `cargo clippy -D warnings` enforces it.
 
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-/// Crates the portable core must never pull in (plan §2.4). Drivers in `platform/` and app
-/// binaries may use them.
+/// Crates the portable core must never pull in: native IO stacks and every async runtime.
+/// Drivers in `platform/` and app binaries may use them.
 const FORBIDDEN: &[&str] = &[
+    // async runtimes and executors
     "tokio",
     "async-std",
     "smol",
+    "async-io",
+    "async-executor",
+    "async-global-executor",
+    "async-process",
+    // native IO stacks
     "reqwest",
+    "hyper",
     "tokio-tungstenite",
     "tungstenite",
     "portable-pty",
     "cpal",
     "wry",
     "wasmtime",
+    "zbus",
 ];
 
 const WASM: &str = "wasm32-unknown-unknown";
 const IOS: &str = "aarch64-apple-ios";
 const ANDROID: &str = "aarch64-linux-android";
+const DESKTOP: &[&str] = &["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"];
 
 /// Core crates that hold UI (Rune) code. They are checked for wasm32 only until Fase 10, when
 /// mobile targets join (plan §2.4).
@@ -35,10 +51,11 @@ const UI_CRATES: &[&str] = &["hermes-ui"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |f: &str| args.iter().any(|a| a == f);
     match args.first().map(String::as_str) {
-        Some("check-portable") => check_portable(args.iter().any(|a| a == "--install")),
+        Some("check-portable") => check_portable(flag("--install"), flag("--strict")),
         _ => {
-            eprintln!("usage: cargo xtask check-portable [--install]");
+            eprintln!("usage: cargo xtask check-portable [--install] [--strict]");
             ExitCode::from(2)
         }
     }
@@ -54,88 +71,115 @@ fn cargo() -> Command {
     cmd
 }
 
-/// `cargo metadata`, resolved for one target so `cfg`-gated dependencies that never build there
-/// do not count.
-fn metadata_for(target: &str) -> Result<Value, String> {
+/// Names of the directories under `crates/` that hold a crate (directory name = package name).
+fn core_crates(root: &Path) -> Vec<String> {
+    let mut crates: Vec<String> = std::fs::read_dir(root.join("crates"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("Cargo.toml").is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    crates.sort();
+    crates
+}
+
+/// Packages `krate` reaches through normal edges when built for `target`.
+fn dependencies(krate: &str, target: &str) -> Result<BTreeSet<String>, String> {
     let out = cargo()
-        .args(["metadata", "--format-version", "1", "--locked", "--filter-platform", target])
+        .args(["tree", "--locked", "-q", "-p", krate, "--target", target, "-e", "normal", "--prefix", "none"])
+        .args(["-f", "{p}"])
         .output()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
     if !out.status.success() {
-        return Err(format!("cargo metadata failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+        return Err(format!(
+            "cargo tree -p {krate} --target {target} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
     }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("cannot parse cargo metadata: {e}"))
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|name| *name != krate)
+        .map(str::to_owned)
+        .collect())
 }
 
-fn host_target() -> Option<String> {
-    let out = Command::new("rustc").current_dir(workspace_root()).arg("-vV").output().ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.strip_prefix("host: ").map(str::to_owned))
+fn installed_targets() -> Option<BTreeSet<String>> {
+    let out = Command::new("rustup")
+        .current_dir(workspace_root())
+        .args(["target", "list", "--installed"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect())
 }
 
-fn check_portable(install: bool) -> ExitCode {
+fn check_portable(install: bool, strict: bool) -> ExitCode {
     let root = workspace_root();
-    let Some(host) = host_target() else {
-        eprintln!("cannot read the host target from rustc -vV");
+    let core = core_crates(&root);
+    if core.is_empty() {
+        eprintln!("FAIL no crates found under crates/");
         return ExitCode::FAILURE;
-    };
-
+    }
+    println!("core crates: {}", core.join(", "));
     let mut failed = false;
 
-    // 1. Forbidden dependencies, following normal (not dev or build) edges only, resolved for the
-    //    host and every portable target: the core stays free of them on native too.
-    let mut core = BTreeMap::new();
-    for target in [host.as_str(), WASM, IOS, ANDROID] {
-        let meta = match metadata_for(target) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
+    // 1. Dependency graph, per crate and target.
+    let targets: Vec<&str> = DESKTOP.iter().copied().chain([WASM, IOS, ANDROID]).collect();
+    for krate in &core {
+        for target in &targets {
+            if UI_CRATES.contains(&krate.as_str()) && (*target == IOS || *target == ANDROID) {
+                continue;
             }
-        };
-        core = core_crates(&meta, &root.join("crates"));
-        let graph = normal_dep_graph(&meta);
-        let names = package_names(&meta);
-        for (id, name) in &core {
-            let hits: BTreeSet<&str> = reachable(&graph, id)
-                .iter()
-                .filter_map(|dep| names.get(dep).map(String::as_str))
-                .filter(|dep| FORBIDDEN.contains(dep))
-                .collect();
-            if !hits.is_empty() {
-                failed = true;
-                let hits = hits.into_iter().collect::<Vec<_>>().join(", ");
-                println!("FAIL {name} ({target}): depends on native-only {hits}");
+            match dependencies(krate, target) {
+                Ok(deps) => {
+                    let hits: Vec<&str> = FORBIDDEN.iter().copied().filter(|f| deps.contains(*f)).collect();
+                    if !hits.is_empty() {
+                        failed = true;
+                        println!("FAIL {krate} ({target}): depends on {}", hits.join(", "));
+                    }
+                }
+                Err(e) => {
+                    failed = true;
+                    println!("FAIL {e}");
+                }
             }
         }
     }
-    if core.is_empty() {
-        eprintln!("no crates found under crates/");
-        return ExitCode::FAILURE;
-    }
-    println!("core crates: {}", core.values().cloned().collect::<Vec<_>>().join(", "));
     if !failed {
-        println!("ok   no native-only dependencies on {host}, {WASM}, {IOS}, {ANDROID}");
+        println!("ok   no native-only crates or async runtimes on {}", targets.join(", "));
     }
 
     // 2. cargo check per portable target.
-    let installed = installed_targets();
+    let mut installed = installed_targets();
+    if installed.is_none() {
+        println!("{} rustup not found: cannot list or install targets", if strict { "FAIL" } else { "warn" });
+        failed |= strict;
+    }
+    let mut checked = 0;
     for target in [WASM, IOS, ANDROID] {
         let crates: Vec<&str> =
-            core.values().map(String::as_str).filter(|c| target == WASM || !UI_CRATES.contains(c)).collect();
-        if !installed.contains(target) {
-            if install {
-                let ok = Command::new("rustup")
+            core.iter().map(String::as_str).filter(|c| target == WASM || !UI_CRATES.contains(c)).collect();
+        let present = installed.as_ref().is_some_and(|set| set.contains(target));
+        if !present {
+            let added = install
+                && Command::new("rustup")
                     .current_dir(&root)
                     .args(["target", "add", target])
                     .status()
                     .is_ok_and(|s| s.success());
-                if !ok {
-                    failed = true;
-                    println!("FAIL cannot install target {target}");
-                    continue;
+            if added {
+                if let Some(set) = installed.as_mut() {
+                    set.insert(target.to_owned());
                 }
             } else {
-                println!("skip {target}: not installed (run with --install)");
+                println!(
+                    "{} {target}: not installed{}",
+                    if strict { "FAIL" } else { "skip" },
+                    if install { " and could not be added" } else { " (run with --install)" }
+                );
+                failed |= strict;
                 continue;
             }
         }
@@ -147,6 +191,11 @@ fn check_portable(install: bool) -> ExitCode {
         let ok = cmd.status().is_ok_and(|s| s.success());
         println!("{} {target}: {}", if ok { "ok  " } else { "FAIL" }, crates.join(", "));
         failed |= !ok;
+        checked += 1;
+    }
+    if checked == 0 {
+        println!("FAIL no portable target was checked");
+        failed = true;
     }
 
     if failed {
@@ -156,68 +205,4 @@ fn check_portable(install: bool) -> ExitCode {
         println!("check-portable: ok");
         ExitCode::SUCCESS
     }
-}
-
-/// Workspace members whose manifest lives under `crates_dir`, by package id.
-fn core_crates(meta: &Value, crates_dir: &Path) -> BTreeMap<String, String> {
-    let members: BTreeSet<&str> =
-        meta["workspace_members"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    meta["packages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|p| p["id"].as_str().is_some_and(|id| members.contains(id)))
-        .filter(|p| p["manifest_path"].as_str().is_some_and(|m| Path::new(m).starts_with(crates_dir)))
-        .filter_map(|p| Some((p["id"].as_str()?.to_owned(), p["name"].as_str()?.to_owned())))
-        .collect()
-}
-
-fn package_names(meta: &Value) -> BTreeMap<String, String> {
-    meta["packages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| Some((p["id"].as_str()?.to_owned(), p["name"].as_str()?.to_owned())))
-        .collect()
-}
-
-/// Package id -> ids it depends on through a normal edge on any platform.
-fn normal_dep_graph(meta: &Value) -> BTreeMap<String, Vec<String>> {
-    let mut graph = BTreeMap::new();
-    for node in meta["resolve"]["nodes"].as_array().into_iter().flatten() {
-        let Some(id) = node["id"].as_str() else { continue };
-        let deps = node["deps"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|d| d["dep_kinds"].as_array().into_iter().flatten().any(|k| k["kind"].is_null()))
-            .filter_map(|d| d["pkg"].as_str().map(str::to_owned))
-            .collect();
-        graph.insert(id.to_owned(), deps);
-    }
-    graph
-}
-
-fn reachable(graph: &BTreeMap<String, Vec<String>>, start: &str) -> BTreeSet<String> {
-    let mut seen = BTreeSet::new();
-    let mut queue = VecDeque::from([start.to_owned()]);
-    while let Some(id) = queue.pop_front() {
-        for dep in graph.get(&id).into_iter().flatten() {
-            if seen.insert(dep.clone()) {
-                queue.push_back(dep.clone());
-            }
-        }
-    }
-    seen
-}
-
-fn installed_targets() -> BTreeSet<String> {
-    Command::new("rustup")
-        .current_dir(workspace_root())
-        .args(["target", "list", "--installed"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect())
-        .unwrap_or_default()
 }

@@ -1,0 +1,16 @@
+[package]
+name = "spike-gate"
+description = "Fase 0 go/no-go spikes (plan D13): S1 token stream, S3 long transcript, S9 composer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune = { workspace = true, default-features = true }
+rune-kit = { workspace = true, features = ["markdown"] }
+tokio = { version = "1", features = ["rt", "time"] }
+
+[lints]
+workspace = true

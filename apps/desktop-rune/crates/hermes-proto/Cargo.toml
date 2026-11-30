@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 hermes-platform.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 
 [lints]

@@ -13,6 +13,11 @@ pub struct RpcError {
 impl RpcError {
     /// `-32601`: the method does not exist (or the gateway does not serve it here).
     pub const METHOD_NOT_FOUND: i64 = -32601;
+    /// `-32603`: internal error (a handler failed).
+    pub const INTERNAL_ERROR: i64 = -32603;
+    /// `4404`: the client declined a server request because the session is not shown
+    /// (`JSON_RPC_SESSION_NOT_SHOWN`; only sent to a backend that counts declines).
+    pub const SESSION_NOT_SHOWN: i64 = 4404;
 
     pub fn method_not_found(method: &str) -> RpcError {
         RpcError { code: Self::METHOD_NOT_FOUND, message: format!("method not found: {method}"), data: None }
@@ -66,7 +71,11 @@ pub fn classify(text: &str) -> Option<Incoming> {
         _ => Value::Object(Default::default()),
     };
 
-    if let (Some(Value::String(id)), Some(method)) = (id, method) {
+    // A string id plus a method is a server→client request, except `event` notifications
+    // (`isServerRequestFrame` in the TS channel excludes them too).
+    if let (Some(Value::String(id)), Some(method)) = (id, method)
+        && method != "event"
+    {
         return Some(Incoming::ServerRequest { id: id.clone(), method: method.to_owned(), params: params() });
     }
     if let Some(id) = id {
