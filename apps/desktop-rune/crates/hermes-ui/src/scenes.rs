@@ -472,3 +472,71 @@ pub fn waiting_elsewhere(app: &mut App) {
     app.open_session(SESSION);
     take(app);
 }
+
+/// A named state for `--scene`, a golden and the accessibility check.
+pub type Scene = (&'static str, fn(&mut App));
+
+/// The saved connections, the VPS chosen, then `status`.
+fn fixture(app: &mut App, status: Option<Status>) {
+    connected(app, 0, false);
+    // `connected` made it Ready; a scene about another status says so.
+    if let Some(status) = status {
+        let epoch = app.model.epoch();
+        app.dispatch(Event::Gateway { epoch, event: GatewayEvent::Status(status) });
+    }
+}
+
+pub const SCENES: &[Scene] = &[
+    ("light", |s| s.dark = false),
+    ("dark", |s| s.dark = true),
+    ("loading", |s| {
+        connected(s, 0, false);
+        s.model.status = None;
+    }),
+    ("starting", |s| fixture(s, Some(Status::Discovering))),
+    ("connecting", |s| fixture(s, Some(Status::Connecting))),
+    ("ready", |s| connected(s, 14, true)),
+    ("reconnecting", |s| {
+        let last_error = "the connection was reset".to_owned();
+        fixture(s, Some(Status::Reconnecting { attempt: 2, retry_at: Default::default(), last_error }));
+    }),
+    ("updating", |s| {
+        let reason = "Hermes is installing an update; it connects again when that finishes.".to_owned();
+        fixture(s, Some(Status::WaitingForUpdate { reason }));
+    }),
+    ("sign-in", |s| {
+        fixture(s, Some(Status::SignInRequired { reason: "The sign-in for Lab expired.".into() }));
+    }),
+    ("failed", |s| {
+        fixture(s, Some(Status::Failed { reason: "No hermes command was found on this computer.".into() }));
+    }),
+    ("picker", |s| {
+        connected(s, 14, true);
+        s.picker_open = true;
+    }),
+    ("empty-session", empty_session),
+    ("long-session", |s| long_session(s, 2_000)),
+    ("streaming", streaming),
+    ("tools", tools),
+    ("replay-gap", replay_gap),
+    ("model-picker", model_picker),
+    ("model-confirm", model_confirm),
+    ("composer", composer),
+    ("composer-busy", composer_busy),
+    ("composer-slash", composer_slash),
+    ("composer-path", composer_path),
+    ("composer-attachments", composer_attachments),
+    ("queue", queue),
+    ("approval", approval),
+    ("approval-always", approval_always),
+    ("clarify", clarify),
+    ("clarify-multi", clarify_multi),
+    ("sudo", sudo),
+    ("secret", secret),
+    ("install-sudo", install_sudo),
+    ("waiting-elsewhere", waiting_elsewhere),
+    ("streaming-dark", |s| {
+        s.dark = true;
+        streaming(s);
+    }),
+];

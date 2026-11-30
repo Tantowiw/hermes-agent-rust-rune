@@ -297,7 +297,8 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
         .fill(t.card)
         .child(text("Hermes").font(tok::type_::TITLE).color(t.text))
         .child(connection::picker(s, cx))
-        .child(sidebar::session_list(s, cx));
+        .child(sidebar::session_list(s, cx))
+        .child(sidebar::settings(s));
     let sidebar = if list_only { sidebar.w_full() } else { sidebar.w(280.0) };
     let main = col().key("main").role("main").grow(1.0).min_w(0.0).h_full().fill(t.bg).child(chat::main_pane(s, cx));
     let mut root = row().key("window").w_full().h_full().fill(t.bg).on_layout(|s: &mut App, [_, _, w, _]| {

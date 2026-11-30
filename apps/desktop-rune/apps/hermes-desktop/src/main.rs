@@ -141,78 +141,10 @@ fn poll(app: &mut App, _: f64, _: &mut Tx) -> bool {
     app.poll()
 }
 
-/// A named state for `--scene`.
-type Scene = (&'static str, fn(&mut App));
-
-/// The saved connections, the VPS chosen, then `status`.
-fn fixture(app: &mut App, status: Option<Status>) {
-    scenes::connected(app, 0, false);
-    // `connected` made it Ready; a scene about another status says so.
-    if let Some(status) = status {
-        let epoch = app.model.epoch();
-        app.dispatch(Event::Gateway { epoch, event: GatewayEvent::Status(status) });
-    }
-}
-
-const SCENES: &[Scene] = &[
-    ("light", |s| s.dark = false),
-    ("dark", |s| s.dark = true),
-    ("loading", |s| {
-        scenes::connected(s, 0, false);
-        s.model.status = None;
-    }),
-    ("starting", |s| fixture(s, Some(Status::Discovering))),
-    ("connecting", |s| fixture(s, Some(Status::Connecting))),
-    ("ready", |s| scenes::connected(s, 14, true)),
-    ("reconnecting", |s| {
-        let last_error = "the connection was reset".to_owned();
-        fixture(s, Some(Status::Reconnecting { attempt: 2, retry_at: Default::default(), last_error }));
-    }),
-    ("updating", |s| {
-        let reason = "Hermes is installing an update; it connects again when that finishes.".to_owned();
-        fixture(s, Some(Status::WaitingForUpdate { reason }));
-    }),
-    ("sign-in", |s| {
-        fixture(s, Some(Status::SignInRequired { reason: "The sign-in for Lab expired.".into() }));
-    }),
-    ("failed", |s| {
-        fixture(s, Some(Status::Failed { reason: "No hermes command was found on this computer.".into() }));
-    }),
-    ("picker", |s| {
-        scenes::connected(s, 14, true);
-        s.picker_open = true;
-    }),
-    ("empty-session", scenes::empty_session),
-    ("long-session", |s| scenes::long_session(s, 2_000)),
-    ("streaming", scenes::streaming),
-    ("tools", scenes::tools),
-    ("replay-gap", scenes::replay_gap),
-    ("model-picker", scenes::model_picker),
-    ("model-confirm", scenes::model_confirm),
-    ("composer", scenes::composer),
-    ("composer-busy", scenes::composer_busy),
-    ("composer-slash", scenes::composer_slash),
-    ("composer-path", scenes::composer_path),
-    ("composer-attachments", scenes::composer_attachments),
-    ("queue", scenes::queue),
-    ("approval", scenes::approval),
-    ("approval-always", scenes::approval_always),
-    ("clarify", scenes::clarify),
-    ("clarify-multi", scenes::clarify_multi),
-    ("sudo", scenes::sudo),
-    ("secret", scenes::secret),
-    ("install-sudo", scenes::install_sudo),
-    ("waiting-elsewhere", scenes::waiting_elsewhere),
-    ("streaming-dark", |s| {
-        s.dark = true;
-        scenes::streaming(s);
-    }),
-];
-
 fn main() {
     start_logging();
     rune::run(AppSpec::<App> {
-        scenes: SCENES,
+        scenes: scenes::SCENES,
         setup: Some(setup),
         poll: Some(poll),
         ..AppSpec::new("Hermes", (960.0, 640.0), App::default, app_view)

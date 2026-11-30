@@ -46,6 +46,7 @@ pub mod ssh;
 pub mod store;
 mod tickets;
 pub mod update_gate;
+pub mod webapp;
 
 pub use attach::{ATTACH_TIMEOUT, Attach, AttachError, Endpoint, HermesCommand, attach, attach_within};
 pub use browser::{BrowserOpener, system_browser};

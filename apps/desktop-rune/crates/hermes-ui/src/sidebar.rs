@@ -120,6 +120,7 @@ fn session_row(s: &App, session: &CanonicalSessionListRow) -> El {
             }
         })
         .focusable(true)
+        .press_on_return()
         .w_full()
         .px(10.0)
         .py(7.0)
@@ -155,4 +156,46 @@ fn footer_row(s: &App) -> El {
     } else {
         out.child(link("sessions-retry", "Try again", s.dark, |s| s.dispatch(Event::RefreshSessions)))
     }
+}
+
+/// The foot of the sidebar: Settings, which are the Hermes Webapp in the browser for now (the
+/// native settings screens are Fase 2b). While it opens the button says so; if it could not,
+/// the reason shows until dismissed.
+pub fn settings(s: &App) -> El {
+    use hermes_model::SettingsState;
+    let t = tok::theme(s.dark);
+    let mut out = col().key("settings").w_full().gap(4.0);
+    match &s.model.settings {
+        SettingsState::Opening => {
+            out = out.child(
+                row()
+                    .key("settings-opening")
+                    .role("status")
+                    .label("Opening Settings")
+                    .gap(6.0)
+                    .items_center()
+                    .child(dot(tok::accent(3, s.dark)))
+                    .child(muted("Opening Settings in your browser…", s.dark)),
+            );
+        }
+        SettingsState::Failed(why) => {
+            out = out.child(
+                row()
+                    .key("settings-error")
+                    .role("alert")
+                    .label(why.clone())
+                    .gap(6.0)
+                    .items_center()
+                    .child(dot(tok::accent(2, s.dark)))
+                    .child(text(why.clone()).wrap().font(type_::LABEL).color(t.text).grow(1.0))
+                    .child(link("settings-dismiss", "Dismiss", s.dark, |s| s.dispatch(Event::DismissSettings))),
+            );
+        }
+        SettingsState::Idle => {}
+    }
+    let busy = s.model.settings == SettingsState::Opening;
+    let ready = s.model.status == Some(hermes_gateway::Status::Ready);
+    out.child(row().child(crate::composer::action("open-settings", "Settings", s.dark, ready && !busy, |s| {
+        s.dispatch(Event::OpenSettings);
+    })))
 }

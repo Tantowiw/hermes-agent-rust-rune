@@ -1121,3 +1121,146 @@ fn a_card_does_not_take_the_focus_from_a_message_being_typed() {
     assert_eq!(submits_of(&out).len(), 1);
     assert_eq!(submits_of(&out)[0]["queued"], json!(true));
 }
+
+// ── Settings, accessibility, keyboard ───────────────────────────────────────
+
+fn settings_command(commands: &[Command]) -> Option<Option<String>> {
+    commands.iter().find_map(|c| match c {
+        Command::OpenSettings { connection_id } => Some(connection_id.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn settings_open_the_webapp_for_the_connection_in_use_say_when_they_cannot_and_open_once() {
+    let (mut rt, fake) = scene(|app| scenes::connected(app, 4, false));
+    rt.frame(0.0);
+    // The scene's connection is the VPS (an SSH host): the command names it.
+    press(&mut rt, "open-settings");
+    assert_eq!(settings_command(&sent(&mut rt, &fake)), Some(Some("vps".to_owned())));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-opening").is_some());
+    // While it opens, a second press does nothing.
+    press(&mut rt, "open-settings");
+    assert!(settings_command(&sent(&mut rt, &fake)).is_none());
+
+    // It could not: the reason shows until dismissed, and Settings can be asked for again.
+    fake.events.borrow_mut().push(Event::SettingsOpened {
+        result: Err(
+            "Settings cannot be opened for an SSH host yet. Open the Hermes Webapp on that host's own address.".into(),
+        ),
+    });
+    rt.update(|s, _| {
+        s.poll();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-error").is_some() && rt.find("settings-opening").is_none());
+    press(&mut rt, "settings-dismiss");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-error").is_none());
+    press(&mut rt, "open-settings");
+    assert!(settings_command(&sent(&mut rt, &fake)).is_some());
+
+    // Opened: nothing left on screen.
+    fake.events.borrow_mut().push(Event::SettingsOpened { result: Ok(()) });
+    rt.update(|s, _| {
+        s.poll();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-error").is_none() && rt.find("settings-opening").is_none());
+}
+
+#[test]
+fn settings_are_off_until_the_connection_is_ready() {
+    let (mut rt, fake) = scene(|app| {
+        scenes::connected(app, 0, false);
+        let e = app.model.epoch();
+        app.dispatch(Event::Gateway { epoch: e, event: GatewayEvent::Status(Status::Connecting) });
+    });
+    rt.frame(0.0);
+    press(&mut rt, "open-settings");
+    assert!(settings_command(&sent(&mut rt, &fake)).is_none());
+}
+
+/// The nodes of an accessibility tree, depth first.
+fn a11y_nodes<'a>(node: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+    out.push(node);
+    for child in node["children"].as_array().into_iter().flatten() {
+        a11y_nodes(child, out);
+    }
+}
+
+#[test]
+fn every_control_of_every_scene_has_a_role_and_a_name() {
+    // D12: what can be clicked or focused is announced as what it is and by name.
+    let mut offenders = Vec::new();
+    let mut checked = 0;
+    for (name, build) in scenes::SCENES {
+        let (mut rt, _fake) = scene(*build);
+        rt.frame(0.0);
+        rt.frame(0.5);
+        let tree = rt.accessibility_json();
+        let mut nodes = Vec::new();
+        a11y_nodes(tree.get("accessibility").unwrap_or(&tree), &mut nodes);
+        for n in nodes {
+            let actions: Vec<&str> = n["actions"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect();
+            if !actions.iter().any(|a| matches!(*a, "click" | "focus")) {
+                continue;
+            }
+            checked += 1;
+            let role = n["role"].as_str().unwrap_or_default();
+            let named = n["name"].as_str().is_some_and(|s| !s.trim().is_empty());
+            if role.is_empty() || !named {
+                offenders.push(format!("{name}: {role} key={} name={:?}", n["key"], n["name"]));
+            }
+        }
+    }
+    assert!(checked > 200, "the scenes were not looked at ({checked} controls)");
+    offenders.sort();
+    offenders.dedup();
+    assert!(offenders.is_empty(), "controls without a role or a name:\n{}", offenders.join("\n"));
+}
+
+#[test]
+fn an_approval_is_answered_with_the_keyboard_alone() {
+    let (mut rt, fake) = composing(scenes::approval);
+    // Typing nothing, Tab leaves the message field for the card; it never answers it by itself.
+    key(&mut rt, Key::Tab);
+    assert_eq!(rt.presented_focus_key(), Some("approval-once"));
+    assert!(call_of(&sent(&mut rt, &fake), "approval.respond").is_none());
+    key(&mut rt, Key::Tab);
+    assert_eq!(rt.presented_focus_key(), Some("approval-session"));
+    key(&mut rt, Key::Tab);
+    key(&mut rt, Key::Tab);
+    assert_eq!(rt.presented_focus_key(), Some("approval-deny"));
+    key(&mut rt, Key::Enter);
+    let out = sent(&mut rt, &fake);
+    assert_eq!(call_of(&out, "approval.respond").map(|p| p["choice"].clone()), Some(json!("deny")));
+}
+
+#[test]
+fn a_question_is_answered_with_the_keyboard_alone() {
+    let (mut rt, fake) = composing(scenes::clarify);
+    key(&mut rt, Key::Tab);
+    assert_eq!(rt.presented_focus_key(), Some("clarify-choice-0"));
+    // Enter picks it; Tab through the other choices and the free field to Send.
+    key(&mut rt, Key::Enter);
+    for _ in 0..8 {
+        if rt.presented_focus_key() == Some("clarify-send") {
+            break;
+        }
+        key(&mut rt, Key::Tab);
+    }
+    assert_eq!(rt.presented_focus_key(), Some("clarify-send"));
+    key(&mut rt, Key::Enter);
+    let out = sent(&mut rt, &fake);
+    assert_eq!(call_of(&out, "clarify.respond").map(|p| p["answer"].clone()), Some(json!("biru")));
+}
+
+#[test]
+fn tab_goes_to_the_card_only_while_the_message_is_empty() {
+    let (mut rt, _fake) = composing(scenes::approval);
+    typed(&mut rt, "separuh");
+    key(&mut rt, Key::Tab);
+    assert_ne!(rt.presented_focus_key(), Some("approval-once"), "a message being typed keeps Tab");
+}

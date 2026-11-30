@@ -173,6 +173,24 @@ jobs:
         # still far below what a transcript that is not windowed would take (hundreds of ms).
         run: cargo run --release --locked -p spike-gate --bin f2-transcript -- --messages 2000 --seconds 5 --budget-ms 50
 
+
+      # The screens against their golden pictures (`cargo xtask golden`): every scene of the app,
+      # rendered headless from fixture state (no gateway, no window), at both window sizes. Text
+      # rasterises differently per OS, so the pictures are pinned to macOS. A mismatch leaves the
+      # picture it got beside the name of the expected one; an intended change is accepted with
+      # `cargo xtask golden --update` on a Mac and reviewed as a PNG diff (apps/desktop-rune/README.md).
+      - name: golden screens
+        if: runner.os == 'macOS'
+        run: cargo xtask golden
+
+      - name: golden screens that differ
+        if: failure() && runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: golden-actual
+          path: apps/desktop-rune/target/golden-actual/
+          if-no-files-found: ignore
+
   # Fase 1 "store bersama": the Electron app's own store modules and this client's
   # (spikes/gate f1-store) on the same files, both ways (tests-js/electron-store.test.ts).
   electron-store:

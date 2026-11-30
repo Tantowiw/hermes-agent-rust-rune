@@ -17,7 +17,7 @@ use hermes_model::composer::{
 };
 use hermes_model::{Event, OpenSession};
 use rune::tok::{self, type_};
-use rune::{ClipboardContent, Cx, El, Key, KeyEvent, TextEdit, col, el, row, text, text_input};
+use rune::{ClipboardContent, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text, text_input};
 use std::path::PathBuf;
 
 /// How many completions the popover shows at once.
@@ -222,7 +222,7 @@ impl App {
     }
 
     /// A key the composer's field offers before it edits: the popover's, Cmd+Enter, Esc.
-    fn composer_key(&mut self, ev: &KeyEvent) -> bool {
+    fn composer_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let n = self.completions().len();
         if self.popover_open() {
             match ev.key {
@@ -252,6 +252,15 @@ impl App {
             }
         }
         match ev.key {
+            // Something waits for an answer and nothing is typed: Tab goes to it. It is never
+            // Enter that answers it, so a message sent with Enter cannot approve a command.
+            Key::Tab if !ev.mods.shift && !ev.mods.cmd && !self.draft_has_text() => match self.prompt_focus_key() {
+                Some(key) => {
+                    tx.focus(key, true);
+                    true
+                }
+                None => false,
+            },
             Key::Enter if ev.mods.cmd => {
                 self.send(SendHow::Queue);
                 true
@@ -262,6 +271,14 @@ impl App {
             }
             _ => false,
         }
+    }
+
+    fn draft_has_text(&self) -> bool {
+        self.model
+            .active_session
+            .as_ref()
+            .and_then(|id| self.drafts.get(id))
+            .is_some_and(|d| !d.edit.text.trim().is_empty())
     }
 
     /// A slash command's argument is free text: Enter sends it unless the user chose an item.
@@ -336,6 +353,7 @@ pub(crate) fn action(key: &str, label: &str, dark: bool, enabled: bool, press: i
         .role("button")
         .label(label)
         .focusable(enabled)
+        .press_on_return()
         .px(14.0)
         .h(30.0)
         .radius(8.0)
@@ -522,7 +540,7 @@ pub fn view(s: &App, open: &OpenSession, cx: &mut Cx<App>) -> El {
         .on_edit(|s: &mut App| s.draft_mut())
         .on_input_change(|s: &mut App, _| s.draft_changed())
         .on_submit(|s: &mut App, _| s.send(SendHow::Default))
-        .on_input_key(|s: &mut App, ev: &KeyEvent, _| s.composer_key(ev))
+        .on_input_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.composer_key(ev, tx))
         .on_input_paste(|s: &mut App, content: &ClipboardContent, _| match content.image() {
             Some(image) => {
                 s.attach_image(image.png());
@@ -561,7 +579,7 @@ pub fn view(s: &App, open: &OpenSession, cx: &mut Cx<App>) -> El {
         Some(Held::Attachments) => "Waiting for the attachments to finish.".to_owned(),
         Some(Held::BusyMode) => "Checking how Hermes takes messages while it works…".to_owned(),
         None if s.model.needs_you(&open.session_id) => {
-            "Hermes is waiting for your answer above. A message sent now is queued.".to_owned()
+            "Hermes is waiting for your answer above (Tab goes to it). A message sent now is queued.".to_owned()
         }
         None if open.running => "Enter sends · ⌘Enter queues · Esc stops".to_owned(),
         None => "Enter sends · Shift+Enter for a new line · @ for files · / for commands".to_owned(),

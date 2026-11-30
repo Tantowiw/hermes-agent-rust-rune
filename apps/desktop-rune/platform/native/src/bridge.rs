@@ -186,6 +186,27 @@ impl Conn {
     }
 }
 
+/// Open the Webapp for `connection_id` by the kind of connection it is (see `webapp`).
+async fn settings_for(config: &BridgeConfig, connection_id: Option<String>) -> Result<(), String> {
+    use crate::webapp;
+    let Some(id) = connection_id.filter(|id| id != registry::LOCAL_CONNECTION_ID) else {
+        return webapp::open_local(&config.local, &config.facts).await;
+    };
+    let stores = config.stores.clone();
+    let entry = tokio::task::spawn_blocking(move || stores.read_registry())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+        .and_then(|reg| {
+            registry::find(&reg, &id).cloned().ok_or_else(|| "that connection is not saved any more".to_owned())
+        })?;
+    match entry["kind"].as_str() {
+        Some("local") => webapp::open_local(&config.local, &config.facts).await,
+        Some("ssh") => Err(webapp::SSH_UNAVAILABLE.to_owned()),
+        _ => webapp::open_remote(entry["url"].as_str().unwrap_or_default(), &crate::browser::system_browser()).await,
+    }
+}
+
 /// A file the user attached, read whole unless it is over `max_bytes` (its size is checked first,
 /// and the read itself is capped, so a file that grows meanwhile cannot fill memory).
 fn read_capped(path: &str, max_bytes: usize) -> Result<hermes_model::composer::FileData, String> {
@@ -333,6 +354,10 @@ impl Worker {
                 self.wanted = Some(Wanted { epoch, connection_id, remember });
                 return self.connect().await;
             }
+            Command::OpenSettings { connection_id } => {
+                self.open_settings(connection_id);
+                return;
+            }
             Command::ReadFile { session_id, id, path, max_bytes } => {
                 // Disk, not the gateway: it needs no connection, and never blocks the loop.
                 let queue = self.queue.clone();
@@ -362,7 +387,7 @@ impl Worker {
         };
         let now = conn.driver.now();
         let out = match command {
-            Command::Connect { .. } | Command::ReadFile { .. } => return,
+            Command::Connect { .. } | Command::ReadFile { .. } | Command::OpenSettings { .. } => return,
             Command::Call { tag, method, params } => {
                 let (id, out) = conn.gateway.call(now, method, params, Timeout::Default);
                 // Before `apply`: an answer can already be in `out` (not connected).
@@ -386,6 +411,17 @@ impl Worker {
         };
         let events = conn.apply(out);
         self.queue.push_all(events);
+    }
+
+    /// Open the Webapp's Settings for a saved connection (`None`: this computer's gateway). It
+    /// runs on its own task: a first run builds the Webapp, which takes a while.
+    fn open_settings(&self, connection_id: Option<String>) {
+        let queue = self.queue.clone();
+        let config = self.config.clone();
+        tokio::spawn(async move {
+            let result = settings_for(&config, connection_id).await;
+            queue.push_all([Event::SettingsOpened { result }]);
+        });
     }
 
     /// A command with no connection to carry it: the model still hears back, so nothing waits.

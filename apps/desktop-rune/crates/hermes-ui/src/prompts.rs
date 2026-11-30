@@ -10,9 +10,11 @@
 //!   `secure` field: masked, no undo, no copy, wiped when dropped); Cancel and Esc reply with an
 //!   empty value, never with nothing.
 //!
-//! Everything is reachable with the keyboard: the controls are focusable in order, Enter presses
-//! the focused one, and the card takes the focus when it appears unless the user is typing a
-//! message (Enter in a message field must never approve a command).
+//! Everything is reachable with the keyboard: the controls are focusable in order and Enter presses
+//! the focused one. The card never takes the focus by itself (Enter in a message field must never
+//! approve a command); Tab in an empty message field moves to it ([`App::prompt_focus_key`]),
+//! and a hidden field is focused from the moment its request waits, since the user is asked to
+//! type into it.
 
 use crate::App;
 use crate::composer::action;
@@ -155,6 +157,30 @@ impl App {
     }
 }
 
+impl App {
+    /// The control of the card at the front that a keyboard user lands on (Tab in an empty message
+    /// field): an approval's first choice, a question's first choice or its free field. `None`
+    /// when nothing waits (or the card is a hidden field, which already has the focus).
+    pub fn prompt_focus_key(&self) -> Option<&'static str> {
+        let open = self.active()?;
+        let (front, _, _) = waiting(self, open);
+        match front? {
+            Front::Prompt(p) => match (p.approval(), p.clarify()) {
+                (Some(a), _) => Some(match a.choices.first()? {
+                    Choice::Once => "approval-once",
+                    Choice::Session => "approval-session",
+                    Choice::Always => "approval-always",
+                    Choice::Deny => "approval-deny",
+                }),
+                (None, Some(c)) if c.choices.is_empty() => Some("clarify-other"),
+                (None, Some(_)) => Some("clarify-choice-0"),
+                (None, None) => None,
+            },
+            Front::Request(..) => None,
+        }
+    }
+}
+
 /// What waits at the front: a prompt of the open session's turn, else a request it or the app owns.
 enum Front<'a> {
     Prompt(&'a Prompt),
@@ -183,11 +209,9 @@ fn waiting<'a>(s: &'a App, open: &'a OpenSession) -> (Option<Front<'a>>, usize, 
 pub fn view(s: &App, open: &OpenSession) -> Option<El> {
     let (front, total, sent) = waiting(s, open);
     let more = total.saturating_sub(1);
-    // Do not take the focus from a message being typed.
-    let steal = !s.drafts.get(&open.session_id).is_some_and(|d| d.edit.focused);
     match front {
         Some(Front::Prompt(p)) => match (p.approval(), p.clarify()) {
-            (Some(a), _) => Some(approval_card(s, open, p, &a, more, steal)),
+            (Some(a), _) => Some(approval_card(s, open, p, &a, more)),
             (None, Some(c)) => Some(clarify_card(s, open, p, &c, more)),
             (None, None) => None,
         },
@@ -256,7 +280,7 @@ fn timeout_note(s: &App, seconds: Option<u64>) -> Option<El> {
     Some(muted(format!("Hermes stops waiting for an answer after {wait}."), s.dark))
 }
 
-fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: usize, steal: bool) -> El {
+fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: usize) -> El {
     let t = tok::theme(s.dark);
     let mut out = card(s, "approval", "Approval needed", "Approval needed", more);
     if !a.command.is_empty() {
@@ -285,12 +309,9 @@ fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: us
     for choice in &a.choices {
         let (session, prompt) = (session.clone(), prompt.clone());
         buttons = buttons.child(match choice {
-            Choice::Once => {
-                let b = action("approval-once", "Run", s.dark, true, move |s| {
-                    s.answer_approval(&session, &prompt, Choice::Once)
-                });
-                if steal { b.autofocus() } else { b }
-            }
+            Choice::Once => action("approval-once", "Run", s.dark, true, move |s| {
+                s.answer_approval(&session, &prompt, Choice::Once);
+            }),
             Choice::Session => action("approval-session", "Allow this session", s.dark, true, move |s| {
                 s.answer_approval(&session, &prompt, Choice::Session);
             }),
@@ -330,6 +351,7 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
             .label(bare_choice(choice).to_owned())
             .checked(on)
             .focusable(true)
+            .press_on_return()
             .w_full()
             .px(10.0)
             .h(32.0)

@@ -1634,3 +1634,26 @@ fn a_prompt_delivered_again_after_a_reconnect_is_one_card_and_remembers_it_was_a
     );
     assert!(out.is_empty(), "a second answer is never sent: {out:?}");
 }
+
+#[test]
+fn settings_open_for_the_connection_in_use_one_at_a_time_and_say_why_they_did_not() {
+    let mut state = State::default();
+    // Not connected to anything yet: nothing to open.
+    assert!(step(&mut state, Event::OpenSettings).is_empty());
+    step(&mut state, Event::ConnectionsLoaded { connections: Vec::new(), last_used: None });
+    ready(&mut state);
+    let out = step(&mut state, Event::OpenSettings);
+    assert_eq!(out, [Command::OpenSettings { connection_id: None }]);
+    assert_eq!(state.settings, SettingsState::Opening);
+    assert!(step(&mut state, Event::OpenSettings).is_empty(), "one at a time");
+    step(&mut state, Event::SettingsOpened { result: Err("no browser".into()) });
+    assert_eq!(state.settings, SettingsState::Failed("no browser".into()));
+    step(&mut state, Event::DismissSettings);
+    assert_eq!(state.settings, SettingsState::Idle);
+    // The connection the user chose is the one named.
+    step(&mut state, Event::SelectConnection { connection_id: Some("vps".into()) });
+    let out = step(&mut state, Event::OpenSettings);
+    assert_eq!(out, [Command::OpenSettings { connection_id: Some("vps".into()) }]);
+    step(&mut state, Event::SettingsOpened { result: Ok(()) });
+    assert_eq!(state.settings, SettingsState::Idle);
+}

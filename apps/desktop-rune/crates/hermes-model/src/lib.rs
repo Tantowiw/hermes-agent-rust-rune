@@ -304,6 +304,11 @@ pub enum Command {
     /// Try the connection again now (`Gateway::start`: after a permanent failure, or to skip a
     /// reconnect's wait).
     Reconnect,
+    /// Open the Hermes Webapp (its Settings) in the system browser for this connection (`None`:
+    /// this computer's gateway); the answer is [`Event::SettingsOpened`].
+    OpenSettings {
+        connection_id: Option<String>,
+    },
     /// Read a file for an attachment (at most `max_bytes`); the answer is [`Event::FileRead`].
     ReadFile {
         session_id: String,
@@ -390,6 +395,14 @@ pub enum Event {
         session_id: String,
         id: String,
     },
+    /// The user asks for the Webapp's Settings.
+    OpenSettings,
+    /// What opening it came to.
+    SettingsOpened {
+        result: Result<(), String>,
+    },
+    /// The view saw why it failed: it stops showing it.
+    DismissSettings,
     /// The user is typing a `/command` or `@path`: `query` is the text to complete.
     Complete {
         session_id: String,
@@ -466,6 +479,17 @@ pub enum Event {
     },
 }
 
+/// Where "Open Settings" stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SettingsState {
+    #[default]
+    Idle,
+    /// Asked; the browser has not been opened yet (a first run builds the Webapp).
+    Opening,
+    /// It did not open, and why.
+    Failed(String),
+}
+
 /// The whole app state.
 #[derive(Clone, Default, PartialEq)]
 pub struct State {
@@ -484,6 +508,8 @@ pub struct State {
     /// The session on screen.
     pub active_session: Option<String>,
     pub drafts: BTreeMap<String, String>,
+    /// Opening the Webapp's Settings in the browser.
+    pub settings: SettingsState,
     /// Attachments and completions, per session.
     pub composers: BTreeMap<String, Composer>,
     /// Each session's busy-input mode, once asked.
@@ -571,6 +597,9 @@ impl fmt::Debug for Command {
             Command::RetryInput { input_id } => f.debug_struct("RetryInput").field("input_id", input_id).finish(),
             Command::DiscardInput { input_id } => f.debug_struct("DiscardInput").field("input_id", input_id).finish(),
             Command::Reconnect => f.write_str("Reconnect"),
+            Command::OpenSettings { connection_id } => {
+                f.debug_struct("OpenSettings").field("connection_id", connection_id).finish()
+            }
             Command::ReadFile { session_id, id, max_bytes, .. } => f
                 .debug_struct("ReadFile")
                 .field("session_id", session_id)
@@ -643,6 +672,11 @@ impl fmt::Debug for Event {
                 .field("id", id)
                 .field("result", &result.as_ref().map(|d| d.bytes.len()).map_err(|e| Len(e)))
                 .finish(),
+            Event::OpenSettings => f.write_str("OpenSettings"),
+            Event::SettingsOpened { result } => {
+                f.debug_struct("SettingsOpened").field("result", &result.as_ref().map_err(|e| Len(e))).finish()
+            }
+            Event::DismissSettings => f.write_str("DismissSettings"),
             Event::RemoveAttachment { session_id, id } => {
                 f.debug_struct("RemoveAttachment").field("session_id", session_id).field("id", id).finish()
             }
@@ -846,6 +880,20 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         }
         Event::ConfirmModel { session_id, request_id } => edits::confirm(state, &session_id, request_id, &mut out),
         Event::DeclineModel { session_id } => edits::decline(state, &session_id),
+        Event::OpenSettings => {
+            // One at a time: a second press while it opens does nothing.
+            if state.connected && state.settings != SettingsState::Opening {
+                state.settings = SettingsState::Opening;
+                out.push(Command::OpenSettings { connection_id: state.active_connection.clone() });
+            }
+        }
+        Event::SettingsOpened { result } => {
+            state.settings = match result {
+                Ok(()) => SettingsState::Idle,
+                Err(why) => SettingsState::Failed(why),
+            };
+        }
+        Event::DismissSettings => state.settings = SettingsState::Idle,
         Event::DismissEdit { session_id } => {
             if let Some(open) = state.open.get_mut(&session_id) {
                 open.edit = None;
