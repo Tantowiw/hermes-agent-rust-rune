@@ -58,6 +58,7 @@ use rest::{Rest, RestAuth, RestOutput};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 
+pub mod control;
 pub mod journal;
 pub mod oauth;
 pub mod remote;

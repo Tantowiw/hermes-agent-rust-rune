@@ -19,6 +19,16 @@ on:
       - "tests/fixtures/gateway_connections/**"
       - "tests/fixtures/update_marker_corpus.json"
       - "apps/desktop/src/lib/execution-authority.frames.json"
+      # The control-socket vectors replay against the gateway's own server (tests/control.rs).
+      - "apps/shared/src/node/control-socket.vectors.json"
+      # ... and what that server imports on its request path.
+      - "gateway/control_*.py"
+      - "gateway/runtime_bootstrap*.py"
+      - "gateway/session_identity.py"
+      - "hermes_cli/gateway_runtime*.py"
+      - "hermes_cli/gateway_client.py"
+      - "storage_user_copy.py"
+      - "pyproject.toml"
       - ".github/workflows/desktop-rune.yml"
   pull_request:
     paths:
@@ -29,6 +39,16 @@ on:
       - "tests/fixtures/gateway_connections/**"
       - "tests/fixtures/update_marker_corpus.json"
       - "apps/desktop/src/lib/execution-authority.frames.json"
+      # The control-socket vectors replay against the gateway's own server (tests/control.rs).
+      - "apps/shared/src/node/control-socket.vectors.json"
+      # ... and what that server imports on its request path.
+      - "gateway/control_*.py"
+      - "gateway/runtime_bootstrap*.py"
+      - "gateway/session_identity.py"
+      - "hermes_cli/gateway_runtime*.py"
+      - "hermes_cli/gateway_client.py"
+      - "storage_user_copy.py"
+      - "pyproject.toml"
       - ".github/workflows/desktop-rune.yml"
   workflow_dispatch:
 
@@ -89,6 +109,21 @@ jobs:
       - name: contract drift
         if: runner.os == 'Linux'
         run: cargo xtask check-drift
+
+      # platform/native/tests/control.rs replays the control-socket vectors against the gateway's
+      # own GatewayControlServer (POSIX only): the repo's Python with Hermes's base dependencies,
+      # exactly as pinned in pyproject.toml, so a new import on that path never breaks this job.
+      - name: Python for the control-socket vectors
+        if: runner.os != 'Windows'
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version-file: .python-version
+
+      - name: Control-socket server dependencies
+        if: runner.os != 'Windows'
+        run: |
+          python3 -c "import tomllib; print('\n'.join(tomllib.load(open('../../pyproject.toml', 'rb'))['project']['dependencies']))" > "$RUNNER_TEMP/hermes-deps.txt"
+          python3 -m pip install --disable-pip-version-check -r "$RUNNER_TEMP/hermes-deps.txt"
 
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

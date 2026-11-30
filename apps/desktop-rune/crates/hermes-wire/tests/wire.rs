@@ -73,10 +73,11 @@ fn recorded_frames_parse_and_lose_nothing() {
             typed += 1;
         }
         if let Some(parsed) = event.payload_as::<events::MessageComplete>() {
-            // A closed schema the authority extends (admission_id, content, outcome): the typed
-            // view parses, and the raw payload on the envelope still has those keys.
-            parsed.expect("message.complete payload parses");
+            // A schema the authority extends (admission_id, content, outcome): event payloads are
+            // open, so the typed view keeps those keys too, as the raw envelope does.
+            let complete = parsed.expect("message.complete payload parses");
             assert!(event.payload.get("admission_id").is_some());
+            assert!(complete.extra.contains_key("admission_id"), "{complete:?}");
             typed += 1;
         }
     }

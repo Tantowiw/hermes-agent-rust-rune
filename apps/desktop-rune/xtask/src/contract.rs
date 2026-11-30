@@ -161,6 +161,9 @@ struct Gen<'a> {
     /// Component schemas still to emit.
     queue: VecDeque<String>,
     seen: BTreeSet<String>,
+    /// Event payload types (by Rust name): kept open whatever their schema says (see
+    /// [`Gen::structure`]).
+    open: BTreeSet<String>,
 }
 
 fn pascal(s: &str) -> String {
@@ -229,7 +232,14 @@ fn doc(item: &Value) -> String {
 impl<'a> Gen<'a> {
     fn new(schemas: &'a Map<String, Value>) -> Self {
         let component_names = schemas.keys().map(|k| type_ident(k)).collect();
-        Gen { schemas, component_names, items: BTreeMap::new(), queue: VecDeque::new(), seen: BTreeSet::new() }
+        Gen {
+            schemas,
+            component_names,
+            items: BTreeMap::new(),
+            queue: VecDeque::new(),
+            seen: BTreeSet::new(),
+            open: BTreeSet::new(),
+        }
     }
 
     fn reference(&mut self, r: &str) -> Ty {
@@ -465,10 +475,14 @@ impl<'a> Gen<'a> {
             let _ = writeln!(fields, "    pub {ident}: {rust},");
         }
         // An open model (`additionalProperties: true`, or a schema for the extra values) keeps the
-        // keys it does not declare: the authority sends some (`session.info`'s `revision`).
+        // keys it does not declare: the authority sends some (`session.info`'s `revision`). So
+        // does every event payload: the publishers add keys the Pydantic schemas lack (recorded:
+        // `message.complete`'s `admission_id`/`content`/`outcome`, `tool.start`'s `tool_call_id`
+        // and `tool_name`), and a typed view must not drop what the transcript pairs tools by.
         let extra = match schema.get("additionalProperties") {
             Some(Value::Bool(true)) => Some(Ty::Value),
             Some(extra @ Value::Object(_)) => Some(self.ty(extra, &format!("{name}Extra"))),
+            _ if self.open.contains(name) => Some(Ty::Value),
             _ => None,
         };
         if let Some(extra) = extra {
@@ -579,7 +593,14 @@ fn generate() -> Result<String, String> {
                 );
             }
             Kind::Event => {
-                let payload = descriptor_ty(&mut g, entry, "params", &format!("{ident}Payload"))?;
+                // The payload struct, a component or inline, is open (`Gen::structure`).
+                let inline = format!("{ident}Payload");
+                match single_schema(entry, "params")?.as_ref().and_then(|s| s.get("$ref")).and_then(Value::as_str) {
+                    Some(r) => g.open.insert(type_ident(r.rsplit('/').next().unwrap_or(r))),
+                    // The name the inline struct will get (`unique` renames a taken one).
+                    None => g.open.insert(g.unique(&inline)),
+                };
+                let payload = descriptor_ty(&mut g, entry, "params", &inline)?;
                 let payload = if payload == "crate::Empty" { "serde_json::Value".to_owned() } else { payload };
                 let _ = write!(
                     code,
@@ -692,6 +713,21 @@ mod tests {
         let mut g = Gen::new(&schemas);
         g.define("Open", &schemas["Open"]);
         assert!(g.items["Open"].contains("#[serde(flatten)]"), "{}", g.items["Open"]);
+    }
+
+    #[test]
+    fn event_payloads_keep_the_keys_their_schema_omits() {
+        let schemas: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "Closed": {"type": "object", "additionalProperties": false, "properties": {"a": {"type": "string"}}}
+        }))
+        .unwrap_or_default();
+        let mut g = Gen::new(&schemas);
+        g.define("Closed", &schemas["Closed"]);
+        assert!(!g.items["Closed"].contains("flatten"), "a closed result stays closed");
+        let mut g = Gen::new(&schemas);
+        g.open.insert("Closed".into());
+        g.define("Closed", &schemas["Closed"]);
+        assert!(g.items["Closed"].contains("#[serde(flatten)]"), "{}", g.items["Closed"]);
     }
 
     #[test]

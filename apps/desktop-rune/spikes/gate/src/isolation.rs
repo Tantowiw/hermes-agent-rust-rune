@@ -3,6 +3,7 @@
 //! path (stop, pid kill, launchd sweep, directory removal). Nothing of the user's is written.
 
 use hermes_native::{HermesCommand, LocalFacts, resolve_hermes, user_bin_launchers};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -75,11 +76,24 @@ impl Isolation {
     /// Start the mock LLM (`words` words, `delay` seconds apart) and write the isolated home's
     /// config pointing at it.
     pub async fn start_mock(&mut self, words: u32, delay: f64) -> Result<(), String> {
+        self.mock_llm(&[words.to_string(), delay.to_string()], "off").await
+    }
+
+    /// Start the mock LLM in its scripted mode (`tools/mock_llm.py`: a marker in the prompt picks
+    /// reasoning or a tool call), with approvals `manual` so a dangerous command asks the client.
+    pub async fn start_scripted_mock(&mut self, delay: f64) -> Result<(), String> {
+        self.mock_llm(&["1".into(), delay.to_string(), "script".into()], "manual").await
+    }
+
+    async fn mock_llm(&mut self, args: &[String], approvals: &str) -> Result<(), String> {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
         let mut mock = std::process::Command::new("python3")
             .arg("-I")
             .arg(manifest.join("tools/mock_llm.py"))
-            .args(["0".to_owned(), words.to_string(), delay.to_string()])
+            .arg("0")
+            .args(args)
+            .current_dir(&self.root)
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot start mock LLM: {e}"))?;
@@ -88,7 +102,7 @@ impl Isolation {
         let stdout = tokio::process::ChildStdout::from_std(stdout).map_err(|e| e.to_string())?;
         let first = BufReader::new(stdout).lines().next_line().await.map_err(|e| e.to_string())?.unwrap_or_default();
         let port = first.strip_prefix("PORT ").ok_or(format!("mock LLM said {first:?}"))?.to_owned();
-        write_isolated_home(&self.home(), &format!("http://127.0.0.1:{port}"))
+        write_isolated_home(&self.home(), &format!("http://127.0.0.1:{port}"), approvals)
     }
 
     pub fn home(&self) -> PathBuf {
@@ -138,6 +152,20 @@ impl Isolation {
             let _ = mock.kill();
             let _ = mock.wait();
         }
+        // The gateway's private fallback socket directory (its home is too long for `sun_path`):
+        // it keeps the empty directory for its next start, which this home will never have.
+        // Hashed as the gateway spells its home (`Path.resolve`, not realpath's stored case).
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        let reserved = hermes_native::control::reserved_home(&self.home());
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        let reserved = std::fs::canonicalize(self.home());
+        if let Ok(home) = reserved {
+            let digest = Sha256::digest(home.to_string_lossy().as_bytes());
+            let name: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+            for temp in [std::env::temp_dir(), PathBuf::from("/tmp")] {
+                let _ = std::fs::remove_dir(temp.join(format!("hermes-gw-{name}")));
+            }
+        }
         // Hermes' background helpers may still write for a moment after `stop`.
         for _ in 0..20 {
             if std::fs::remove_dir_all(&self.root).is_ok() || !self.root.exists() {
@@ -181,14 +209,14 @@ impl Drop for Isolation {
     }
 }
 
-fn write_isolated_home(home: &Path, llm: &str) -> Result<(), String> {
+fn write_isolated_home(home: &Path, llm: &str, approvals: &str) -> Result<(), String> {
     std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let config = format!(
         "_config_version: 12\n\
          model:\n  default: mock-model\n  provider: custom\n  base_url: {llm}/v1\n  context_length: 64000\n\
          custom_providers:\n- name: Mock\n  base_url: {llm}/v1\n  key_env: OPENAI_API_KEY\n\
          auxiliary:\n  title_generation:\n    enabled: false\n\
-         approvals:\n  mode: 'off'\nonboarding:\n  run: false\nstt:\n  enabled: false\n"
+         approvals:\n  mode: '{approvals}'\nonboarding:\n  run: false\nstt:\n  enabled: false\n"
     );
     std::fs::write(home.join("config.yaml"), config).map_err(|e| e.to_string())?;
     let env = format!("MOCK_API_KEY=s2-mock-key\nOPENAI_BASE_URL={llm}/v1\nOPENAI_API_KEY=s2-mock-key\n");

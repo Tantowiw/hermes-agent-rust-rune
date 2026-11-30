@@ -1,0 +1,322 @@
+//! Frames recorded from a real, isolated gateway (`tests/fixtures/recorded.json`, written by
+//! `cargo xtask record-fixtures`: plan Fase 0 step 5c) parse with the generated types: every
+//! request this client sent and every result the gateway answered for an allowlisted method
+//! (all 25 answered, the collections among them with rows), every event envelope, and the typed
+//! payload of every allowlisted event the recording has.
+//!
+//! What it does not prove, pinned so a change is noticed: 7 allowlisted events a GUI viewer of the
+//! session authority was never sent in the recorded flows ([`NOT_RECORDED`]), and the four
+//! server requests (`approval` and `clarify` reach a GUI viewer as the untyped
+//! `approval.request`/`clarify.request` events instead; `sudo` and `secret` need a password or a
+//! secret, which the recorder never provides). The recording is of the Hermes it names (the
+//! installed one), so it pins what that gateway sends, not the newest server.
+
+use hermes_wire::{EventFrame, EventKind, Method, canonical, events, legacy};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+const RECORDED: &str = include_str!("fixtures/recorded.json");
+
+fn frames() -> Vec<(String, Value)> {
+    let doc: Value = serde_json::from_str(RECORDED).expect("the recording is JSON");
+    assert_eq!(doc["format"], 1);
+    doc["frames"]
+        .as_array()
+        .expect("frames")
+        .iter()
+        .map(|f| (f["dir"].as_str().expect("dir").to_owned(), f["frame"].clone()))
+        .collect()
+}
+
+/// Every key of `original` survives a typed round trip, recursively; an optional key sent as
+/// `null` may come back absent. Returns the lost paths.
+fn lost_keys(original: &Value, typed: &Value, path: &str, lost: &mut Vec<String>) {
+    match (original, typed) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, v) in a {
+                match b.get(k) {
+                    Some(w) => lost_keys(v, w, &format!("{path}.{k}"), lost),
+                    None if v.is_null() => {}
+                    None => lost.push(format!("{path}.{k}")),
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            if a.len() != b.len() {
+                lost.push(format!("{path}[{} of {}]", b.len(), a.len()));
+            }
+            for (v, w) in a.iter().zip(b) {
+                lost_keys(v, w, &format!("{path}[]"), lost);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What a typed parse of `value` as `T` did: `Err` when it failed, else the keys it dropped.
+fn parse<T: serde::Serialize + serde::de::DeserializeOwned>(value: &Value) -> Result<Vec<String>, String> {
+    let typed: T = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    let mut lost = Vec::new();
+    lost_keys(value, &serde_json::to_value(&typed).map_err(|e| e.to_string())?, "", &mut lost);
+    Ok(lost)
+}
+
+type Check = fn(Option<&Value>, Option<&Value>) -> Vec<String>;
+
+/// What `hermes-proto`'s channel sends on its own: the capabilities on connect, the heartbeat.
+const CHANNEL: [&str; 2] = ["client.capabilities", "gateway.ping"];
+
+/// A method's params (as sent) and result (as answered) through its generated types.
+fn method<M: Method>(params: Option<&Value>, result: Option<&Value>) -> Vec<String> {
+    let mut problems = Vec::new();
+    let empty = serde_json::json!({});
+    match parse::<M::Params>(params.unwrap_or(&empty)) {
+        Err(e) => problems.push(format!("{} params: {e}", M::NAME)),
+        Ok(lost) if !lost.is_empty() => problems.push(format!("{} params lost {lost:?}", M::NAME)),
+        Ok(_) => {}
+    }
+    if let Some(result) = result {
+        match parse::<M::Result>(result) {
+            Err(e) => problems.push(format!("{} result: {e}", M::NAME)),
+            // Results are closed models: nothing the recording carries may fall outside them.
+            Ok(lost) if !lost.is_empty() => problems.push(format!("{} result lost {lost:?}", M::NAME)),
+            Ok(_) => {}
+        }
+    }
+    problems
+}
+
+fn methods() -> BTreeMap<&'static str, Check> {
+    let table: [(&str, Check); 27] = [
+        (canonical::RuntimeDescribe::NAME, method::<canonical::RuntimeDescribe>),
+        (canonical::SessionList::NAME, method::<canonical::SessionList>),
+        (canonical::SessionCreate::NAME, method::<canonical::SessionCreate>),
+        (canonical::SessionResume::NAME, method::<canonical::SessionResume>),
+        (canonical::SessionDetach::NAME, method::<canonical::SessionDetach>),
+        (canonical::SessionInfo::NAME, method::<canonical::SessionInfo>),
+        (canonical::SessionEventsSince::NAME, method::<canonical::SessionEventsSince>),
+        (canonical::SessionTranscript::NAME, method::<canonical::SessionTranscript>),
+        (canonical::SessionMutate::NAME, method::<canonical::SessionMutate>),
+        (canonical::ProfilesList::NAME, method::<canonical::ProfilesList>),
+        (canonical::ConfigGet::NAME, method::<canonical::ConfigGet>),
+        (canonical::ConfigSet::NAME, method::<canonical::ConfigSet>),
+        (canonical::PromptSubmit::NAME, method::<canonical::PromptSubmit>),
+        (canonical::PromptReceipt::NAME, method::<canonical::PromptReceipt>),
+        (canonical::PromptCancel::NAME, method::<canonical::PromptCancel>),
+        (canonical::PromptResolveUnknown::NAME, method::<canonical::PromptResolveUnknown>),
+        (canonical::SessionInterrupt::NAME, method::<canonical::SessionInterrupt>),
+        (canonical::SessionSteer::NAME, method::<canonical::SessionSteer>),
+        (canonical::ApprovalRespond::NAME, method::<canonical::ApprovalRespond>),
+        (canonical::ClarifyRespond::NAME, method::<canonical::ClarifyRespond>),
+        (canonical::ClarifyLock::NAME, method::<canonical::ClarifyLock>),
+        (legacy::ModelOptions::NAME, method::<legacy::ModelOptions>),
+        (legacy::CommandsCatalog::NAME, method::<legacy::CommandsCatalog>),
+        (legacy::CompleteSlash::NAME, method::<legacy::CompleteSlash>),
+        (legacy::CompletePath::NAME, method::<legacy::CompletePath>),
+        // Sent by the channel itself (not allowlisted): checked as envelopes only.
+        (CHANNEL[0], |_, _| Vec::new()),
+        (CHANNEL[1], |_, _| Vec::new()),
+    ];
+    table.into_iter().collect()
+}
+
+type EventCheck = fn(&EventFrame) -> Option<Result<Vec<String>, String>>;
+
+fn event<E: EventKind>(frame: &EventFrame) -> Option<Result<Vec<String>, String>> {
+    frame.payload_as::<E>().map(|parsed| {
+        let typed = parsed.map_err(|e| format!("{}: {e}", E::TYPE))?;
+        let mut lost = Vec::new();
+        let payload = if frame.payload.is_null() { serde_json::json!({}) } else { frame.payload.clone() };
+        lost_keys(&payload, &serde_json::to_value(&typed).map_err(|e| e.to_string())?, "", &mut lost);
+        Ok(lost)
+    })
+}
+
+fn ev<E: EventKind>() -> (&'static str, EventCheck) {
+    (E::TYPE, event::<E>)
+}
+
+/// Allowlisted events no recorded flow produced for a GUI viewer: `message.interim` (only for
+/// text the stream did not carry), `reasoning.available`, `tool.progress` and `session.title`
+/// (the older `tui_gateway` path), `error` (a refused turn ends in `status.update` +
+/// `message.complete`), `notice`, and `request.cancel` (server requests only).
+const NOT_RECORDED: [&str; 7] =
+    ["message.interim", "reasoning.available", "tool.progress", "session.title", "error", "notice", "request.cancel"];
+
+/// Collections whose rows must be in the recording, so their row types are exercised:
+/// `(method, pointer to the rows)`.
+const ROWS: [(&str, &str); 6] = [
+    ("session.list", "/sessions"),
+    ("profiles.list", "/profiles"),
+    ("session.events.since", "/events"),
+    ("session.transcript", "/rows"),
+    ("session.resume", "/messages"),
+    ("complete.path", "/items"),
+];
+
+/// A result typed as an untagged union with an `Other` catch-all parses whatever arrives: it must
+/// land in a known variant.
+fn known_variant(name: &str, result: &Value) -> Option<String> {
+    use hermes_wire::types::{CanonicalCorrectionResult, CanonicalSubmitResult};
+    let other = match name {
+        "prompt.submit" => {
+            matches!(serde_json::from_value(result.clone()), Ok(CanonicalSubmitResult::Other(_)) | Err(_))
+        }
+        "session.steer" => {
+            matches!(serde_json::from_value(result.clone()), Ok(CanonicalCorrectionResult::Other(_)) | Err(_))
+        }
+        _ => false,
+    };
+    other.then(|| format!("{name} result fell to Other: {result}"))
+}
+
+fn typed_events() -> Vec<(&'static str, EventCheck)> {
+    vec![
+        ev::<events::GatewayReady>(),
+        ev::<events::MessageStart>(),
+        ev::<events::MessageDelta>(),
+        ev::<events::MessageInterim>(),
+        ev::<events::MessageComplete>(),
+        ev::<events::ReasoningDelta>(),
+        ev::<events::ReasoningAvailable>(),
+        ev::<events::ThinkingDelta>(),
+        ev::<events::ToolStart>(),
+        ev::<events::ToolProgress>(),
+        ev::<events::ToolGenerating>(),
+        ev::<events::ToolComplete>(),
+        ev::<events::StatusUpdate>(),
+        ev::<events::SessionInfo>(),
+        ev::<events::SessionTitle>(),
+        ev::<events::SessionUsage>(),
+        ev::<events::SessionsChanged>(),
+        ev::<events::TodoUpdated>(),
+        ev::<events::Error>(),
+        ev::<events::Notice>(),
+        ev::<events::RequestCancel>(),
+    ]
+}
+
+#[test]
+fn every_recorded_frame_parses_with_the_generated_types() {
+    let frames = frames();
+    let checks = methods();
+    let mut sent: BTreeMap<String, (String, Value)> = BTreeMap::new();
+    let mut problems = Vec::new();
+    let (mut calls, mut results, mut typed) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut dropped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut rows: BTreeMap<&str, usize> = BTreeMap::new();
+    for (dir, frame) in &frames {
+        assert_eq!(frame["jsonrpc"], "2.0");
+        match (dir.as_str(), frame.get("method").and_then(Value::as_str)) {
+            ("out", Some(name)) => {
+                let id = frame["id"].to_string();
+                assert!(frame["id"].is_u64() || frame["id"].is_string(), "every request carries an id");
+                let check = checks.get(name).unwrap_or_else(|| panic!("an unlisted request {name}"));
+                problems.extend(check(frame.get("params"), None));
+                calls.insert(name.to_owned());
+                sent.insert(id, (name.to_owned(), frame.get("params").cloned().unwrap_or(Value::Null)));
+            }
+            ("in", Some("event")) => {
+                let envelope: EventFrame = serde_json::from_value(frame["params"].clone()).expect("an envelope");
+                let mut lost = Vec::new();
+                lost_keys(&frame["params"], &serde_json::to_value(&envelope).expect("serializes"), "", &mut lost);
+                assert!(lost.is_empty(), "{} envelope lost {lost:?}", envelope.kind);
+                for (_, check) in typed_events() {
+                    match check(&envelope) {
+                        Some(Ok(lost)) => {
+                            typed.insert(envelope.kind.clone());
+                            if !lost.is_empty() {
+                                dropped.entry(envelope.kind.clone()).or_default().extend(lost);
+                            }
+                        }
+                        Some(Err(e)) => problems.push(e),
+                        None => {}
+                    }
+                }
+            }
+            ("in", Some(other)) => panic!("a server request this recording has none of: {other}"),
+            ("in", None) => {
+                let id = frame["id"].to_string();
+                let (name, params) = sent.get(&id).cloned().expect("a response to a sent request");
+                if let Some(result) = frame.get("result") {
+                    problems.extend(checks[name.as_str()](Some(&params), Some(result)));
+                    problems.extend(known_variant(&name, result));
+                    for (method, pointer) in ROWS {
+                        if method == name {
+                            let n = result.pointer(pointer).and_then(Value::as_array).map_or(0, Vec::len);
+                            *rows.entry(method).or_default() += n;
+                        }
+                    }
+                    if !CHANNEL.contains(&name.as_str()) {
+                        results.insert(name);
+                    }
+                } else {
+                    let error = &frame["error"];
+                    assert!(error["code"].is_i64() && error["message"].is_string(), "{name}: {error}");
+                }
+            }
+            (dir, method) => panic!("an unexpected frame ({dir}, {method:?})"),
+        }
+    }
+    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+    // Event payloads are open (`xtask/src/contract.rs`): the typed view keeps the keys the
+    // authority adds beyond the schema (`tool_call_id`, `admission_id`, ...).
+    assert!(dropped.is_empty(), "a typed event view dropped {dropped:?}");
+
+    let allowlisted_methods = checks.len() - CHANNEL.len();
+    assert_eq!(results.len(), allowlisted_methods, "every allowlisted method answered: {results:?}");
+    assert!(calls.contains(CHANNEL[0]));
+    let pinned: BTreeSet<&str> = [
+        "gateway.ready",
+        "message.start",
+        "message.delta",
+        "message.complete",
+        "reasoning.delta",
+        "thinking.delta",
+        "tool.start",
+        "tool.generating",
+        "tool.complete",
+        "status.update",
+        "session.info",
+        "session.usage",
+        "sessions.changed",
+        "todo.updated",
+    ]
+    .into();
+    assert_eq!(typed.iter().map(String::as_str).collect::<BTreeSet<_>>(), pinned, "allowlisted events recorded");
+    let all: BTreeSet<&str> = typed_events().into_iter().map(|(name, _)| name).collect();
+    let missing: BTreeSet<&str> = all.difference(&pinned).copied().collect();
+    assert_eq!(missing, NOT_RECORDED.into(), "the allowlisted events still unrecorded");
+    for (method, _) in ROWS {
+        assert!(rows.get(method).copied().unwrap_or(0) > 0, "{method} was recorded without rows: {rows:?}");
+    }
+}
+
+#[test]
+fn one_malformed_row_is_set_aside_not_the_whole_list() {
+    use hermes_wire::types::{CanonicalListResult, CanonicalSessionListRow};
+    // A recorded `session.list` with rows, then the same with one row missing a required field.
+    let frames = frames();
+    let ids: BTreeSet<String> = frames
+        .iter()
+        .filter(|(d, f)| d == "out" && f["method"] == "session.list")
+        .map(|(_, f)| f["id"].to_string())
+        .collect();
+    let result = frames
+        .iter()
+        .filter(|(d, f)| d == "in" && ids.contains(&f["id"].to_string()))
+        .filter_map(|(_, f)| f.get("result"))
+        .find(|r| r["sessions"].as_array().is_some_and(|s| !s.is_empty()))
+        .expect("a session.list with rows")
+        .clone();
+    let all = hermes_wire::rows::<CanonicalSessionListRow>(&result, "/sessions");
+    assert!(all.rejected.is_empty(), "{:?}", all.rejected);
+    serde_json::from_value::<CanonicalListResult>(result.clone()).expect("the recorded list parses whole");
+    let mut broken = result.clone();
+    broken["sessions"][0].as_object_mut().expect("a row").remove("session_id");
+    assert!(serde_json::from_value::<CanonicalListResult>(broken.clone()).is_err(), "strict as a whole");
+    let read = hermes_wire::rows::<CanonicalSessionListRow>(&broken, "/sessions");
+    assert_eq!(read.rows.len(), all.rows.len() - 1, "every other row is kept");
+    assert_eq!(read.rejected.len(), 1);
+    assert_eq!(read.rejected[0].0, 0, "the malformed row, for the log");
+}

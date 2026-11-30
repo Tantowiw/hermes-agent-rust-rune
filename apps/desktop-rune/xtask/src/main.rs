@@ -4,6 +4,8 @@
 //! - `gen-contract`: regenerate `crates/hermes-wire/src/generated.rs` from the OpenRPC catalog and
 //!   `contract/allowlist.txt` (see `contract.rs`).
 //! - `check-drift`: fail when that generated file is stale.
+//! - `record-fixtures [--hermes PATH]`: record real frames from an isolated gateway into
+//!   `crates/hermes-wire/tests/fixtures/recorded.json` (runs `spikes/gate`'s `f1-record`).
 
 mod contract;
 mod portable;
@@ -17,9 +19,35 @@ fn main() -> ExitCode {
         Some("check-portable") => portable::check_portable(flag("--install"), flag("--strict")),
         Some("gen-contract") => contract::gen_contract(),
         Some("check-drift") => contract::check_drift(),
+        Some("record-fixtures") => record_fixtures(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <check-portable [--install] [--strict] | gen-contract | check-drift>");
+            eprintln!(
+                "usage: cargo xtask <check-portable [--install] [--strict] | gen-contract | check-drift | \
+                 record-fixtures [--hermes PATH]>"
+            );
             ExitCode::from(2)
+        }
+    }
+}
+
+/// The fixture the recorder writes and `crates/hermes-wire/tests/recorded.rs` reads.
+const RECORDED: &str = "crates/hermes-wire/tests/fixtures/recorded.json";
+
+fn record_fixtures(extra: &[String]) -> ExitCode {
+    let root = portable::workspace_root();
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = std::process::Command::new(cargo)
+        .current_dir(&root)
+        .args(["run", "--quiet", "-p", "spike-gate", "--bin", "f1-record", "--", "--out"])
+        .arg(root.join(RECORDED))
+        .args(extra)
+        .status();
+    match status {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("cannot run the recorder: {e}");
+            ExitCode::FAILURE
         }
     }
 }

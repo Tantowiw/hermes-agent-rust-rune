@@ -17,6 +17,7 @@ hermes-platform.workspace = true
 hermes-proto.workspace = true
 hermes-wire.workspace = true
 serde_json.workspace = true
+sha2 = { version = "0.10", default-features = false }
 
 [lints]
 workspace = true

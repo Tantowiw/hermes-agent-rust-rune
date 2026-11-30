@@ -28,6 +28,9 @@
 mod attach;
 mod browser;
 mod clock;
+/// The gateway's local control socket (POSIX hosts with peer credentials).
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+pub mod control;
 mod driver;
 mod home;
 mod http;

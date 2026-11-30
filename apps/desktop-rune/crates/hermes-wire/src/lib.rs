@@ -13,6 +13,14 @@
 //!
 //! Some events the authority publishes are in neither the catalog nor the generated code; they
 //! are listed in [`manual`] (inventory: `contract/event-inventory.json`).
+//!
+//! Schema policy (decided on the recorded fixture, `tests/recorded.rs`): a required field is
+//! required, so a typed parse of an object missing one fails, as the schema says. Calls hand
+//! their result back as raw JSON (`hermes_gateway::GatewayEvent::Response`), so nothing is lost
+//! when a typed view fails. A collection a screen lists (sessions, profiles, transcript rows,
+//! replayed events) is read with [`rows`], one row at a time: one malformed row is set aside for
+//! the log instead of failing the whole list, as Electron (which validates nothing) would still
+//! show the rest. Results stay closed models; event payloads are open (they keep undeclared keys).
 
 mod generated;
 
@@ -104,4 +112,26 @@ pub mod manual {
     pub const AGENT_STEP: &str = "agent.step";
     /// Plugin events arrive as `plugin.<id>.<name>` (e.g. `plugin.<id>.settings.changed`).
     pub const PLUGIN_PREFIX: &str = "plugin.";
+}
+
+/// The rows of a collection, each parsed on its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rows<T> {
+    /// The rows that parsed, in order.
+    pub rows: Vec<T>,
+    /// The rows that did not: index, the row as sent, and why (for the log).
+    pub rejected: Vec<(usize, serde_json::Value, String)>,
+}
+
+/// The array at `pointer` (a JSON pointer, e.g. `/sessions`) in `result`, parsed row by row. A
+/// missing or non-array value is no rows.
+pub fn rows<T: DeserializeOwned>(result: &serde_json::Value, pointer: &str) -> Rows<T> {
+    let mut out = Rows { rows: Vec::new(), rejected: Vec::new() };
+    for (i, row) in result.pointer(pointer).and_then(serde_json::Value::as_array).into_iter().flatten().enumerate() {
+        match serde_json::from_value(row.clone()) {
+            Ok(parsed) => out.rows.push(parsed),
+            Err(e) => out.rejected.push((i, row.clone(), e.to_string())),
+        }
+    }
+    out
 }

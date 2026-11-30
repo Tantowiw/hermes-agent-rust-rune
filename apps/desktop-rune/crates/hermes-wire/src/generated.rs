@@ -1934,6 +1934,9 @@ pub mod types {
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct ErrorPayload {
         pub message: String,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// ``agent/error_surface.py::_surface`` — advisory {layer, code, retryable} (+ identity, + auth hint,
@@ -1967,6 +1970,9 @@ pub mod types {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_authority: Option<bool>,
         pub skin: SkinPayload,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// The slow steps of an install, as ids; the desktop catalog card words them in its own language.
@@ -2037,6 +2043,9 @@ pub mod types {
         pub usage: Option<Usage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub warning: Option<String>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// ``message.delta``. A session-authority local-viewer turn also publishes ``text: null``: the
@@ -2059,6 +2068,9 @@ pub mod types {
         pub turn_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub verbose: Option<bool>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// ``prompt_turn._interim_assistant_cb`` / ``agent_callbacks`` interim_assistant_callback.
@@ -2070,6 +2082,9 @@ pub mod types {
         pub text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub turn_id: Option<String>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// ``message.start``. Empty from the TUI gateway's emitters and for an ordinary admission;
@@ -2088,6 +2103,9 @@ pub mod types {
         pub text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub turn_id: Option<String>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// ``hermes_cli/inventory.py::_apply_capabilities``.
@@ -2204,6 +2222,9 @@ pub mod types {
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct NoticePayload {
         pub message: String,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// One unanswered server→client request (``server_requests.Request.snapshot``); the reconnecting
@@ -2502,6 +2523,9 @@ pub mod types {
         pub id: String,
         pub method: String,
         pub reason: String,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     pub type RuntimeDescribeParams = crate::Empty;
@@ -2651,6 +2675,9 @@ pub mod types {
     pub struct SessionTitlePayload {
         pub session_id: String,
         pub title: String,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// ``usage``: the status-bar view (``server._get_usage``), sent by the embedded backend's ticker
@@ -2714,6 +2741,9 @@ pub mod types {
         pub total_tokens: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub usage: Option<Usage>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
@@ -2758,6 +2788,9 @@ pub mod types {
     pub struct StatusUpdatePayload {
         pub kind: String,
         pub text: String,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2866,6 +2899,9 @@ pub mod types {
         pub text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub verbose: Option<bool>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// Original command, redacted server-side before any password-injection rewrite.
@@ -2888,6 +2924,9 @@ pub mod types {
     pub struct TodoUpdatedPayload {
         pub revision: i64,
         pub todos: Vec<serde_json::Value>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// ``tool_progress._on_tool_complete``; ``todos``/``revision`` merged in for the todo tools.
@@ -2915,12 +2954,18 @@ pub mod types {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub todos: Option<Vec<serde_json::Value>>,
         pub tool_id: String,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// ``agent_callbacks`` tool_gen_callback.
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct ToolGeneratingPayload {
         pub name: String,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// ``tools.tool_labels.ToolLabel`` — what one call executed through the tool_search bridge is,
@@ -2965,6 +3010,9 @@ pub mod types {
         pub tool_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub total: Option<f64>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// ``tool_progress._on_tool_start`` (+ ``agent_callbacks._mirror_subagent_to_child`` rows with
@@ -2984,6 +3032,9 @@ pub mod types {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub preview: Option<String>,
         pub tool_id: String,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     /// One transcript row as the gateway PROJECTS it for renderers (``session_history._project_history``):
