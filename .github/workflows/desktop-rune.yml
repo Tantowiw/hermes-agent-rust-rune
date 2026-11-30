@@ -163,6 +163,16 @@ jobs:
           cargo run --locked -p spike-gate --bin f1-gateway -- --hermes "$hermes"
           cargo run --locked -p spike-gate --bin f1-journal -- --hermes "$hermes"
 
+      # Fase 2a's S3 budget on the real screen: a 2,000-message session (the app's own view over
+      # real model state) opens in under a second, and scrolling, jumping to the first message
+      # and a reply streaming at the bottom never take a frame over 16 ms of CPU. A release
+      # build: debug frames are not what a user gets. CPU only (no window, no GPU).
+      - name: transcript budget (2,000 messages)
+        if: runner.os == 'Linux'
+        # The budget is 16 ms on a developer's laptop; a shared CI runner is noisier, so it gets 50 ms:
+        # still far below what a transcript that is not windowed would take (hundreds of ms).
+        run: cargo run --release --locked -p spike-gate --bin f2-transcript -- --messages 2000 --seconds 5 --budget-ms 50
+
   # Fase 1 "store bersama": the Electron app's own store modules and this client's
   # (spikes/gate f1-store) on the same files, both ways (tests-js/electron-store.test.ts).
   electron-store:

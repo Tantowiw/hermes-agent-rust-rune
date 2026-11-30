@@ -1478,7 +1478,10 @@ version = "0.0.0"
 dependencies = [
  "hermes-gateway",
  "hermes-model",
+ "hermes-wire",
  "rune",
+ "rune-kit",
+ "serde_json",
 ]
 
 [[package]]

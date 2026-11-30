@@ -4,10 +4,13 @@
 //! - `gen-contract`: regenerate `crates/hermes-wire/src/generated.rs` from the OpenRPC catalog and
 //!   `contract/allowlist.txt` (see `contract.rs`).
 //! - `check-drift`: fail when that generated file is stale.
+//! - `golden [--update] [--scene NAME]`: every scene of the app rendered headless against the PNGs
+//!   in `apps/hermes-desktop/golden/` (pinned to macOS; see `golden.rs`).
 //! - `record-fixtures [--hermes PATH]`: record real frames from an isolated gateway into
 //!   `crates/hermes-wire/tests/fixtures/recorded.json` (runs `spikes/gate`'s `f1-record`).
 
 mod contract;
+mod golden;
 mod portable;
 
 use std::process::ExitCode;
@@ -20,10 +23,11 @@ fn main() -> ExitCode {
         Some("gen-contract") => contract::gen_contract(),
         Some("check-drift") => contract::check_drift(),
         Some("record-fixtures") => record_fixtures(&args[1..]),
+        Some("golden") => golden::golden(&args[1..]),
         _ => {
             eprintln!(
                 "usage: cargo xtask <check-portable [--install] [--strict] | gen-contract | check-drift | \
-                 record-fixtures [--hermes PATH]>"
+                 record-fixtures [--hermes PATH] | golden [--update] [--scene NAME]>"
             );
             ExitCode::from(2)
         }

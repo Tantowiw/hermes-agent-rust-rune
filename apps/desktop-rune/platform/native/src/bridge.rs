@@ -84,6 +84,21 @@ impl<T> Queue<T> {
     }
 }
 
+/// An id no other request has had (a v4 UUID from the OS's randomness). An edit's request id names
+/// it to the gateway, which takes a repeated id for a retry of the earlier request.
+pub fn new_id() -> String {
+    let mut b = [0u8; 16];
+    // Randomness that fails is not a reason to reuse an id: a clock-derived one still differs.
+    if getrandom::fill(&mut b).is_err() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        b = nanos.to_le_bytes();
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
 /// The running bridge. Dropping it stops the gateway and joins the thread.
 pub struct Bridge {
     commands: Option<mpsc::UnboundedSender<Command>>,

@@ -30,12 +30,15 @@
 //! `Debug` of [`Command`], [`Event`] and [`State`] shows shapes, not content: answers to sudo and
 //! secret requests, drafts and prompts never reach a log through it.
 
+pub mod edits;
+pub mod sessions;
 pub mod transcript;
 
+use edits::{Edit, ModelCatalog, ModelConfirm, PendingEdit, Retained};
 use hermes_gateway::{GatewayEvent, Status, SubmissionEvent};
 use hermes_wire::EventFrame;
-use hermes_wire::types::CanonicalSessionListRow;
 use serde_json::{Map, Value, json};
+pub use sessions::{ListPage, SessionList};
 use std::collections::BTreeMap;
 use std::fmt;
 pub use transcript::Sending;
@@ -98,6 +101,9 @@ pub struct OpenSession {
     /// `session.info`, merged.
     pub info: Map<String, Value>,
     pub revision: Option<i64>,
+    /// The execution generation last seen (a model change presents it; a refusal names the
+    /// current one).
+    pub execution_generation: Option<i64>,
     pub running: bool,
     pub todos: Value,
     pub usage: Value,
@@ -108,6 +114,12 @@ pub struct OpenSession {
     pub read_error: Option<String>,
     /// Moves on every change to this session: the view redraws what moved.
     pub version: u64,
+    /// The edit (rename, archive, model) the view shows the state of.
+    pub edit: Option<PendingEdit>,
+    /// A guarded model waiting for the user's confirmation.
+    pub model_confirm: Option<ModelConfirm>,
+    /// Edits sent and not settled, for an exact retry.
+    retained: Vec<Retained>,
     /// The generation of the latest read; older answers are stale.
     generation: u64,
     /// A read is in flight: events applied meanwhile are kept in `since_read`.
@@ -156,25 +168,24 @@ pub struct Recovered {
     pub sending: Option<Sending>,
 }
 
-/// The session list.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SessionList {
-    pub rows: Vec<CanonicalSessionListRow>,
-    /// Rows the last answer carried that did not parse (left out; the app logs them).
-    pub rejected: Vec<String>,
-    pub loading: bool,
-    pub error: Option<String>,
-    generation: u64,
-    /// The list changed while a read was in flight: read again when it answers.
-    dirty: bool,
-}
-
 /// What an answer the model waits for belongs to. `epoch`: the connection it was asked on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tag {
     ListSessions {
         epoch: u64,
         generation: u64,
+        page: ListPage,
+    },
+    /// `model.options`.
+    ModelOptions {
+        epoch: u64,
+        generation: u64,
+    },
+    /// `session.mutate` of one edit (`request_id` names it).
+    Mutate {
+        epoch: u64,
+        session_id: String,
+        request_id: String,
     },
     /// `session.resume` for opening (or re-reading) a session.
     ReadSession {
@@ -193,9 +204,11 @@ pub enum Tag {
 impl Tag {
     fn epoch(&self) -> u64 {
         match self {
-            Tag::ListSessions { epoch, .. } | Tag::ReadSession { epoch, .. } | Tag::AnswerPrompt { epoch, .. } => {
-                *epoch
-            }
+            Tag::ListSessions { epoch, .. }
+            | Tag::ModelOptions { epoch, .. }
+            | Tag::Mutate { epoch, .. }
+            | Tag::ReadSession { epoch, .. }
+            | Tag::AnswerPrompt { epoch, .. } => *epoch,
         }
     }
 }
@@ -301,6 +314,45 @@ pub enum Event {
     },
     /// The user asks to try the connection again.
     Reconnect,
+    /// Read the next page of stored sessions.
+    LoadMoreSessions,
+    /// Read the session list again (after a failed read).
+    RefreshSessions,
+    /// Rename `session_id`. `request_id`: a fresh id the app made for this edit.
+    RenameSession {
+        session_id: String,
+        title: String,
+        request_id: String,
+    },
+    ArchiveSession {
+        session_id: String,
+        archived: bool,
+        request_id: String,
+    },
+    /// Read the model catalog (`session_id`: for that session's own selection).
+    LoadModelOptions {
+        session_id: Option<String>,
+    },
+    /// Switch `session_id` to a model.
+    SelectModel {
+        session_id: String,
+        model: String,
+        provider: String,
+        request_id: String,
+    },
+    /// The user confirms the guarded model the gateway asked about.
+    ConfirmModel {
+        session_id: String,
+        request_id: String,
+    },
+    /// The user keeps the current model.
+    DeclineModel {
+        session_id: String,
+    },
+    /// The view saw an edit's outcome: it stops showing it.
+    DismissEdit {
+        session_id: String,
+    },
 }
 
 /// The whole app state.
@@ -315,6 +367,8 @@ pub struct State {
     /// This connection was ready at least once (a reconnect is then a drop, not a first try).
     pub ever_ready: bool,
     pub sessions: SessionList,
+    /// The model catalog.
+    pub models: ModelCatalog,
     pub open: BTreeMap<String, OpenSession>,
     /// The session on screen.
     pub active_session: Option<String>,
@@ -444,6 +498,37 @@ impl fmt::Debug for Event {
                 f.debug_struct("DeclineRequest").field("request_id", request_id).field("reason", &Len(reason)).finish()
             }
             Event::Reconnect => f.write_str("Reconnect"),
+            Event::LoadMoreSessions => f.write_str("LoadMoreSessions"),
+            Event::RefreshSessions => f.write_str("RefreshSessions"),
+            Event::RenameSession { session_id, title, request_id } => f
+                .debug_struct("RenameSession")
+                .field("session_id", session_id)
+                .field("title", &Len(title))
+                .field("request_id", request_id)
+                .finish(),
+            Event::ArchiveSession { session_id, archived, request_id } => f
+                .debug_struct("ArchiveSession")
+                .field("session_id", session_id)
+                .field("archived", archived)
+                .field("request_id", request_id)
+                .finish(),
+            Event::LoadModelOptions { session_id } => {
+                f.debug_struct("LoadModelOptions").field("session_id", session_id).finish()
+            }
+            Event::SelectModel { session_id, model, provider, request_id } => f
+                .debug_struct("SelectModel")
+                .field("session_id", session_id)
+                .field("model", model)
+                .field("provider", provider)
+                .field("request_id", request_id)
+                .finish(),
+            Event::ConfirmModel { session_id, request_id } => {
+                f.debug_struct("ConfirmModel").field("session_id", session_id).field("request_id", request_id).finish()
+            }
+            Event::DeclineModel { session_id } => {
+                f.debug_struct("DeclineModel").field("session_id", session_id).finish()
+            }
+            Event::DismissEdit { session_id } => f.debug_struct("DismissEdit").field("session_id", session_id).finish(),
         }
     }
 }
@@ -548,6 +633,26 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
                 out.push(Command::Reconnect);
             }
         }
+        Event::LoadMoreSessions => sessions::load_more(state, &mut out),
+        Event::RefreshSessions => sessions::refresh(state, &mut out),
+        Event::RenameSession { session_id, title, request_id } => {
+            edits::start(state, &session_id, Edit::Rename { title }, request_id, &mut out);
+        }
+        Event::ArchiveSession { session_id, archived, request_id } => {
+            edits::start(state, &session_id, Edit::Archive { archived }, request_id, &mut out);
+        }
+        Event::LoadModelOptions { session_id } => edits::load_options(state, session_id, &mut out),
+        Event::SelectModel { session_id, model, provider, request_id } => {
+            edits::start(state, &session_id, Edit::Model { model, provider }, request_id, &mut out);
+        }
+        Event::ConfirmModel { session_id, request_id } => edits::confirm(state, &session_id, request_id, &mut out),
+        Event::DeclineModel { session_id } => edits::decline(state, &session_id),
+        Event::DismissEdit { session_id } => {
+            if let Some(open) = state.open.get_mut(&session_id) {
+                open.edit = None;
+                open.version += 1;
+            }
+        }
     }
     out
 }
@@ -585,18 +690,6 @@ fn respond(state: &mut State, request_id: String, result: Result<Value, String>,
     }
 }
 
-fn list_sessions(state: &mut State, out: &mut Vec<Command>) {
-    if state.sessions.loading {
-        // One read at a time: a change meanwhile is read once the answer is in.
-        state.sessions.dirty = true;
-        return;
-    }
-    state.sessions.generation += 1;
-    state.sessions.loading = true;
-    let tag = Tag::ListSessions { epoch: state.epoch, generation: state.sessions.generation };
-    out.push(Command::Call { tag, method: "session.list", params: json!({}) });
-}
-
 fn read_session(state: &mut State, session_id: &str, out: &mut Vec<Command>) {
     let epoch = state.epoch;
     let Some(open) = state.open.get_mut(session_id) else { return };
@@ -615,7 +708,7 @@ fn gateway(state: &mut State, event: GatewayEvent, out: &mut Vec<Command>) {
             state.ever_ready |= status == Status::Ready;
             state.status = Some(status);
             if ready {
-                list_sessions(state, out);
+                sessions::refresh(state, out);
                 // Sessions opened before the gateway came up are read now (watched ones the
                 // gateway re-subscribes by itself).
                 let unread: Vec<String> = state
@@ -658,7 +751,7 @@ fn gateway(state: &mut State, event: GatewayEvent, out: &mut Vec<Command>) {
             if state.active_session.as_deref() == Some(&session_id) {
                 state.active_session = None;
             }
-            state.sessions.rows.retain(|r| r.session_id != session_id);
+            state.sessions.remove(&session_id);
             state.requests.retain(|r| r.session_id.as_deref() != Some(session_id.as_str()));
         }
         GatewayEvent::ServerRequest { id, method, params, .. } => {
@@ -691,7 +784,7 @@ fn prune_inputs(state: &mut State, session_id: &str) {
 /// A live event: the session's transcript and state, or the connection's own events.
 fn live(state: &mut State, frame: EventFrame, out: &mut Vec<Command>) {
     match frame.kind.as_str() {
-        "sessions.changed" => return list_sessions(state, out),
+        "sessions.changed" => return sessions::refresh(state, out),
         // A server request timed out or was withdrawn (interrupt, close): its card goes.
         "request.cancel" => {
             if let Some(id) = frame.payload.get("id").and_then(Value::as_str) {
@@ -719,6 +812,7 @@ fn live(state: &mut State, frame: EventFrame, out: &mut Vec<Command>) {
             // An earlier execution's report says nothing about the turn running now.
             let generation = payload.get("execution_generation").and_then(Value::as_i64).or(frame.execution_generation);
             let live_generation = open.transcript.live.as_ref().and_then(|l| l.execution_generation);
+            open.execution_generation = open.execution_generation.max(generation);
             let older = matches!((generation, live_generation), (Some(g), Some(l)) if g < l);
             if let Some(running) = payload.get("running").and_then(Value::as_bool)
                 && !older
@@ -737,14 +831,19 @@ fn live(state: &mut State, frame: EventFrame, out: &mut Vec<Command>) {
             // An update older than what this client already has changes nothing.
             if revision.is_none() || revision >= open.revision {
                 open.revision = revision.or(open.revision);
+                if let Some(revision) = revision {
+                    // Another client's (or the boundary's) edit at a newer revision settles every
+                    // request this client kept for an exact retry.
+                    edits::supersede(open, revision);
+                }
                 if let Some(title) = payload.get("title") {
                     open.info.insert("title".into(), title.clone());
-                    if let (Some(row), Some(title)) =
-                        (state.sessions.rows.iter_mut().find(|r| r.session_id == session_id), title.as_str())
-                    {
-                        row.title = title.to_owned();
+                    if let Some(title) = title.as_str() {
+                        state.sessions.set_title(&session_id, title);
                     }
                 }
+                // A model picked during a turn is decided at its boundary.
+                edits::deferred_outcome(open, payload);
             }
         }
         "session.usage" => open.usage = payload.clone(),
@@ -803,25 +902,9 @@ fn live(state: &mut State, frame: EventFrame, out: &mut Vec<Command>) {
 
 fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &mut Vec<Command>) {
     match tag {
-        Tag::ListSessions { generation, .. } => {
-            if generation != state.sessions.generation {
-                return; // an older ask
-            }
-            state.sessions.loading = false;
-            match result {
-                Ok(answer) => {
-                    let read = hermes_wire::rows::<CanonicalSessionListRow>(&answer, "/sessions");
-                    state.sessions.rows = read.rows;
-                    state.sessions.rejected =
-                        read.rejected.into_iter().map(|(i, _, why)| format!("row {i}: {why}")).collect();
-                    state.sessions.error = None;
-                }
-                Err(e) => state.sessions.error = Some(e.message),
-            }
-            if std::mem::take(&mut state.sessions.dirty) {
-                list_sessions(state, out);
-            }
-        }
+        Tag::ListSessions { generation, page, .. } => sessions::answered(state, page, generation, result, out),
+        Tag::ModelOptions { generation, .. } => edits::options_answered(state, generation, result),
+        Tag::Mutate { session_id, request_id, .. } => edits::answered(state, &session_id, &request_id, result, out),
         Tag::ReadSession { session_id, generation, .. } => {
             let Some(open) = state.open.get_mut(&session_id) else { return };
             if generation != open.generation {
@@ -892,6 +975,9 @@ fn adopt_snapshot(open: &mut OpenSession, snapshot: &Value) {
     }
     if let Some(revision) = snapshot.get("revision").and_then(Value::as_i64) {
         open.revision = open.revision.max(Some(revision));
+    }
+    if let Some(generation) = snapshot.get("execution_generation").and_then(Value::as_i64) {
+        open.execution_generation = open.execution_generation.max(Some(generation));
     }
     if let Some(running) = running {
         open.running = running;

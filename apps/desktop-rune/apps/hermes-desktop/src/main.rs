@@ -6,11 +6,11 @@
 //! scene headless, without connecting to anything.
 
 use hermes_gateway::{GatewayEvent, Status};
-use hermes_model::{Connection, Event};
+use hermes_model::Event;
 use hermes_native::bridge::{Bridge, BridgeConfig};
 use hermes_native::store::Stores;
 use hermes_native::{HermesCommand, LocalFacts, kv, logging, ssh};
-use hermes_ui::{App, Port, app_view};
+use hermes_ui::{App, Port, app_view, scenes};
 use rune::{AppSpec, Tx, Waker};
 use tracing::level_filters::LevelFilter;
 
@@ -53,6 +53,10 @@ impl Port for BridgePort {
     fn open_electron(&self) -> Result<(), String> {
         open_electron()
     }
+
+    fn new_id(&self) -> String {
+        hermes_native::bridge::new_id()
+    }
 }
 
 /// No connection could be started (no Hermes home, no thread): the Electron app can still open.
@@ -67,6 +71,10 @@ impl Port for NoBridge {
 
     fn open_electron(&self) -> Result<(), String> {
         open_electron()
+    }
+
+    fn new_id(&self) -> String {
+        hermes_native::bridge::new_id()
     }
 }
 
@@ -133,38 +141,29 @@ fn poll(app: &mut App, _: f64, _: &mut Tx) -> bool {
     app.poll()
 }
 
-/// A fixture for the scenes: the saved connections, the VPS chosen, then `status`.
+/// A named state for `--scene`.
+type Scene = (&'static str, fn(&mut App));
+
+/// The saved connections, the VPS chosen, then `status`.
 fn fixture(app: &mut App, status: Option<Status>) {
-    let c = |id: &str, kind: &str, label: &str, unusable: Option<&str>| Connection {
-        id: id.into(),
-        kind: kind.into(),
-        label: label.into(),
-        unusable: unusable.map(str::to_owned),
-    };
-    app.dispatch(Event::ConnectionsLoaded {
-        connections: vec![
-            c("local", "local", "This device", None),
-            c("vps", "ssh", "VPS", None),
-            c("lab", "remote", "Lab", Some("its token is kept in the Electron app's keychain: enter it again there")),
-        ],
-        last_used: Some("vps".into()),
-    });
+    scenes::connected(app, 0, false);
+    // `connected` made it Ready; a scene about another status says so.
     if let Some(status) = status {
         let epoch = app.model.epoch();
         app.dispatch(Event::Gateway { epoch, event: GatewayEvent::Status(status) });
     }
 }
 
-/// A named state for `--scene`.
-type Scene = (&'static str, fn(&mut App));
-
 const SCENES: &[Scene] = &[
     ("light", |s| s.dark = false),
     ("dark", |s| s.dark = true),
-    ("loading", |s| fixture(s, None)),
+    ("loading", |s| {
+        scenes::connected(s, 0, false);
+        s.model.status = None;
+    }),
     ("starting", |s| fixture(s, Some(Status::Discovering))),
     ("connecting", |s| fixture(s, Some(Status::Connecting))),
-    ("ready", |s| fixture(s, Some(Status::Ready))),
+    ("ready", |s| scenes::connected(s, 14, true)),
     ("reconnecting", |s| {
         let last_error = "the connection was reset".to_owned();
         fixture(s, Some(Status::Reconnecting { attempt: 2, retry_at: Default::default(), last_error }));
@@ -180,8 +179,19 @@ const SCENES: &[Scene] = &[
         fixture(s, Some(Status::Failed { reason: "No hermes command was found on this computer.".into() }));
     }),
     ("picker", |s| {
-        fixture(s, Some(Status::Ready));
+        scenes::connected(s, 14, true);
         s.picker_open = true;
+    }),
+    ("empty-session", scenes::empty_session),
+    ("long-session", |s| scenes::long_session(s, 2_000)),
+    ("streaming", scenes::streaming),
+    ("tools", scenes::tools),
+    ("replay-gap", scenes::replay_gap),
+    ("model-picker", scenes::model_picker),
+    ("model-confirm", scenes::model_confirm),
+    ("streaming-dark", |s| {
+        s.dark = true;
+        scenes::streaming(s);
     }),
 ];
 

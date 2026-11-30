@@ -9,8 +9,11 @@ publish.workspace = true
 
 [dependencies]
 rune.workspace = true
+rune-kit = { workspace = true, features = ["markdown"] }
 hermes-model.workspace = true
 hermes-gateway.workspace = true
+hermes-wire.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

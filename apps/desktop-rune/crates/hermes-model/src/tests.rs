@@ -2,6 +2,7 @@
 //! through the journal mid-turn, prompts and server requests, gaps and stale answers.
 
 use super::*;
+use crate::edits::EditState;
 use hermes_gateway::Status;
 use hermes_platform::Sensitive;
 use serde_json::json;
@@ -64,6 +65,42 @@ fn session_row(id: &str) -> Value {
     json!({"session_id": id, "id": id, "title": "", "message_count": 1, "running": false})
 }
 
+/// A listed session with a title and the time of its last activity.
+fn listed(id: &str, title: &str, active: f64) -> Value {
+    json!({"session_id": id, "id": id, "title": title, "message_count": 3, "running": false,
+        "last_active_at": active})
+}
+
+/// The call that reads `page` of the session list.
+fn list_call(commands: &[Command], page: ListPage) -> (Tag, Value) {
+    commands
+        .iter()
+        .find_map(|c| match c {
+            Command::Call { tag: tag @ Tag::ListSessions { page: p, .. }, params, .. } if *p == page => {
+                Some((tag.clone(), params.clone()))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {page:?} list call in {commands:?}"))
+}
+
+/// Answer a refresh: the live feed, then the first stored page. The commands it led to.
+fn answer_refresh(
+    state: &mut State,
+    asked: &[Command],
+    live: Vec<Value>,
+    stored: Vec<Value>,
+    next: Option<&str>,
+) -> Vec<Command> {
+    let (live_tag, _) = list_call(asked, ListPage::Live);
+    let (first_tag, _) = list_call(asked, ListPage::First);
+    let mut out =
+        step(state, Event::Answered { tag: live_tag, result: Ok(json!({"sessions": live, "scope": "live"})) });
+    let answer = json!({"sessions": stored, "scope": "stored", "next_cursor": next});
+    out.extend(step(state, Event::Answered { tag: first_tag, result: Ok(answer) }));
+    out
+}
+
 /// `(kind, text)` of the open session's rows, then its queued inputs.
 fn seen(state: &State) -> Vec<(String, String)> {
     let t = &state.session("s1").expect("open").transcript;
@@ -115,43 +152,123 @@ fn the_last_used_connection_opens_unless_it_cannot_be_used_and_only_once() {
 #[test]
 fn switching_gateways_carries_only_the_drafts_and_the_old_ones_answers_are_ignored() {
     let mut state = State::default();
-    let list = call_tag(&ready(&mut state), "session.list");
+    let (list, _) = list_call(&ready(&mut state), ListPage::First);
     step(&mut state, Event::DraftChanged { session_id: "s1".into(), text: "belum terkirim".into() });
     let out = step(&mut state, Event::SelectConnection { connection_id: Some("vps".into()) });
     assert_eq!(out, [Command::Connect { epoch: 1, connection_id: Some("vps".into()), remember: true }]);
     assert!(state.open.is_empty() && state.status.is_none());
     assert_eq!(state.drafts["s1"], "belum terkirim");
     // The new gateway lists first; the old one's late answer (same generation 1) changes nothing.
-    let new_list = call_tag(&ready(&mut state), "session.list");
+    let new_asked = ready(&mut state);
+    let (new_list, _) = list_call(&new_asked, ListPage::First);
     step(&mut state, Event::Answered { tag: new_list, result: Ok(json!({"sessions": [session_row("baru")]})) });
     step(&mut state, Event::Answered { tag: list, result: Ok(json!({"sessions": [session_row("lama")]})) });
     assert_eq!(state.sessions.rows.iter().map(|r| r.session_id.as_str()).collect::<Vec<_>>(), ["baru"]);
 }
 
 #[test]
-fn the_list_is_read_one_at_a_time_and_again_after_a_change_meanwhile() {
+fn the_list_is_read_one_refresh_at_a_time_and_again_after_a_change_meanwhile() {
     let mut state = State::default();
-    let first = call_tag(&ready(&mut state), "session.list");
-    // Changes while the read is in flight ask for nothing yet.
+    let asked = ready(&mut state);
+    // The live feed and the first stored page are read together.
+    let (_, live) = list_call(&asked, ListPage::Live);
+    let (_, first) = list_call(&asked, ListPage::First);
+    assert_eq!(live, json!({"scope": "live", "picker": true}));
+    assert_eq!(first, json!({"scope": "stored", "picker": true, "limit": 40}));
+    // Changes while the refresh is in flight ask for nothing yet.
     for _ in 0..3 {
         assert!(step(&mut state, event("sessions.changed", "", None, json!({}))).is_empty());
     }
-    let again = step(&mut state, Event::Answered { tag: first, result: Ok(json!({"sessions": [session_row("a")]})) });
+    let again = answer_refresh(&mut state, &asked, vec![], vec![listed("a", "A", 1.0)], None);
     assert_eq!(state.sessions.rows.len(), 1, "the answer lands");
-    let second = call_tag(&again, "session.list");
-    let both = json!({"sessions": [session_row("a"), session_row("b")]});
-    step(&mut state, Event::Answered { tag: second, result: Ok(both) });
+    // The change meanwhile is read once now, as one refresh.
+    assert_eq!(again.len(), 2);
+    let both = vec![listed("a", "A", 1.0), listed("b", "B", 2.0)];
+    answer_refresh(&mut state, &again, vec![], both, None);
     assert_eq!(state.sessions.rows.len(), 2);
     assert!(!state.sessions.loading);
 }
 
 #[test]
+fn the_live_feed_and_the_stored_page_are_merged_pinned_first_then_by_recent_activity() {
+    let mut state = State::default();
+    let asked = ready(&mut state);
+    let mut pinned = listed("pin", "Disematkan", 1.0);
+    pinned["pinned"] = json!(true);
+    let stored =
+        vec![listed("lama", "Lama", 10.0), pinned, listed("baru", "Baru", 30.0), listed("tengah", "Tengah", 20.0)];
+    // `tengah` runs a turn now; `kilat` was just made and is not stored yet.
+    let mut running = session_row("tengah");
+    running["running"] = json!(true);
+    running["model"] = json!("m-1");
+    let mut fresh = session_row("kilat");
+    fresh["started_at"] = json!(25.0);
+    answer_refresh(&mut state, &asked, vec![running, fresh], stored, None);
+    let ids: Vec<&str> = state.sessions.rows.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(ids, ["pin", "baru", "kilat", "tengah", "lama"]);
+    let row = state.sessions.row("tengah").expect("listed");
+    assert_eq!((row.running, row.model.as_deref(), row.title.as_str()), (true, Some("m-1"), "Tengah"));
+    assert!(!state.sessions.more);
+}
+
+#[test]
+fn more_stored_pages_are_read_by_cursor_and_a_refresh_keeps_what_was_loaded() {
+    let mut state = State::default();
+    let asked = ready(&mut state);
+    let page: Vec<Value> = (0..40).map(|i| listed(&format!("s{i}"), "t", 1000.0 - f64::from(i))).collect();
+    answer_refresh(&mut state, &asked, vec![], page, Some("cur-1"));
+    assert!(state.sessions.more);
+
+    let out = step(&mut state, Event::LoadMoreSessions);
+    let (tag, params) = list_call(&out, ListPage::More);
+    assert_eq!(params, json!({"scope": "stored", "picker": true, "limit": 40, "cursor": "cur-1"}));
+    assert!(state.sessions.loading_more);
+    assert!(step(&mut state, Event::LoadMoreSessions).is_empty(), "one page at a time");
+    let next: Vec<Value> = (35..80).map(|i| listed(&format!("s{i}"), "t", 1000.0 - f64::from(i))).collect();
+    step(&mut state, Event::Answered { tag, result: Ok(json!({"sessions": next, "next_cursor": null})) });
+    assert_eq!(state.sessions.rows.len(), 80, "rows already shown are not doubled");
+    assert!(!state.sessions.more && !state.sessions.loading_more);
+    assert!(step(&mut state, Event::LoadMoreSessions).is_empty(), "nothing left to read");
+
+    // The list changes: the refresh reads as many stored rows as are shown, so none vanish.
+    let out = step(&mut state, event("sessions.changed", "", None, json!({})));
+    let (_, first) = list_call(&out, ListPage::First);
+    assert_eq!(first["limit"], 80);
+}
+
+#[test]
+fn a_refresh_that_fails_keeps_the_rows_and_says_why_and_a_late_page_of_an_old_refresh_is_ignored() {
+    let mut state = State::default();
+    let asked = ready(&mut state);
+    answer_refresh(&mut state, &asked, vec![], vec![listed("a", "A", 1.0)], Some("c"));
+    let more = step(&mut state, Event::LoadMoreSessions);
+    let (late, _) = list_call(&more, ListPage::More);
+
+    let out = step(&mut state, Event::RefreshSessions);
+    let (live, _) = list_call(&out, ListPage::Live);
+    let (first, _) = list_call(&out, ListPage::First);
+    step(&mut state, Event::Answered { tag: live, result: Err(Failure::new("busy")) });
+    step(&mut state, Event::Answered { tag: first, result: Ok(json!({"sessions": [listed("a", "A", 1.0)]})) });
+    assert_eq!(state.sessions.error.as_deref(), Some("busy"));
+    assert_eq!(state.sessions.rows.len(), 1, "a failed half is not an empty list");
+    assert!(!state.sessions.loading);
+
+    // The page asked before the refresh answers after it: it changes nothing.
+    step(&mut state, Event::Answered { tag: late, result: Ok(json!({"sessions": [listed("z", "Z", 9.0)]})) });
+    assert_eq!(state.sessions.rows.len(), 1);
+
+    let out = step(&mut state, Event::RefreshSessions);
+    answer_refresh(&mut state, &out, vec![], vec![listed("a", "A", 1.0)], None);
+    assert_eq!(state.sessions.error, None, "a good refresh clears it");
+}
+
+#[test]
 fn one_malformed_row_is_set_aside_not_the_whole_list() {
     let mut state = State::default();
-    let tag = call_tag(&ready(&mut state), "session.list");
+    let asked = ready(&mut state);
     let broken = json!({"id": "x", "title": "no session_id"});
-    let answer = json!({"sessions": [session_row("a"), broken, session_row("b")]});
-    step(&mut state, Event::Answered { tag, result: Ok(answer) });
+    let stored = vec![session_row("a"), broken, session_row("b")];
+    answer_refresh(&mut state, &asked, vec![], stored, None);
     assert_eq!(state.sessions.rows.len(), 2);
     assert_eq!(state.sessions.rejected.len(), 1, "{:?}", state.sessions.rejected);
 }
@@ -510,7 +627,7 @@ fn an_earlier_gateways_events_change_nothing_after_a_switch() {
         GatewayEvent::ServerRequest { id: "r1".into(), method: "sudo".into(), params: json!({}), replayed: false };
     step(&mut state, gw(sudo));
     assert!(state.status.is_none() && state.requests.is_empty());
-    call_tag(&ready(&mut state), "session.list");
+    list_call(&ready(&mut state), ListPage::Live);
 }
 
 #[test]
@@ -567,4 +684,471 @@ fn debug_output_carries_no_answers_drafts_or_prompts() {
     for secret in ["hunter2", "password", "rahasia", "biru"] {
         assert!(!printed.contains(secret), "{secret} in {printed}");
     }
+}
+
+/// `s1` open at revision 4, execution generation 8, and `tengah` listed.
+fn open_for_edits() -> State {
+    let mut state = State::default();
+    let asked = ready(&mut state);
+    answer_refresh(&mut state, &asked, vec![], vec![listed("s1", "Awal", 5.0)], None);
+    let read = step(&mut state, Event::OpenSession { session_id: "s1".into() });
+    let tag = call_tag(&read, "session.resume");
+    let snapshot = json!({"session_id": "s1", "messages": [], "revision": 4, "execution_generation": 8,
+        "running": false, "last_sequence": 10, "replay_epoch": "e1", "info": {"title": "Awal"}, "prompts": []});
+    step(&mut state, Event::Answered { tag, result: Ok(snapshot) });
+    state
+}
+
+/// The `session.mutate` the commands made: its tag and params.
+fn mutate_call(commands: &[Command]) -> (Tag, Value) {
+    commands
+        .iter()
+        .find_map(|c| match c {
+            Command::Call { tag: tag @ Tag::Mutate { .. }, method: "session.mutate", params } => {
+                Some((tag.clone(), params.clone()))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no session.mutate in {commands:?}"))
+}
+
+fn refusal(reason: &str, revision: i64, generation: i64) -> Failure {
+    Failure {
+        code: Some(4001),
+        message: reason.into(),
+        data: Some(json!({"reason": reason, "revision": revision, "execution_generation": generation})),
+    }
+}
+
+fn rename(state: &mut State, title: &str, request_id: &str) -> Vec<Command> {
+    step(state, Event::RenameSession { session_id: "s1".into(), title: title.into(), request_id: request_id.into() })
+}
+
+fn edit_state(state: &State) -> Option<EditState> {
+    state.session("s1").and_then(|o| o.edit.as_ref()).map(|e| e.state.clone())
+}
+
+#[test]
+fn a_rename_is_fenced_by_the_revision_and_lands_in_the_session_and_the_list() {
+    let mut state = open_for_edits();
+    let out = rename(&mut state, "Judul baru", "req-1");
+    let (tag, params) = mutate_call(&out);
+    assert_eq!(
+        params,
+        json!({"session_id": "s1", "request_id": "req-1", "expected_revision": 4, "operation": "rename",
+            "payload": {"title": "Judul baru"}}),
+        "a metadata edit fences the revision, not the generation"
+    );
+    assert_eq!(edit_state(&state), Some(EditState::Working));
+    step(
+        &mut state,
+        Event::Answered { tag, result: Ok(json!({"operation": "rename", "session_id": "s1", "revision": 5})) },
+    );
+    let open = state.session("s1").expect("open");
+    assert_eq!((open.title(), open.revision, open.edit.is_none()), (Some("Judul baru"), Some(5), true));
+    assert_eq!(state.sessions.row("s1").map(|r| r.title.as_str()), Some("Judul baru"));
+}
+
+#[test]
+fn an_edit_whose_answer_is_unknown_is_retried_as_the_same_request_until_something_supersedes_it() {
+    let mut state = open_for_edits();
+    let (tag, first) = mutate_call(&rename(&mut state, "Judul", "req-1"));
+    // The connection dropped: no answer. Whether it applied is unknown.
+    step(&mut state, Event::Answered { tag, result: Err(Failure::new("the connection dropped")) });
+    assert!(matches!(edit_state(&state), Some(EditState::Failed(_))));
+    // The user asks again at once: the owner sees an exact retry, whatever id the app made.
+    let (tag, again) = mutate_call(&rename(&mut state, "Judul", "req-2"));
+    assert_eq!(again, first, "same request id, same revision");
+    step(&mut state, Event::Answered { tag, result: Err(Failure::new("dropped again")) });
+
+    // Another client's edit lands meanwhile (a newer revision): the old request can only be
+    // refused or already applied, and replaying its id would return a stale receipt.
+    step(&mut state, event("session.updated", "s1", None, json!({"revision": 6, "title": "Lain"})));
+    let (_, fresh) = mutate_call(&rename(&mut state, "Judul", "req-3"));
+    assert_eq!((fresh["request_id"].as_str(), fresh["expected_revision"].as_i64()), (Some("req-3"), Some(6)));
+}
+
+#[test]
+fn only_the_very_next_edit_may_retry_an_ambiguous_one() {
+    let mut state = open_for_edits();
+    // A is sent and its answer is lost; B is a different edit and applies; then A is asked again.
+    let (tag_a, a) = mutate_call(&rename(&mut state, "A", "req-a"));
+    step(&mut state, Event::Answered { tag: tag_a, result: Err(Failure::new("dropped")) });
+    let (tag_b, _) = mutate_call(&rename(&mut state, "B", "req-b"));
+    step(
+        &mut state,
+        Event::Answered { tag: tag_b, result: Ok(json!({"operation": "rename", "session_id": "s1", "revision": 5})) },
+    );
+    let (_, again) = mutate_call(&rename(&mut state, "A", "req-a2"));
+    assert_ne!(again["request_id"], a["request_id"], "the owner would answer the old receipt and write nothing");
+    assert_eq!((again["request_id"].as_str(), again["expected_revision"].as_i64()), (Some("req-a2"), Some(5)));
+}
+
+#[test]
+fn the_receipt_is_what_the_session_adopts() {
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&rename(&mut state, "  Judul   rapi ", "req-1"));
+    let receipt = json!({"operation": "rename", "session_id": "s1", "revision": 5, "title": "Judul rapi",
+        "execution_generation": 9});
+    step(&mut state, Event::Answered { tag, result: Ok(receipt) });
+    let open = state.session("s1").expect("open");
+    assert_eq!((open.title(), open.execution_generation), (Some("Judul rapi"), Some(9)));
+    assert_eq!(state.sessions.row("s1").map(|r| r.title.as_str()), Some("Judul rapi"));
+}
+
+#[test]
+fn a_refused_rename_adopts_the_fences_the_owner_names_and_is_not_applied_again_by_itself() {
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&rename(&mut state, "Judul", "req-1"));
+    let out = step(&mut state, Event::Answered { tag, result: Err(refusal("revision_conflict", 7, 9)) });
+    assert!(out.is_empty(), "a rename is never retried for the user: it could overwrite another client's edit");
+    let open = state.session("s1").expect("open");
+    assert_eq!((open.revision, open.execution_generation), (Some(7), Some(9)));
+    let Some(EditState::Failed(why)) = edit_state(&state) else { panic!("{:?}", open.edit) };
+    assert!(why.contains("changed somewhere else"), "{why}");
+    // The next attempt is a new request at the revision the owner named.
+    let (_, next) = mutate_call(&rename(&mut state, "Judul", "req-2"));
+    assert_eq!((next["request_id"].as_str(), next["expected_revision"].as_i64()), (Some("req-2"), Some(7)));
+    // An older refusal arriving late never moves the fences back.
+    let (tag, _) = mutate_call(&rename(&mut state, "Judul", "req-2"));
+    step(&mut state, Event::Answered { tag, result: Err(refusal("revision_conflict", 3, 1)) });
+    assert_eq!(state.session("s1").map(|o| o.revision), Some(Some(7)));
+}
+
+#[test]
+fn archiving_removes_the_row_and_an_unarchive_leaves_the_list_to_the_next_refresh() {
+    let mut state = open_for_edits();
+    let out =
+        step(&mut state, Event::ArchiveSession { session_id: "s1".into(), archived: true, request_id: "a-1".into() });
+    let (tag, params) = mutate_call(&out);
+    assert_eq!((params["operation"].as_str(), &params["payload"]), (Some("archive"), &json!({"archived": true})));
+    step(
+        &mut state,
+        Event::Answered { tag, result: Ok(json!({"operation": "archive", "session_id": "s1", "revision": 5})) },
+    );
+    assert!(state.sessions.row("s1").is_none());
+}
+
+#[test]
+fn an_edit_needs_a_session_that_has_been_read() {
+    let mut state = State::default();
+    ready(&mut state);
+    step(&mut state, Event::OpenSession { session_id: "s1".into() });
+    let out = rename(&mut state, "Judul", "req-1");
+    assert!(out.is_empty(), "no revision to fence yet: {out:?}");
+    assert!(matches!(edit_state(&state), Some(EditState::Failed(why)) if why.contains("still loading")));
+    // The model also needs the execution generation.
+    let mut state = open_for_edits();
+    state.open.get_mut("s1").expect("open").execution_generation = None;
+    let pick = Event::SelectModel {
+        session_id: "s1".into(),
+        model: "m".into(),
+        provider: "p".into(),
+        request_id: "m-1".into(),
+    };
+    assert!(step(&mut state, pick).is_empty());
+    assert!(matches!(edit_state(&state), Some(EditState::Failed(_))));
+}
+
+fn pick(state: &mut State, model: &str, id: &str) -> Vec<Command> {
+    let event = Event::SelectModel {
+        session_id: "s1".into(),
+        model: model.into(),
+        provider: "anthropic".into(),
+        request_id: id.into(),
+    };
+    step(state, event)
+}
+
+#[test]
+fn a_model_pick_fences_the_generation_too_and_is_retried_once_at_fresh_fences() {
+    let mut state = open_for_edits();
+    let (tag, params) = mutate_call(&pick(&mut state, "claude-x", "m-1"));
+    assert_eq!(params["expected_generation"], 8);
+    assert_eq!(params["payload"], json!({"model": "claude-x", "provider": "anthropic"}));
+    // The owner moved on: it names its fences, and re-applying the same model is harmless.
+    let out = step(&mut state, Event::Answered { tag, result: Err(refusal("stale_generation", 6, 9)) });
+    let (retry_tag, retry) = mutate_call(&out);
+    assert_eq!(
+        (retry["request_id"].as_str(), retry["expected_revision"].as_i64(), retry["expected_generation"].as_i64()),
+        (Some("m-1-retry"), Some(6), Some(9))
+    );
+    assert_eq!(edit_state(&state), Some(EditState::Working));
+    // Refused again: no loop.
+    let out = step(&mut state, Event::Answered { tag: retry_tag, result: Err(refusal("stale_generation", 7, 10)) });
+    assert!(out.is_empty());
+    assert!(matches!(edit_state(&state), Some(EditState::Failed(_))));
+}
+
+#[test]
+fn a_guarded_model_asks_first_and_only_the_users_confirmation_applies_it() {
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&pick(&mut state, "claude-big", "m-1"));
+    let ask = json!({"status": "confirmation_required", "confirm_required": true, "confirm": "tok-abc",
+        "target_model": "claude-big", "target_provider": "anthropic", "confirm_message": "This model costs more.",
+        "warnings": [{"kind": "cost", "title": "Costs more", "message": "10x"}], "revision": 4});
+    step(&mut state, Event::Answered { tag, result: Ok(ask.clone()) });
+    let open = state.session("s1").expect("open");
+    let confirm = open.model_confirm.as_ref().expect("asks");
+    assert_eq!((confirm.model.as_str(), confirm.message.as_str()), ("claude-big", "This model costs more."));
+    assert_eq!(confirm.warnings, [("cost".to_owned(), "Costs more".to_owned())]);
+    assert!(open.edit.is_none(), "nothing was applied, nothing is pending");
+    assert!(open.info.get("model").is_none());
+    assert!(!format!("{confirm:?} {state:?}").contains("tok-abc"), "the token never prints");
+
+    // The user confirms: the same target, with the owner's token, as a new request.
+    let out = step(&mut state, Event::ConfirmModel { session_id: "s1".into(), request_id: "m-2".into() });
+    let (tag, params) = mutate_call(&out);
+    assert_eq!(params["payload"], json!({"model": "claude-big", "provider": "anthropic", "confirm": "tok-abc"}));
+    assert_eq!(params["request_id"], "m-2");
+    assert!(!format!("{out:?}").contains("tok-abc"), "nor in a command's Debug");
+    step(
+        &mut state,
+        Event::Answered { tag, result: Ok(json!({"operation": "model", "session_id": "s1", "revision": 5})) },
+    );
+    let open = state.session("s1").expect("open");
+    assert_eq!(open.info["model"], "claude-big");
+    assert!(open.model_confirm.is_none() && open.edit.is_none());
+
+    // Declining keeps the model: nothing was applied, so nothing is undone.
+    let (tag, _) = mutate_call(&pick(&mut state, "claude-big", "m-3"));
+    step(&mut state, Event::Answered { tag, result: Ok(ask.clone()) });
+    step(&mut state, Event::DeclineModel { session_id: "s1".into() });
+    assert!(state.session("s1").expect("open").model_confirm.is_none());
+
+    // A confirmation the gateway answers with another request to confirm is a failure.
+    let (tag, _) = mutate_call(&pick(&mut state, "claude-big", "m-4"));
+    step(&mut state, Event::Answered { tag, result: Ok(ask.clone()) });
+    let (tag, _) =
+        mutate_call(&step(&mut state, Event::ConfirmModel { session_id: "s1".into(), request_id: "m-5".into() }));
+    step(&mut state, Event::Answered { tag, result: Ok(ask) });
+    let open = state.session("s1").expect("open");
+    assert!(open.model_confirm.is_none(), "never a loop");
+    assert!(matches!(&open.edit, Some(e) if matches!(&e.state, EditState::Failed(why) if why.contains("again"))));
+}
+
+#[test]
+fn a_pick_made_during_a_turn_is_said_to_wait_for_the_next_one() {
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&pick(&mut state, "claude-x", "m-1"));
+    let answer = json!({"operation": "model", "session_id": "s1", "status": "deferred", "revision": 5});
+    step(&mut state, Event::Answered { tag, result: Ok(answer) });
+    let open = state.session("s1").expect("open");
+    assert!(
+        matches!(&open.edit, Some(e) if matches!(&e.state, EditState::Deferred(note) if note.contains("next turn")))
+    );
+    assert!(open.info.get("model").is_none(), "the model in use has not changed");
+    step(&mut state, Event::DismissEdit { session_id: "s1".into() });
+    assert!(state.session("s1").expect("open").edit.is_none());
+}
+
+#[test]
+fn the_model_catalog_is_typed_and_a_failed_read_keeps_what_was_read() {
+    let mut state = State::default();
+    ready(&mut state);
+    let out = step(&mut state, Event::LoadModelOptions { session_id: Some("s1".into()) });
+    let Command::Call { tag, method: "model.options", params } = &out[0] else { panic!("{out:?}") };
+    assert_eq!(params, &json!({"session_id": "s1"}));
+    let catalog = json!({"model": "m1", "provider": "p1", "providers": [
+        {"slug": "p1", "name": "Provider 1", "models": ["m1", "m2"], "is_current": true}]});
+    step(&mut state, Event::Answered { tag: tag.clone(), result: Ok(catalog) });
+    let options = state.models.options.as_ref().expect("read");
+    assert_eq!(
+        (options.model.as_deref(), options.providers[0].models.as_deref()),
+        (Some("m1"), Some(&["m1".to_owned(), "m2".to_owned()][..]))
+    );
+
+    let out = step(&mut state, Event::LoadModelOptions { session_id: None });
+    let Command::Call { tag, .. } = &out[0] else { panic!("{out:?}") };
+    step(&mut state, Event::Answered { tag: tag.clone(), result: Err(Failure::new("busy")) });
+    assert_eq!((state.models.error.as_deref(), state.models.options.is_some()), (Some("busy"), true));
+}
+
+#[test]
+fn a_pick_made_during_a_turn_is_decided_at_the_boundary_and_the_outcome_reaches_the_user() {
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&pick(&mut state, "claude-big", "m-1"));
+    step(
+        &mut state,
+        Event::Answered {
+            tag,
+            result: Ok(json!({"operation": "model", "session_id": "s1", "status": "deferred", "revision": 5})),
+        },
+    );
+    assert!(matches!(edit_state(&state), Some(EditState::Deferred(_))));
+    // At the boundary the gateway asks (a guarded target), through a session.updated.
+    let ask = json!({"revision": 6, "operation": "model", "status": "confirmation_required", "confirm": "tok-late",
+        "payload": {"model": "claude-big", "provider": "anthropic"}, "target_model": "claude-big-2025",
+        "target_provider": "anthropic", "confirm_message": "Costs more.", "committed_model": "claude-sonnet"});
+    step(&mut state, event("session.updated", "s1", None, ask));
+    let open = state.session("s1").expect("open");
+    assert!(open.edit.is_none(), "the promise to use it next turn is replaced by the question");
+    let confirm = open.model_confirm.as_ref().expect("asks");
+    assert_eq!((confirm.model.as_str(), confirm.message.as_str()), ("claude-big-2025", "Costs more."));
+    // Confirming resends the user's own pick with the owner's token (not the resolved name).
+    let out = step(&mut state, Event::ConfirmModel { session_id: "s1".into(), request_id: "m-2".into() });
+    let (_, params) = mutate_call(&out);
+    assert_eq!(params["payload"], json!({"model": "claude-big", "provider": "anthropic", "confirm": "tok-late"}));
+
+    // A refused pick says so.
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&pick(&mut state, "claude-x", "m-1"));
+    step(
+        &mut state,
+        Event::Answered {
+            tag,
+            result: Ok(json!({"operation": "model", "session_id": "s1", "status": "deferred", "revision": 5})),
+        },
+    );
+    let refused = json!({"revision": 6, "operation": "model", "status": "refused", "reason": "no_credentials",
+        "target_model": "claude-x", "model": "claude-sonnet"});
+    step(&mut state, event("session.updated", "s1", None, refused));
+    assert!(
+        matches!(edit_state(&state), Some(EditState::Failed(why)) if why.contains("claude-x") && why.contains("no_credentials"))
+    );
+}
+
+#[test]
+fn a_newer_pick_is_not_undone_by_the_answers_to_an_older_one() {
+    let mut state = open_for_edits();
+    let (tag_a, _) = mutate_call(&pick(&mut state, "model-a", "m-a"));
+    let (_tag_b, _) = mutate_call(&pick(&mut state, "model-b", "m-b"));
+    // A is refused at old fences: it must not retry (B replaced it) nor clobber B's state.
+    let out = step(&mut state, Event::Answered { tag: tag_a, result: Err(refusal("stale_generation", 6, 9)) });
+    assert!(out.is_empty());
+    assert_eq!(edit_state(&state), Some(EditState::Working));
+    // A guarded answer for A would ask to confirm the older pick: ignored, B is the one on screen.
+    let ask = json!({"status": "confirmation_required", "confirm": "t", "target_model": "model-a", "target_provider": "anthropic"});
+    let (tag_a, _) = mutate_call(&pick(&mut state, "model-a", "m-a2"));
+    let (tag_b, _) = mutate_call(&pick(&mut state, "model-b", "m-b2"));
+    step(&mut state, Event::Answered { tag: tag_a, result: Ok(ask) });
+    assert!(state.session("s1").is_some_and(|o| o.model_confirm.is_none()));
+    assert_eq!(edit_state(&state), Some(EditState::Working));
+    step(
+        &mut state,
+        Event::Answered { tag: tag_b, result: Ok(json!({"operation": "model", "session_id": "s1", "revision": 7})) },
+    );
+    assert!(state.session("s1").is_some_and(|o| o.edit.is_none()));
+}
+
+#[test]
+fn the_confirmation_token_never_prints_not_even_through_an_open_session() {
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&pick(&mut state, "claude-big", "m-1"));
+    let ask = json!({"status": "confirmation_required", "confirm": "tok-secret", "target_model": "claude-big",
+        "target_provider": "anthropic", "confirm_message": "x"});
+    step(&mut state, Event::Answered { tag, result: Ok(ask) });
+    step(&mut state, Event::ConfirmModel { session_id: "s1".into(), request_id: "m-2".into() });
+    let open = state.session("s1").expect("open");
+    let printed = format!("{open:?}");
+    assert!(!printed.contains("tok-secret"), "{printed}");
+}
+
+#[test]
+fn a_session_that_went_away_or_was_renamed_stays_that_way_after_the_next_merge() {
+    let mut state = State::default();
+    let asked = ready(&mut state);
+    let stored = vec![listed("a", "A", 3.0), listed("b", "B", 2.0), listed("c", "C", 1.0)];
+    answer_refresh(&mut state, &asked, vec![], stored, Some("more"));
+    // `a` is open and renamed elsewhere; `b` is deleted.
+    let read = step(&mut state, Event::OpenSession { session_id: "a".into() });
+    let snapshot = json!({"session_id": "a", "messages": [], "revision": 2, "info": {}, "prompts": []});
+    step(&mut state, Event::Answered { tag: call_tag(&read, "session.resume"), result: Ok(snapshot) });
+    step(&mut state, event("session.updated", "a", None, json!({"revision": 3, "title": "Nama baru"})));
+    step(&mut state, gw(GatewayEvent::SessionGone { session_id: "b".into() }));
+    // The next page arrives: the merge is rebuilt from what was read, and must not undo either.
+    let out = step(&mut state, Event::LoadMoreSessions);
+    let (tag, _) = list_call(&out, ListPage::More);
+    step(
+        &mut state,
+        Event::Answered { tag, result: Ok(json!({"sessions": [listed("d", "D", 0.5)], "next_cursor": null})) },
+    );
+    let ids: Vec<&str> = state.sessions.rows.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(ids, ["a", "c", "d"]);
+    assert_eq!(state.sessions.row("a").map(|r| r.title.as_str()), Some("Nama baru"));
+}
+
+#[test]
+fn the_list_counts_as_read_only_when_both_listings_answered_and_says_what_failed() {
+    let mut state = State::default();
+    let asked = ready(&mut state);
+    let (live, _) = list_call(&asked, ListPage::Live);
+    let (first, _) = list_call(&asked, ListPage::First);
+    step(&mut state, Event::Answered { tag: live, result: Ok(json!({"sessions": []})) });
+    assert!(!state.sessions.loaded, "the stored page is still to come: not 'no sessions yet'");
+    step(&mut state, Event::Answered { tag: first, result: Err(Failure::new("busy")) });
+    assert!(state.sessions.loaded && state.sessions.rows.is_empty());
+    assert_eq!((state.sessions.error.as_deref(), state.sessions.error_is_more), (Some("busy"), false));
+
+    // A failed next page is said as that, and the next good one clears it.
+    let out = step(&mut state, Event::RefreshSessions);
+    answer_refresh(&mut state, &out, vec![], vec![listed("a", "A", 1.0)], Some("c"));
+    let out = step(&mut state, Event::LoadMoreSessions);
+    let (tag, _) = list_call(&out, ListPage::More);
+    step(&mut state, Event::Answered { tag, result: Err(Failure::new("timed out")) });
+    assert_eq!((state.sessions.error.as_deref(), state.sessions.error_is_more), (Some("timed out"), true));
+    let out = step(&mut state, Event::LoadMoreSessions);
+    let (tag, _) = list_call(&out, ListPage::More);
+    step(&mut state, Event::Answered { tag, result: Ok(json!({"sessions": [listed("b", "B", 0.5)]})) });
+    assert_eq!(state.sessions.error, None);
+}
+
+#[test]
+fn the_list_shows_conversations_not_empty_sessions_or_cron_runs() {
+    let mut state = State::default();
+    let asked = ready(&mut state);
+    let mut empty = listed("kosong", "Kosong", 5.0);
+    empty["message_count"] = json!(0);
+    let mut cron = listed("cron", "Job malam", 6.0);
+    cron["source"] = json!("cron");
+    let mut fresh = session_row("baru");
+    fresh["message_count"] = json!(0);
+    answer_refresh(&mut state, &asked, vec![fresh], vec![listed("a", "A", 1.0), empty, cron], None);
+    let ids: Vec<&str> = state.sessions.rows.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(ids, ["a", "baru"], "a session open in the gateway is listed even before its first message");
+}
+
+#[test]
+fn a_refresh_never_shortens_the_list_and_a_page_asked_during_it_is_read_after_it() {
+    let mut state = State::default();
+    let asked = ready(&mut state);
+    let first: Vec<Value> = (0..40).map(|i| listed(&format!("s{i}"), "t", 1000.0 - f64::from(i))).collect();
+    answer_refresh(&mut state, &asked, vec![], first, Some("c1"));
+    // Load 250 rows in pages of 40 (the last 10 short of the sixth page).
+    let mut at = 40;
+    while state.sessions.more {
+        let out = step(&mut state, Event::LoadMoreSessions);
+        let (tag, _) = list_call(&out, ListPage::More);
+        let n = (250 - at).min(40);
+        let page: Vec<Value> = (at..at + n).map(|i| listed(&format!("s{i}"), "t", 1000.0 - i as f64)).collect();
+        at += n;
+        let next = (at < 250).then(|| format!("c{at}"));
+        step(&mut state, Event::Answered { tag, result: Ok(json!({"sessions": page, "next_cursor": next})) });
+    }
+    assert_eq!(state.sessions.rows.len(), 250);
+    // A change: the refresh reads one gateway page (200), the rows past it stay.
+    let out = step(&mut state, event("sessions.changed", "", None, json!({})));
+    let (_, params) = list_call(&out, ListPage::First);
+    assert_eq!(params["limit"], 200);
+    let page: Vec<Value> = (0..200).map(|i| listed(&format!("s{i}"), "t", 1000.0 - f64::from(i))).collect();
+    answer_refresh(&mut state, &out, vec![], page, Some("c200"));
+    assert_eq!(state.sessions.rows.len(), 250, "the rows past the window stay");
+    assert!(!state.sessions.more, "and the list still ends where it did");
+
+    // The next page is asked for while a refresh is in flight: not lost, read right after.
+    let mut state = State::default();
+    let asked = ready(&mut state);
+    answer_refresh(&mut state, &asked, vec![], vec![listed("a", "A", 1.0)], Some("c1"));
+    let out = step(&mut state, event("sessions.changed", "", None, json!({})));
+    assert!(step(&mut state, Event::LoadMoreSessions).is_empty());
+    let after = answer_refresh(&mut state, &out, vec![], vec![listed("a", "A", 1.0)], Some("c1"));
+    list_call(&after, ListPage::More);
+    // And a page in flight when the refresh starts is asked again after it.
+    let mut state = State::default();
+    let asked = ready(&mut state);
+    answer_refresh(&mut state, &asked, vec![], vec![listed("a", "A", 1.0)], Some("c1"));
+    step(&mut state, Event::LoadMoreSessions);
+    let out = step(&mut state, event("sessions.changed", "", None, json!({})));
+    let after = answer_refresh(&mut state, &out, vec![], vec![listed("a", "A", 1.0)], Some("c1"));
+    list_call(&after, ListPage::More);
 }

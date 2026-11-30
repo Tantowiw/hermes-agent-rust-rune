@@ -44,9 +44,9 @@ fn conn(epoch: u64) -> Conn {
 #[test]
 fn answers_come_back_with_their_tag_and_everything_else_with_the_epoch() {
     let mut c = conn(7);
-    let tag = Tag::ListSessions { epoch: 7, generation: 1 };
+    let tag = Tag::ListSessions { epoch: 7, generation: 1, page: hermes_model::ListPage::Live };
     c.tags.insert(CallId(1), tag.clone());
-    c.tags.insert(CallId(2), Tag::ListSessions { epoch: 7, generation: 2 });
+    c.tags.insert(CallId(2), Tag::ListSessions { epoch: 7, generation: 2, page: hermes_model::ListPage::Live });
     let answer = GatewayEvent::Response { id: CallId(1), method: "session.list".into(), result: Ok(json!({})) };
     let refused = RpcError { code: 4001, message: "conflict".into(), data: Some(json!({"revision": 3})) };
     let refusal = GatewayEvent::Response { id: CallId(2), method: "session.list".into(), result: Err(refused) };
@@ -173,7 +173,7 @@ fn with_no_connection_a_call_fails_an_input_is_not_sent_and_try_again_builds_it_
     let failed = wait_for(&bridge, |e| !statuses(e).is_empty());
     assert!(matches!(&statuses(&failed)[..], [(2, Status::Failed { .. })]), "{failed:?}");
 
-    let tag = Tag::ListSessions { epoch: 2, generation: 1 };
+    let tag = Tag::ListSessions { epoch: 2, generation: 1, page: hermes_model::ListPage::Live };
     bridge.send([
         Command::Call { tag: tag.clone(), method: "session.list", params: json!({}) },
         Command::Submit { input_id: "in-1".into(), params: json!({"session_id": "s", "text": "x"}) },

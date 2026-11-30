@@ -136,6 +136,9 @@ impl Port for BridgePort {
     fn open_electron(&self) -> Result<(), String> {
         Err("not in a test".into())
     }
+    fn new_id(&self) -> String {
+        hermes_native::bridge::new_id()
+    }
 }
 
 /// The app as a user runs it, headless: the view renders every frame, `poll` drains the bridge.
@@ -228,6 +231,7 @@ fn app(
         frame(&mut rt, &mut seen);
     }
     ok("recovered by itself", format!("{:.1} s via {:?}", t.elapsed().as_secs_f64(), &seen[from..]));
+    operate(&mut rt, &mut seen, &frame, &sid)?;
     // One wake per batch: far fewer than the frames drawn, never one per event.
     let (wakes, frames) = (woken.load(std::sync::atomic::Ordering::Relaxed), frames.get());
     if wakes == 0 || wakes >= frames {
@@ -236,5 +240,122 @@ fn app(
     ok("ui woken once per batch", format!("{wakes} wakes, {frames} frames"));
     // Dropping the runtime drops the app, its port and the bridge (which stops the connection).
     drop(rt);
+    Ok(())
+}
+
+/// Run frames until `done` says so (or `what` took too long); a failed edit ends it at once.
+fn until<F>(
+    rt: &mut Runtime<App>,
+    seen: &mut Vec<String>,
+    frame: &dyn Fn(&mut Runtime<App>, &mut Vec<String>),
+    what: &str,
+    done: F,
+) -> R<()>
+where
+    F: Fn(&App) -> bool,
+{
+    let t = Instant::now();
+    while !done(&rt.state) {
+        if t.elapsed() > Duration::from_secs(60) {
+            return Err(format!("timed out: {what}"));
+        }
+        if let Some(open) = rt.state.active()
+            && let Some(hermes_model::edits::PendingEdit { state: hermes_model::edits::EditState::Failed(why), .. }) =
+                &open.edit
+        {
+            return Err(format!("{what}: the gateway refused it: {why}"));
+        }
+        frame(rt, seen);
+    }
+    Ok(())
+}
+
+/// What a user does with a session: open it, rename it, look at the models, archive it. Every
+/// request goes to the real gateway, which answers or refuses it by its own rules.
+fn operate(
+    rt: &mut Runtime<App>,
+    seen: &mut Vec<String>,
+    frame: &dyn Fn(&mut Runtime<App>, &mut Vec<String>),
+    sid: &str,
+) -> R<()> {
+    let id = sid.to_owned();
+    rt.update(move |s, _| s.open_session(&id));
+    until(rt, seen, frame, "the session reads", |s| {
+        s.active().is_some_and(|o| o.revision.is_some() && o.read_error.is_none() && !o.transcript.rows.is_empty())
+    })?;
+    let rows = rt.state.active().map_or(0, |o| o.transcript.rows.len());
+    ok("a stored session opens", format!("{rows} rows, revision {:?}", rt.state.active().and_then(|o| o.revision)));
+
+    rt.update(|s, _| {
+        s.start_rename();
+        if let Some(draft) = s.rename.as_mut() {
+            draft.edit.replace_text("Judul dari Rune");
+        }
+        s.commit_rename();
+    });
+    until(rt, seen, frame, "the rename lands", |s| {
+        s.active().is_some_and(|o| o.title() == Some("Judul dari Rune") && o.edit.is_none())
+    })?;
+    ok("rename", "the gateway took session.mutate with the revision it gave");
+
+    // The title is the gateway's now: a fresh listing says so too.
+    rt.update(|s, _| s.dispatch(hermes_model::Event::RefreshSessions));
+    until(rt, seen, frame, "the list shows the new title", |s| {
+        !s.model.sessions.loading && s.model.sessions.rows.iter().any(|r| r.title == "Judul dari Rune")
+    })?;
+    ok("the list reads the new title", format!("{} rows", rt.state.model.sessions.rows.len()));
+
+    rt.update(|s, _| s.toggle_model_menu());
+    until(rt, seen, frame, "the model catalog", |s| {
+        s.model.models.options.is_some() || s.model.models.error.is_some()
+    })?;
+    if let Some(why) = &rt.state.model.models.error {
+        return Err(format!("model.options: {why}"));
+    }
+    let catalog = rt.state.model.models.options.clone().unwrap_or_else(|| unreachable!());
+    ok(
+        "model.options",
+        format!(
+            "{} providers, current {:?}/{:?}",
+            catalog.providers.len(),
+            catalog.provider.as_deref(),
+            catalog.model.as_deref()
+        ),
+    );
+
+    // Picking the model already in use: whatever the gateway says, it must not call it invalid.
+    if let (Some(model), Some(provider)) = (catalog.model.clone(), catalog.provider.clone()) {
+        rt.update(move |s, _| s.select_model(&model, &provider));
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(8)
+            && rt
+                .state
+                .active()
+                .is_some_and(|o| matches!(&o.edit, Some(e) if e.state == hermes_model::edits::EditState::Working))
+        {
+            frame(rt, seen);
+        }
+        let outcome = rt.state.active().and_then(|o| o.edit.as_ref().map(|e| format!("{:?}", e.state)));
+        if let Some(outcome) = &outcome
+            && outcome.contains("invalid_params")
+        {
+            return Err(format!("the model pick was refused as invalid: {outcome}"));
+        }
+        ok("model pick (the current model)", outcome.unwrap_or_else(|| "applied".into()));
+    }
+
+    rt.update(|s, _| s.archive_active());
+    until(rt, seen, frame, "the archive lands", |s| {
+        s.model.sessions.rows.iter().all(|r| r.title != "Judul dari Rune")
+    })?;
+    rt.update(|s, _| s.dispatch(hermes_model::Event::RefreshSessions));
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(5) {
+        frame(rt, seen);
+    }
+    if rt.state.model.sessions.rows.iter().any(|r| r.title == "Judul dari Rune") {
+        return Err("the archived session is listed again after a refresh".into());
+    }
+    ok("archive", "gone from the list, and still gone after a refresh");
     Ok(())
 }

@@ -424,3 +424,38 @@ fn frames_after_the_turn_ended_open_nothing() {
         matches!(&t.rows.last().expect("a row").entry, Entry::Assistant(a) if matches!(a.state, AssistantState::Failed { .. }))
     );
 }
+
+#[test]
+fn a_re_read_keeps_the_ids_of_the_rows_it_reads_again() {
+    let messages: Vec<Value> = (0..40)
+        .map(|i| {
+            if i % 2 == 0 {
+                json!({"role": "user", "content": format!("tanya {i}"), "row_id": i})
+            } else {
+                json!({"role": "assistant", "content": format!("jawab {i}"), "row_id": i})
+            }
+        })
+        .collect();
+    let mut t = Transcript::from_messages(&messages);
+    let ids: Vec<RowId> = t.rows.iter().map(|r| r.id).collect();
+    // The same session read again, with one more turn at the end.
+    let mut more = messages.clone();
+    more.push(json!({"role": "user", "content": "tanya baru", "row_id": 40}));
+    more.push(json!({"role": "assistant", "content": "jawab baru", "row_id": 41}));
+    t.adopt(&more, false, None);
+    let after: Vec<RowId> = t.rows.iter().map(|r| r.id).collect();
+    assert_eq!(&after[..40], &ids[..], "what the view keyed by id (opened rows, heights) is kept");
+    assert!(after[40..].iter().all(|id| !ids.contains(id)), "new rows get new ids: {after:?}");
+    // A tool keeps its id by its call id, a reply with no store id by its text.
+    let tool_turn = |result: &str| {
+        vec![
+            json!({"role": "user", "content": "jalankan"}),
+            json!({"role": "assistant", "content": "Saya cek.", "tool_calls": [{"id": "c1", "function": {"name": "terminal", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": result}),
+        ]
+    };
+    let mut t = Transcript::from_messages(&tool_turn("ok"));
+    let ids: Vec<RowId> = t.rows.iter().map(|r| r.id).collect();
+    t.adopt(&tool_turn("ok lagi"), false, None);
+    assert_eq!(t.rows.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
+}

@@ -345,8 +345,9 @@ impl Transcript {
             _ => Vec::new(),
         };
         let admission = self.live.as_ref().and_then(|l| l.admission_id.clone());
-        self.rows.clear();
+        let before = std::mem::take(&mut self.rows);
         self.hydrate(messages);
+        self.keep_ids(&before);
         self.graft(carried, admission.as_deref());
         if !running {
             self.live = None;
@@ -357,6 +358,23 @@ impl Transcript {
         // Inputs the store holds now are not this client's to show any more.
         let held: Vec<String> = self.input_ids().map(str::to_owned).collect();
         self.queued.retain(|u| u.input_id.as_ref().is_none_or(|id| !held.contains(id)));
+    }
+
+    /// A re-read gives the rows it hydrated the ids of the rows they are (the same stored row, the
+    /// same tool call, the same prompt or reply), so what the view keys by id (a row opened, its
+    /// measured height, a scroll position) survives it. Rows are matched in order.
+    fn keep_ids(&mut self, before: &[Row]) {
+        let mut at = 0;
+        for row in &mut self.rows {
+            let window = before.len().min(at + 64);
+            if let Some(i) = (at..window).find(|&i| same_row(&before[i], row)) {
+                row.id = before[i].id;
+                at = i + 1;
+            }
+        }
+        // New rows (ids not yet used) are numbered after every id in use.
+        let top = self.rows.iter().map(|r| r.id + 1).chain(before.iter().map(|r| r.id + 1)).max().unwrap_or(0);
+        self.next_id = self.next_id.max(top);
     }
 
     /// Put the live turn's `carried` rows back after a re-read. The store's rows of the turn are
@@ -856,6 +874,22 @@ impl Transcript {
             }
         }
         None
+    }
+}
+
+/// Whether `new` (just read) is the row `old` was: the same stored row, tool call, prompt or reply.
+fn same_row(old: &Row, new: &Row) -> bool {
+    if let (Some(a), Some(b)) = (old.row_id, new.row_id) {
+        return a == b;
+    }
+    match (&old.entry, &new.entry) {
+        (Entry::Tool(a), Entry::Tool(b)) => a.call_id.is_some() && a.call_id == b.call_id,
+        (Entry::User(a), Entry::User(b)) => a.text == b.text,
+        (Entry::Assistant(a), Entry::Assistant(b)) => {
+            represents(&Entry::Assistant(b.clone()), &Entry::Assistant(a.clone()))
+        }
+        (Entry::Notice { kind: ka, text: ta }, Entry::Notice { kind: kb, text: tb }) => ka == kb && ta == tb,
+        _ => false,
     }
 }
 
