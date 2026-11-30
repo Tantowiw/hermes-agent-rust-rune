@@ -148,6 +148,10 @@ pub struct Driver {
     stores: Option<crate::store::Stores>,
     /// The worker running those effects one at a time, in order (started on first use).
     store_jobs: Option<mpsc::UnboundedSender<Effect>>,
+    /// The root of the app's durable key-value store ([`Effect::KvPut`] ...).
+    kv_root: Option<PathBuf>,
+    /// Its worker, in order (started on first use).
+    kv_jobs: Option<mpsc::UnboundedSender<Effect>>,
 }
 
 impl Driver {
@@ -165,7 +169,55 @@ impl Driver {
             browser: system_browser(),
             stores: None,
             store_jobs: None,
+            kv_root: None,
+            kv_jobs: None,
         }
+    }
+
+    /// Serve [`Effect::KvPut`] / `KvDelete` / `KvList` from files under `root` (the app's data
+    /// directory, e.g. [`crate::kv::app_data_dir`]).
+    pub fn with_kv(mut self, root: impl Into<PathBuf>) -> Driver {
+        self.kv_root = Some(root.into());
+        self
+    }
+
+    /// Hand a KV effect to its worker, which runs them one at a time in order (a delete must not
+    /// overtake the put it retires).
+    fn kv_effect(&mut self, effect: Effect) {
+        let Some(root) = self.kv_root.clone() else {
+            let reason = "no durable store configured (Driver::with_kv)".to_owned();
+            let input = match effect {
+                Effect::KvList { op, .. } => Input::KvListed { op, result: Err(reason) },
+                Effect::KvPut { op, .. } | Effect::KvDelete { op, .. } => Input::KvDone { op, result: Err(reason) },
+                _ => return,
+            };
+            let _ = self.inputs.send(input);
+            return;
+        };
+        let jobs = self.kv_jobs.get_or_insert_with(|| {
+            let (tx, mut rx) = mpsc::unbounded_channel::<Effect>();
+            let inputs = self.inputs.clone();
+            tokio::spawn(async move {
+                while let Some(effect) = rx.recv().await {
+                    let root = root.clone();
+                    // Answered even if the store code panics: an operation left unanswered
+                    // would hold its journal entry forever.
+                    let failed = match &effect {
+                        Effect::KvList { op, .. } => {
+                            Input::KvListed { op: *op, result: Err("the store failed".into()) }
+                        }
+                        Effect::KvPut { op, .. } | Effect::KvDelete { op, .. } => {
+                            Input::KvDone { op: *op, result: Err("the store failed".into()) }
+                        }
+                        _ => continue,
+                    };
+                    let done = tokio::task::spawn_blocking(move || crate::kv::run(&root, effect));
+                    let _ = inputs.send(done.await.ok().flatten().unwrap_or(failed));
+                }
+            });
+            tx
+        });
+        let _ = jobs.send(effect);
     }
 
     /// Serve [`Effect::ReadSignIn`] / [`Effect::WriteSignIn`] from these shared stores (the root
@@ -291,6 +343,7 @@ impl Driver {
                 }
             }
             effect @ (Effect::ReadSignIn { .. } | Effect::WriteSignIn { .. }) => self.store_effect(effect),
+            effect @ (Effect::KvPut { .. } | Effect::KvDelete { .. } | Effect::KvList { .. }) => self.kv_effect(effect),
             Effect::OpenBrowser { op, url } => {
                 let opened = (self.browser)(url.0);
                 let inputs = self.inputs.clone();

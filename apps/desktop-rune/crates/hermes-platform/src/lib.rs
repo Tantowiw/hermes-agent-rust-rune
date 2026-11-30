@@ -10,9 +10,11 @@
 //! `web_sys`, and makes every protocol rule testable with plain values and a fake clock.
 //!
 //! Fase 0 defined the WebSocket, timer and ticket effects the gateway channel needs; Fase 1 adds
-//! HTTP ([`http`]) and what an OAuth sign-in needs from the platform: a loopback listener for the
-//! redirect and the system browser (RFC 8252). Shared stores, secrets, audio and PTY effects join
-//! as their phases start (plan §2.4).
+//! HTTP ([`http`]), what an OAuth sign-in needs from the platform (a loopback listener for the
+//! redirect and the system browser, RFC 8252, and the shared sign-in store), and a small durable
+//! key-value store of the app's own (`KvPut` / `KvDelete` / `KvList`: files natively, IndexedDB
+//! on the web) for state that must survive a crash, such as the input journal. Audio and PTY
+//! effects join as their phases start (plan §2.4).
 //!
 //! # Ids
 //!
@@ -205,6 +207,14 @@ pub enum Effect {
     /// Change saved connection `connection`'s sign-in in the shared store. Answer with
     /// [`Input::SignInWritten`]. Writes of one connection land in the order they were asked for.
     WriteSignIn { op: OpId, connection: String, write: SignInWrite },
+    /// Store `value` under `key` in the app's durable store `store`, replacing what was there.
+    /// Answer with [`Input::KvDone`] only once the value is durable (it survives the app being
+    /// killed right after). Operations on one store complete in the order they were asked for.
+    KvPut { op: OpId, store: String, key: String, value: Sensitive<Vec<u8>> },
+    /// Remove `key` from `store` (absent is fine). Answer with [`Input::KvDone`].
+    KvDelete { op: OpId, store: String, key: String },
+    /// Every key and value of `store`. Answer with [`Input::KvListed`].
+    KvList { op: OpId, store: String },
 }
 
 /// A change to a saved connection's OAuth sign-in. Sets are the store's JSON text (camelCase
@@ -222,6 +232,9 @@ pub enum SignInWrite {
     /// The user signed out.
     SignedOut,
 }
+
+/// A store's keys and values, as [`Input::KvListed`] reports them.
+pub type KvEntries = Vec<(String, Sensitive<Vec<u8>>)>;
 
 /// What a [`SignInWrite`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,6 +318,10 @@ pub enum Input {
     /// What a [`Effect::WriteSignIn`] found, or why nothing was written (the message is for the
     /// user: a re-pointed connection, a busy store).
     SignInWritten { op: OpId, result: Result<SignInStored, String> },
+    /// A [`Effect::KvPut`] or [`Effect::KvDelete`] is durable, or why it is not.
+    KvDone { op: OpId, result: Result<(), String> },
+    /// What a [`Effect::KvList`] found.
+    KvListed { op: OpId, result: Result<KvEntries, String> },
 }
 
 #[cfg(test)]

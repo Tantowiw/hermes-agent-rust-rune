@@ -36,6 +36,12 @@
 //!   up in the machine's shared token store, which the gateway reads and writes through the driver
 //!   ([`Effect::ReadSignIn`], [`Effect::WriteSignIn`]).
 //!
+//! - **Input journal**: [`Gateway::submit`] journals each input durably before `prompt.submit`
+//!   and retires it only on its admission receipt, so a crash mid-send loses nothing and an
+//!   explicit retry never admits it twice ([`journal`]).
+//! - **Identity**: [`GatewayConfig::desktop`] announces the client (`client.capabilities
+//!   {client: {name, version}}`) and [`Gateway::create_session`] creates sessions as `gui`.
+//!
 //! The gateway expects the canonical session authority (`attach` checks `session-authority-v1`):
 //! frames without `replay_epoch` are deduplicated by `seq` only. Like the channel, it never
 //! performs IO: feed it [`Input`]s with the current time and execute the [`Effect`]s it returns.
@@ -44,18 +50,21 @@ use hermes_platform::{
     ConnId, DiscoverFailure, Effect, Input, Millis, OpId, Sensitive, TicketFailure, TicketPurpose, TicketRequest,
     TicketScope, TimerId,
 };
-use hermes_proto::{Channel, ChannelConfig, Event, FailCause, GATEWAY_SUBPROTOCOL, RpcError, Timeout};
+use hermes_proto::{Channel, ChannelConfig, ClientIdentity, Event, FailCause, GATEWAY_SUBPROTOCOL, RpcError, Timeout};
 use hermes_wire::EventFrame;
+use journal::{Journal, JournalOutput};
 use oauth::session::{Auth, AuthOutput, Grant, Waiter};
 use rest::{Rest, RestAuth, RestOutput};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 
+pub mod journal;
 pub mod oauth;
 pub mod remote;
 pub mod rest;
 pub mod update_marker;
 
+pub use journal::{JournalEntry, SubmissionEvent};
 pub use oauth::{LoginSeed, SignInEvent, TokenSet, WallClock};
 pub use remote::{RemoteAuth, RemoteTarget};
 pub use rest::{RestError, RestId, RestRequest, RestResult};
@@ -81,7 +90,24 @@ pub struct GatewayConfig {
     pub update_poll_ms: u64,
 }
 
+/// The name this client announces (Electron announces `hermes-desktop`).
+pub const CLIENT_NAME: &str = "hermes-desktop-rune";
+
 impl GatewayConfig {
+    /// The desktop app's configuration: it announces itself as [`CLIENT_NAME`] at `version`
+    /// (`client.capabilities {client: {kind: "desktop", name, version}}`) on every connection.
+    /// `version` keeps the characters the gateway accepts in a client label (letters, digits,
+    /// `.`, `-`, `+`, `_`; at most 64).
+    pub fn desktop(version: &str) -> GatewayConfig {
+        let version: String = version
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
+            .take(64)
+            .collect();
+        let identity = ClientIdentity { kind: "desktop".into(), name: CLIENT_NAME.into(), version };
+        GatewayConfig::new(ChannelConfig::new(Some(identity)))
+    }
+
     pub fn new(channel: ChannelConfig) -> GatewayConfig {
         GatewayConfig {
             channel,
@@ -196,6 +222,8 @@ pub enum GatewayEvent {
     },
     /// How a [`Gateway::sign_in`] goes.
     SignIn(SignInEvent),
+    /// What became of a journaled input ([`Gateway::submit`]).
+    Submission(SubmissionEvent),
 }
 
 /// Effects to execute plus events to deliver, in order.
@@ -256,9 +284,20 @@ struct Cursor {
 /// What an internal JSON-RPC request is for.
 #[derive(Clone, Debug)]
 enum Purpose {
-    Call { id: CallId, method: String },
-    Replay { session_id: String },
-    Resume { session_id: String },
+    Call {
+        id: CallId,
+        method: String,
+    },
+    Replay {
+        session_id: String,
+    },
+    Resume {
+        session_id: String,
+    },
+    /// A journaled input's `prompt.submit`.
+    Submit {
+        input_id: String,
+    },
 }
 
 /// The ticket mint of a remote OAuth gateway, before each dial.
@@ -350,6 +389,11 @@ pub struct Gateway {
     /// A remote OAuth gateway's sign-in.
     auth: Option<Auth>,
     mint_generation: u64,
+    /// The input journal ([`Gateway::with_journal`]).
+    journal: Option<Journal>,
+    /// Watched sessions not re-subscribed yet on the current socket (replay or resume in flight):
+    /// the gateway refuses input to them until then, so journal sends wait.
+    resuming: std::collections::BTreeSet<String>,
 }
 
 fn is_not_found(e: &RpcError) -> bool {
@@ -374,7 +418,177 @@ impl Gateway {
             remote: None,
             auth: None,
             mint_generation: 0,
+            journal: None,
+            resuming: std::collections::BTreeSet::new(),
         }
+    }
+
+    /// Journal inputs in the durable store `store` ([`hermes_platform::Effect::KvPut`]), one per
+    /// connection (its saved connection's id makes a good name).
+    pub fn with_journal(mut self, store: impl Into<String>) -> Gateway {
+        self.journal = Some(Journal::new(store));
+        self
+    }
+
+    /// Read the journal: inputs an earlier run left uncertain arrive as
+    /// [`SubmissionEvent::Loaded`], to retry or discard.
+    pub fn load_journal(&mut self, now: Millis) -> Output {
+        let mut out = Output::default();
+        let op = self.ids.op();
+        let mut j = JournalOutput::default();
+        match &mut self.journal {
+            Some(journal) => journal.load(op, &mut j),
+            None => {
+                j.events.push(SubmissionEvent::LoadFailed { reason: "no input journal (Gateway::with_journal)".into() })
+            }
+        }
+        self.journal_output(now, j, &mut out);
+        out
+    }
+
+    /// The inputs the journal holds (sending, uncertain, or loaded from an earlier run).
+    pub fn journal(&self) -> impl Iterator<Item = &JournalEntry> {
+        self.journal.iter().flat_map(Journal::entries)
+    }
+
+    /// Send one input through the journal: `params` are `prompt.submit`'s (`session_id`, `text`,
+    /// and any of `profile`, `attachments`, `queued`, ...); `input_id` is its identity, fresh for a
+    /// new message (a UUID from the platform). It is written durably first, sent once durable, and
+    /// retired by its receipt; what happens arrives as [`GatewayEvent::Submission`].
+    pub fn submit(&mut self, now: Millis, input_id: &str, params: Value) -> Output {
+        let mut out = Output::default();
+        let op = self.ids.op();
+        let mut j = JournalOutput::default();
+        match &mut self.journal {
+            Some(journal) => journal.submit(op, input_id.to_owned(), params, &mut j),
+            None => j.events.push(SubmissionEvent::NotSent {
+                input_id: input_id.to_owned(),
+                reason: "no input journal (Gateway::with_journal)".into(),
+            }),
+        }
+        self.journal_output(now, j, &mut out);
+        out
+    }
+
+    /// Send a kept input again, exactly as journaled (the gateway admits an input once, so this
+    /// never duplicates one). `false` when there is no such input waiting.
+    pub fn retry_submission(&mut self, now: Millis, input_id: &str) -> (bool, Output) {
+        let mut out = Output::default();
+        let mut j = JournalOutput::default();
+        let ok = self.journal.as_mut().is_some_and(|journal| journal.retry(input_id, &mut j));
+        self.journal_output(now, j, &mut out);
+        (ok, out)
+    }
+
+    /// Remove a kept input without sending it. `false` when there is no such input waiting.
+    pub fn discard_submission(&mut self, now: Millis, input_id: &str) -> (bool, Output) {
+        let mut out = Output::default();
+        let op = self.ids.op();
+        let mut j = JournalOutput::default();
+        let ok = self.journal.as_mut().is_some_and(|journal| journal.discard(op, input_id, &mut j));
+        self.journal_output(now, j, &mut out);
+        (ok, out)
+    }
+
+    /// Create a session as this desktop client does: `source: "gui"` (not `cli`), whatever
+    /// `params` say, with `request_id` (the create intent's identity, kept by the caller across
+    /// an uncertain answer) required.
+    pub fn create_session(&mut self, now: Millis, mut params: Value, timeout: Timeout) -> (CallId, Output) {
+        if let Some(object) = params.as_object_mut() {
+            object.insert("source".into(), json!("gui"));
+        }
+        let has_request = params.get("request_id").and_then(Value::as_str).is_some_and(|r| !r.is_empty());
+        if !has_request {
+            let id = CallId(self.next_call);
+            self.next_call += 1;
+            let mut out = Output::default();
+            out.events.push(GatewayEvent::Response {
+                id,
+                method: "session.create".into(),
+                result: Err(RpcError {
+                    code: -32602,
+                    message: "session.create needs a request_id (the create intent's identity)".into(),
+                    data: None,
+                }),
+            });
+            return (id, out);
+        }
+        self.call(now, "session.create", params, timeout)
+    }
+
+    /// Route what the journal produced; its sends go out on the current socket.
+    fn journal_output(&mut self, now: Millis, j: JournalOutput, out: &mut Output) {
+        out.effects.extend(j.effects);
+        out.events.extend(j.events.into_iter().map(GatewayEvent::Submission));
+        for (input_id, params) in j.send {
+            let session = params.0.get("session_id").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let held = if self.resuming.contains(&session) {
+                Some("its session is being re-subscribed after a reconnect: it goes out right after")
+            } else {
+                None
+            };
+            let sent = match (&mut self.phase, held) {
+                (Phase::Ready { channel, .. }, None) => {
+                    let mut wire = hermes_proto::Output::default();
+                    match channel.request(now, "prompt.submit", params.0, Timeout::Default, &mut wire) {
+                        Ok(rpc) => {
+                            self.requests.insert(rpc, Purpose::Submit { input_id: input_id.clone() });
+                            out.absorb(wire.effects);
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            };
+            if !sent {
+                // It never left: it goes out by itself once it can.
+                let reason = held.unwrap_or("not connected: it goes out once connected").to_owned();
+                let mut j = JournalOutput::default();
+                if let Some(journal) = &mut self.journal {
+                    journal.unsent(&input_id, reason, &mut j);
+                }
+                out.events.extend(j.events.into_iter().map(GatewayEvent::Submission));
+            }
+        }
+    }
+
+    /// Send the journaled inputs that never left, for sessions that admit input now.
+    fn flush_unsent(&mut self, now: Millis, out: &mut Output) {
+        if !matches!(self.phase, Phase::Ready { .. }) {
+            return;
+        }
+        let mut j = JournalOutput::default();
+        let resuming = &self.resuming;
+        if let Some(journal) = &mut self.journal {
+            journal.take_unsent(|session| !resuming.contains(session), &mut j);
+        }
+        self.journal_output(now, j, out);
+    }
+
+    /// A watched session's re-subscription settled (or it is no longer watched): input for it may
+    /// go out.
+    fn resumed_or_dropped(&mut self, now: Millis, session_id: &str, out: &mut Output) {
+        if self.resuming.remove(session_id) {
+            self.flush_unsent(now, out);
+        }
+    }
+
+    fn submit_answered(&mut self, now: Millis, input_id: &str, result: Result<Value, RpcError>, out: &mut Output) {
+        let op = self.ids.op();
+        let mut j = JournalOutput::default();
+        if let Some(journal) = &mut self.journal {
+            journal.answered(op, input_id, result, &mut j);
+        }
+        self.journal_output(now, j, out);
+    }
+
+    fn submit_unanswered(&mut self, now: Millis, input_id: &str, reason: String, out: &mut Output) {
+        let mut j = JournalOutput::default();
+        if let Some(journal) = &mut self.journal {
+            journal.unanswered(input_id, reason, &mut j);
+        }
+        self.journal_output(now, j, out);
     }
 
     /// A client for a saved remote gateway. `wall` maps the driver's clock to Unix time, for the
@@ -466,6 +680,7 @@ impl Gateway {
         self.phase = Phase::Idle;
         self.fail_requests(out);
         self.parked.clear();
+        self.resuming.clear();
     }
 
     // ── remote OAuth sign-in ────────────────────────────────────────────────
@@ -688,9 +903,13 @@ impl Gateway {
     }
 
     /// Stop tracking a session. A replay in flight for it is ignored when it answers.
-    pub fn unwatch(&mut self, session_id: &str) -> Output {
+    pub fn unwatch(&mut self, now: Millis, session_id: &str) -> Output {
         let mut out = Output::default();
         self.watched.remove(session_id);
+        // Input for it no longer waits for a re-subscription this client will not make.
+        if self.resuming.remove(session_id) {
+            self.flush_unsent(now, &mut out);
+        }
         // Parked frames are still live events of a session the caller had open: let them through.
         if let Some(frames) = self.parked.remove(session_id) {
             for frame in frames {
@@ -701,7 +920,9 @@ impl Gateway {
     }
 
     /// Send a request. The answer arrives as [`GatewayEvent::Response`] or [`GatewayEvent::Failed`]
-    /// (immediately, with [`CallFailure::NotReady`], when not connected).
+    /// (immediately, with [`CallFailure::NotReady`], when not connected). User input goes through
+    /// [`Gateway::submit`] (journaled), and sessions are created with [`Gateway::create_session`]
+    /// (`source: "gui"`), not through this.
     pub fn call(&mut self, now: Millis, method: &str, params: Value, timeout: Timeout) -> (CallId, Output) {
         let id = CallId(self.next_call);
         self.next_call += 1;
@@ -757,6 +978,12 @@ impl Gateway {
     /// Feed one driver input.
     pub fn handle(&mut self, now: Millis, input: Input) -> Output {
         let mut out = Output::default();
+        if let Some(journal) = self.journal.as_mut().filter(|j| j.owns(&input)) {
+            let mut j = JournalOutput::default();
+            journal.handle(input, &mut j);
+            self.journal_output(now, j, &mut out);
+            return out;
+        }
         if let Some(auth) = self.auth.as_mut().filter(|a| a.owns(&input)) {
             let mut a = AuthOutput::default();
             auth.handle(now, &mut self.ids, input, &mut a);
@@ -1021,11 +1248,22 @@ impl Gateway {
         self.set_status(Status::Reconnecting { attempt: self.attempt, retry_at, last_error: reason }, out);
     }
 
-    /// Fail every outstanding caller request (replay and resume requests just vanish).
+    /// Fail every outstanding caller request (replay and resume requests just vanish; a
+    /// journaled input becomes uncertain).
     fn fail_requests(&mut self, out: &mut Output) {
         for (_, purpose) in std::mem::take(&mut self.requests) {
-            if let Purpose::Call { id, method } = purpose {
-                out.events.push(GatewayEvent::Failed { id, method, failure: CallFailure::Disconnected });
+            match purpose {
+                Purpose::Call { id, method } => {
+                    out.events.push(GatewayEvent::Failed { id, method, failure: CallFailure::Disconnected });
+                }
+                Purpose::Submit { input_id } => {
+                    let mut j = JournalOutput::default();
+                    if let Some(journal) = &mut self.journal {
+                        journal.unanswered(&input_id, "the connection was lost before its receipt".into(), &mut j);
+                    }
+                    out.events.extend(j.events.into_iter().map(GatewayEvent::Submission));
+                }
+                Purpose::Replay { .. } | Purpose::Resume { .. } => {}
             }
         }
     }
@@ -1066,6 +1304,7 @@ impl Gateway {
                     }
                     self.fail_requests(out);
                     self.parked.clear();
+                    self.resuming.clear();
                     if !matches!(self.phase, Phase::Idle) {
                         self.back_off(now, reason, out);
                     }
@@ -1082,6 +1321,7 @@ impl Gateway {
         self.phase = Phase::Ready { channel, since: now };
         self.set_status(Status::Ready, out);
         let sessions: Vec<(String, Watch)> = self.watched.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.resuming = sessions.iter().map(|(s, _)| s.clone()).collect();
         for (session_id, watch) in sessions {
             match watch.cursor {
                 Some(cursor) => {
@@ -1101,6 +1341,8 @@ impl Gateway {
                 None => self.resume(now, session_id, false, out),
             }
         }
+        // Input journaled while disconnected goes out now (for sessions not being re-subscribed).
+        self.flush_unsent(now, out);
     }
 
     fn internal_request(
@@ -1193,8 +1435,10 @@ impl Gateway {
         }
     }
 
-    fn gone(&mut self, session_id: &str, out: &mut Output) {
+    fn gone(&mut self, now: Millis, session_id: &str, out: &mut Output) {
         self.watched.remove(session_id);
+        // Input journaled for it no longer waits: the gateway's answer to it is final.
+        self.resumed_or_dropped(now, session_id, out);
         if let Some(frames) = self.parked.remove(session_id) {
             for frame in frames {
                 out.events.push(GatewayEvent::Event { frame, replayed: false });
@@ -1207,12 +1451,13 @@ impl Gateway {
         let Some(purpose) = self.requests.remove(&rpc) else { return };
         match purpose {
             Purpose::Call { id, method } => out.events.push(GatewayEvent::Response { id, method, result }),
+            Purpose::Submit { input_id } => self.submit_answered(now, &input_id, result, out),
             Purpose::Replay { session_id } => {
                 if !self.watched.contains_key(&session_id) {
                     return; // unwatched meanwhile
                 }
                 match result {
-                    Err(e) if is_not_found(&e) => self.gone(&session_id, out),
+                    Err(e) if is_not_found(&e) => self.gone(now, &session_id, out),
                     Err(_) => {
                         // Replay is best effort: keep the cursor, let parked frames through,
                         // and still subscribe.
@@ -1226,13 +1471,17 @@ impl Gateway {
                     }
                 }
             }
-            Purpose::Resume { session_id } => match result {
-                Ok(snapshot) => self.on_resumed(session_id, snapshot, out),
-                Err(e) if is_not_found(&e) => self.gone(&session_id, out),
-                Err(e) => out
-                    .events
-                    .push(GatewayEvent::ResumeFailed { session_id, error: format!("{} {}", e.code, e.message) }),
-            },
+            Purpose::Resume { session_id } => {
+                match result {
+                    Ok(snapshot) => self.on_resumed(session_id.clone(), snapshot, out),
+                    Err(e) if is_not_found(&e) => self.gone(now, &session_id, out),
+                    Err(e) => out.events.push(GatewayEvent::ResumeFailed {
+                        session_id: session_id.clone(),
+                        error: format!("{} {}", e.code, e.message),
+                    }),
+                }
+                self.resumed_or_dropped(now, &session_id, out);
+            }
         }
     }
 
@@ -1310,8 +1559,19 @@ impl Gateway {
             }
             Purpose::Resume { session_id } => {
                 if matches!(cause, FailCause::TimedOut { .. }) && self.watched.contains_key(&session_id) {
-                    out.events.push(GatewayEvent::ResumeFailed { session_id, error: format!("{cause:?}") });
+                    out.events.push(GatewayEvent::ResumeFailed {
+                        session_id: session_id.clone(),
+                        error: format!("{cause:?}"),
+                    });
                 }
+                self.resumed_or_dropped(now, &session_id, out);
+            }
+            Purpose::Submit { input_id } => {
+                let reason = match cause {
+                    FailCause::TimedOut { after_ms } => format!("no receipt within {} s", after_ms / 1000),
+                    FailCause::Disconnected => "the connection was lost before its receipt".into(),
+                };
+                self.submit_unanswered(now, &input_id, reason, out);
             }
         }
     }

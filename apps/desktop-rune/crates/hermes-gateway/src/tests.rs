@@ -800,7 +800,7 @@ fn unwatching_during_a_replay_ignores_its_answer() {
     h.event(conn, "s", 1, "e1");
     let conn2 = h.reconnect(conn);
     let since = h.sent_method("session.events.since").expect("replay");
-    let out = h.gw.unwatch("s");
+    let out = h.gw.unwatch(Millis(h.now), "s");
     h.take(out);
     h.drain_effects();
     h.answer(conn2, &since, replay_answer(vec![delta("s", 2, "e1")], "e1"));

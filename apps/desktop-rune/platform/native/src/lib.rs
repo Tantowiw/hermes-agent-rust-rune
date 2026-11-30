@@ -14,6 +14,7 @@
 //!   `hermes` to run, the way Electron does; [`update_gate`] keeps discovery from starting
 //!   anything while an update owns the install.
 //! - [`Clock`] supplies `Millis` that keep counting while the machine sleeps.
+//! - [`kv`] is the app's durable key-value store (the input journal lives there).
 //! - [`remote`] turns a saved remote connection into a `hermes_gateway::RemoteTarget`; the driver
 //!   reads and writes its OAuth sign-in in the shared token store ([`Driver::with_stores`]), serves
 //!   the sign-in's loopback redirect listener and opens the system browser ([`system_browser`]).
@@ -28,6 +29,7 @@ mod clock;
 mod driver;
 mod home;
 mod http;
+pub mod kv;
 mod loopback;
 pub mod remote;
 mod resolve;
