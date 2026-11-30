@@ -15,6 +15,8 @@
 //!   anything while an update owns the install.
 //! - [`Clock`] supplies `Millis` that keep counting while the machine sleeps.
 //! - [`kv`] is the app's durable key-value store (the input journal lives there).
+//! - [`logging`] writes `desktop.log` (rotated, redacted, never the WebSocket upgrade's trace) and
+//!   records panics there.
 //! - [`remote`] turns a saved remote connection into a `hermes_gateway::RemoteTarget`; the driver
 //!   reads and writes its OAuth sign-in in the shared token store ([`Driver::with_stores`]), serves
 //!   the sign-in's loopback redirect listener and opens the system browser ([`system_browser`]).
@@ -30,6 +32,7 @@ mod driver;
 mod home;
 mod http;
 pub mod kv;
+pub mod logging;
 mod loopback;
 pub mod remote;
 mod resolve;

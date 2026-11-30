@@ -27,6 +27,12 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls1
 url = "2.5"
 getrandom = "0.3.4"
 sha2 = { version = "0.10", default-features = false }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "registry", "std", "tracing-log"] }
+tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
+log = "0.4.35"
+chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
+regex = "1.11"
 
 # The suspend-aware clocks (`clock.rs`: CLOCK_BOOTTIME / Darwin CLOCK_MONOTONIC) and the update
 # gate's `kill(pid, 0)`, without unsafe.
@@ -38,6 +44,8 @@ workspace = true
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "time", "process", "io-util", "sync", "macros", "net"] }
+tracing = "0.1.44"
+log = "0.4.35"
 hermes-proto.workspace = true
 base64 = "0.22"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }

@@ -519,6 +519,9 @@ impl Gateway {
     /// Route what the journal produced; its sends go out on the current socket.
     fn journal_output(&mut self, now: Millis, j: JournalOutput, out: &mut Output) {
         out.effects.extend(j.effects);
+        for event in &j.events {
+            tracing::info!(event = ?event, "input journal");
+        }
         out.events.extend(j.events.into_iter().map(GatewayEvent::Submission));
         for (input_id, params) in j.send {
             let session = params.0.get("session_id").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -769,6 +772,9 @@ impl Gateway {
     /// hands out.
     fn auth_output(&mut self, now: Millis, a: AuthOutput, out: &mut Output) {
         out.effects.extend(a.effects);
+        for event in &a.sign_in {
+            tracing::info!(event = ?event, "sign-in");
+        }
         out.events.extend(a.sign_in.into_iter().map(GatewayEvent::SignIn));
         let signed_in = a.signed_in;
         for (waiter, grant) in a.grants {
@@ -1139,6 +1145,8 @@ impl Gateway {
 
     fn set_status(&mut self, status: Status, out: &mut Output) {
         if self.status != status {
+            // The core logs through the `tracing` facade only; the platform installs the writer.
+            tracing::info!(status = ?status, "gateway");
             self.status = status.clone();
             out.events.push(GatewayEvent::Status(status));
         }

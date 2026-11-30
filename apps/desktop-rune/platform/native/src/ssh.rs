@@ -275,8 +275,9 @@ pub fn classify(stderr: &str) -> SshErrorKind {
     }
 }
 
-/// The last line of stderr that says something, without a Tailscale one-time URL.
-fn stderr_tail(stderr: &str) -> String {
+/// The last line of stderr that says something, without a Tailscale one-time URL (also for the
+/// CLI's own stderr when it ran over SSH).
+pub(crate) fn stderr_tail(stderr: &str) -> String {
     let line = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     if line.contains("https://") { "(details withheld: the message carries a link)".into() } else { line.to_owned() }
 }

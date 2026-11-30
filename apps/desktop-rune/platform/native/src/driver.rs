@@ -2,9 +2,10 @@
 //!
 //! Logging: tungstenite logs the raw upgrade request at `trace` level (target
 //! `tungstenite::handshake::client`), and that request carries the ticket subprotocol (or a remote
-//! gateway's `?token=` / `?ticket=` and its secret headers). Any log subscriber an app installs
-//! must keep that target below `trace` (the contract: "a client must not log them",
-//! `gateway-ssh-clients.md`).
+//! gateway's `?token=` / `?ticket=` and its secret headers). [`crate::logging`] never writes a
+//! `trace` event of a tungstenite target and bridges `log` records at most at `debug` (the
+//! contract: "a client must not log them", `gateway-ssh-clients.md`); an app installing another
+//! subscriber must do the same.
 //!
 //! WebSockets verify TLS against the system trust store, like HTTP ([`crate::http`]).
 

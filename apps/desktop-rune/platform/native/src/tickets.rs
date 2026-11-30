@@ -102,7 +102,7 @@ impl TicketServer {
             .map_err(|e| err("io", format!("cannot run tickets --probe: {e}")))?;
         if out.status.code() == Some(SSH_FAILED) {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(err("io", format!("the SSH channel failed: {}", stderr.lines().last().unwrap_or(""))));
+            return Err(err("io", format!("the SSH channel failed: {}", crate::ssh::stderr_tail(&stderr))));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
         let Some(line) = stdout.lines().find(|l| l.trim_start().starts_with('{')) else {
@@ -114,7 +114,7 @@ impl TicketServer {
                 format!(
                     "no tickets command (exit {:?}): {}",
                     out.status.code(),
-                    String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")
+                    crate::ssh::stderr_tail(&String::from_utf8_lossy(&out.stderr))
                 ),
             ));
         };
@@ -147,14 +147,14 @@ impl TicketServer {
                 let status = tokio::time::timeout(Duration::from_secs(2), child.wait()).await.ok().and_then(Result::ok);
                 let code = status.and_then(|s| s.code());
                 if code == Some(SSH_FAILED) {
-                    return Err(err("io", format!("the SSH channel failed: {}", text.lines().last().unwrap_or(""))));
+                    return Err(err("io", format!("the SSH channel failed: {}", crate::ssh::stderr_tail(&text))));
                 }
                 return Err(err(
                     "unsupported",
                     format!(
                         "tickets --serve exited before its hello (exit {:?}; an older Hermes lacks it): {}",
                         code,
-                        text.lines().last().unwrap_or("")
+                        crate::ssh::stderr_tail(&text)
                     ),
                 ));
             }

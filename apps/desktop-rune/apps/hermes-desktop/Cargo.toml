@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 rune = { workspace = true, default-features = true }
 hermes-ui.workspace = true
+hermes-native.workspace = true
+tracing = "0.1.44"
 
 [lints]
 workspace = true
