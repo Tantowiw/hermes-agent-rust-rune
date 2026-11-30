@@ -730,6 +730,23 @@ app (diganti browser sistem), plugin JS format lama (tidak akan didukung), dan s
    `xtask parity-ledger`.
 8. Pemilik fork menentukan D9 (identitas rilis) sebelum Fase 2a selesai.
 
+### Log kemajuan Fase 0
+
+| Tanggal | Langkah | Status | Catatan |
+|---|---|---|---|
+| 2026-11-30 | 1. Workspace, pin Rune, patch, toolchain, notices | ✅ | Rune rev `fe4f29d`, Rust 1.99.1. Fitur default Rune mati di workspace dan dinyalakan hanya di `hermes-desktop`, supaya `hermes-ui` bisa dicek untuk wasm32. Build pertama di macOS arm64: 3,5 menit |
+| 2026-11-30 | 2. `hermes-platform` + `xtask check-portable` | ✅ | Efek dan input untuk WebSocket, timer, tiket. Pemeriksaan dependensi dilakukan per target (`--filter-platform`); tanpa itu `tokio` dari dependensi bersyarat `wasm-bindgen-futures` muncul sebagai positif palsu. wasm32, iOS, Android lolos |
+| 2026-11-30 | (tambahan) `hermes-proto` | ✅ | Kanal JSON-RPC sans-IO: korelasi, deadline 120 detik, handshake `client.capabilities`, heartbeat 15/45 detik dengan grace probe. 11 test meniru `apps/shared/src/json-rpc-channel.ts` |
+| 2026-11-30 | (tambahan) Shell UI | ✅ | Sidebar + panel utama, tema terang/gelap; `--snap` dan `--tree` berjalan; 2 test interaksi headless |
+| 2026-11-30 | 3. CI tiga OS + `check-portable` | ⏳ | `.github/workflows/desktop-rune.yml` ditulis; belum terbukti hijau di GitHub |
+| | 4. Spike S1, S3, S9 | belum | |
+| | 5. Inventaris event, `gen-contract`, `record-fixtures` | belum | |
+| | 6. Spike S2 (lokal + SSH ke VPS), keputusan D13 | belum | |
+| | 7. Spike S5, S7, S6, S4, cek emulator terminal, `parity-ledger` | belum | |
+
+Crate lain di tata letak §2.1 (`hermes-wire`, `hermes-gateway`, `hermes-model`, dan seterusnya) dibuat saat
+langkah yang membutuhkannya dimulai, supaya tidak ada crate kosong.
+
 ---
 
 ## Lampiran: riwayat revisi

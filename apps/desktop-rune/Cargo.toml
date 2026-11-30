@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+    "apps/hermes-desktop",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Rune is pre-release: pin one `dev` revision and keep every Rune line (here and in
+# [patch.crates-io] below) on the same URL and rev. Bump them together in their own PR, after
+# reading Rune's root Cargo.toml at the new rev for its current [patch.crates-io] list.
+#
+# Default features are off here so platform-free crates (hermes-ui) also check for wasm32; each
+# app binary turns on the features its platform needs (`default-features = true` on desktop).
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458", default-features = false }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458", default-features = false }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+hermes-platform = { path = "crates/hermes-platform" }
+hermes-proto = { path = "crates/hermes-proto" }
+hermes-ui = { path = "crates/hermes-ui" }
+
+# Cargo does not inherit [patch.crates-io] from a dependency: these must match Rune's root
+# Cargo.toml at the pinned rev (same URL, same rev as `rune` above).
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

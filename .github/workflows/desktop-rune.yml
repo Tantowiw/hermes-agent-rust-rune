@@ -1,0 +1,98 @@
+# .github/workflows/desktop-rune.yml
+name: Desktop (Rune)
+
+# Build, lint and test the Rust/Rune desktop client in apps/desktop-rune on all three desktop
+# OSes, and keep its portable core (crates/*) free of native-only dependencies and checkable for
+# wasm32, iOS and Android (apps/desktop-rune/IMPLEMENTATION-PLAN.md §2.4).
+#
+# GitHub-hosted runners: this fork has no Blacksmith runners.
+
+on:
+  push:
+    branches: ["desktop-rune/**"]
+    paths:
+      - "apps/desktop-rune/**"
+      - ".github/workflows/desktop-rune.yml"
+  pull_request:
+    paths:
+      - "apps/desktop-rune/**"
+      - ".github/workflows/desktop-rune.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-rune-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build + test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop-rune
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+
+      # Installs the channel and components from apps/desktop-rune/rust-toolchain.toml.
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      - name: Restore cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/desktop-rune/target
+          key: cargo-desktop-rune-${{ runner.os }}-${{ hashFiles('apps/desktop-rune/Cargo.lock', 'apps/desktop-rune/rust-toolchain.toml') }}
+          restore-keys: cargo-desktop-rune-${{ runner.os }}-
+
+      - name: rustfmt
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: test
+        run: cargo test --workspace --locked
+
+  portable:
+    name: portable core (wasm32, iOS, Android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop-rune
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      - name: Restore cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/desktop-rune/target
+          key: cargo-desktop-rune-portable-${{ hashFiles('apps/desktop-rune/Cargo.lock', 'apps/desktop-rune/rust-toolchain.toml') }}
+          restore-keys: cargo-desktop-rune-portable-
+
+      - name: check-portable
+        run: cargo xtask check-portable --install

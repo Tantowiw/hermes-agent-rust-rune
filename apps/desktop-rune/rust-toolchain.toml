@@ -1,0 +1,7 @@
+[toolchain]
+# Same channel as the pinned Rune rev (its rust-toolchain.toml). Bump together with Rune.
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+# iOS and Android std are added by `cargo xtask check-portable --install` (and in CI), not for
+# every developer machine.
+targets = ["wasm32-unknown-unknown"]
