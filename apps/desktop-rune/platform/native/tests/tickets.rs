@@ -4,7 +4,8 @@
 use hermes_native::{HermesCommand, TicketServer};
 use hermes_platform::TicketPurpose;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 const FAKE: &str = r#"
 import json, os, sys, time
@@ -30,17 +31,30 @@ for line in sys.stdin:
         print(json.dumps({"id": req["id"], "ok": True, "ticket": "tk-%d" % n, "expires_in": 30}), flush=True)
 "#;
 
-fn fake(dir: &Path, mode: &str) -> HermesCommand {
-    let script = dir.join("fake.py");
-    std::fs::write(&script, FAKE).expect("write script");
-    let wrapper = dir.join("hermes");
-    std::fs::write(&wrapper, format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", script.display()))
-        .expect("write wrapper");
-    let mut perms = std::fs::metadata(&wrapper).expect("meta").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&wrapper, perms).expect("chmod");
+/// The fake CLI, written once per test process. Writing an executable while another test thread
+/// forks makes Linux refuse the exec ("Text file busy"): every test waits on this one write
+/// before it spawns anything, and the mode travels in `FAKE_MODE` instead of a file per test.
+fn fake_program() -> &'static PathBuf {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("hermes-native-fake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let script = dir.join("fake.py");
+        std::fs::write(&script, FAKE).expect("write script");
+        let wrapper = dir.join("hermes");
+        std::fs::write(&wrapper, format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", script.display()))
+            .expect("write wrapper");
+        let mut perms = std::fs::metadata(&wrapper).expect("meta").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&wrapper, perms).expect("chmod");
+        wrapper
+    })
+}
+
+fn fake(mode: &str) -> HermesCommand {
     HermesCommand {
-        program: wrapper,
+        program: fake_program().clone(),
         home: None,
         env: vec![
             (OsString::from("FAKE_MODE"), OsString::from(mode)),
@@ -50,17 +64,9 @@ fn fake(dir: &Path, mode: &str) -> HermesCommand {
     }
 }
 
-fn tempdir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hermes-native-test-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    dir
-}
-
 #[tokio::test]
 async fn mints_in_order_and_refuses_profile_on_interactive() {
-    let dir = tempdir("ok");
-    let hermes = fake(&dir, "ok");
+    let hermes = fake("ok");
     let probe = TicketServer::probe(&hermes).await.expect("probe");
     assert!(probe.purposes.iter().any(|p| p == "interactive"));
     let mut server = TicketServer::start(&hermes).await.expect("hello");
@@ -71,24 +77,20 @@ async fn mints_in_order_and_refuses_profile_on_interactive() {
     assert_eq!(refused.code, "invalid_request");
     assert!(!server.is_poisoned());
     server.shutdown().await;
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn an_out_of_order_reply_poisons_the_channel() {
-    let dir = tempdir("desync");
-    let mut server = TicketServer::start(&fake(&dir, "desync")).await.expect("hello");
+    let mut server = TicketServer::start(&fake("desync")).await.expect("hello");
     assert_eq!(server.mint(TicketPurpose::NativeHttp, None).await.expect_err("desync").code, "io");
     assert!(server.is_poisoned());
     assert_eq!(server.mint(TicketPurpose::NativeHttp, None).await.expect_err("poisoned").code, "ticket_unavailable");
     server.shutdown().await;
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn a_silent_channel_times_out_and_is_poisoned() {
-    let dir = tempdir("hang");
-    let mut server = TicketServer::start(&fake(&dir, "hang")).await.expect("hello");
+    let mut server = TicketServer::start(&fake("hang")).await.expect("hello");
     assert!(server.mint(TicketPurpose::NativeHttp, None).await.is_ok());
     let t = std::time::Instant::now();
     let e = server.mint(TicketPurpose::NativeHttp, None).await.expect_err("timeout");
@@ -96,16 +98,13 @@ async fn a_silent_channel_times_out_and_is_poisoned() {
     assert!(t.elapsed() < std::time::Duration::from_secs(15));
     assert!(server.is_poisoned());
     server.shutdown().await;
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn an_old_cli_is_reported_as_unsupported() {
-    let dir = tempdir("old");
-    let hermes = fake(&dir, "old");
+    let hermes = fake("old");
     assert_eq!(TicketServer::probe(&hermes).await.expect_err("old").code, "unsupported");
     let e = TicketServer::start(&hermes).await.err().expect("old");
     assert_eq!(e.code, "unsupported");
     assert!(e.message.contains("invalid choice"), "{e}");
-    let _ = std::fs::remove_dir_all(dir);
 }
