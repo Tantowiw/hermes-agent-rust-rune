@@ -702,7 +702,12 @@ mod tests {
     #[test]
     fn the_login_shell_quote_closes_out_backslashes_too() {
         assert_eq!(login_quote(r"a'b\c"), r"'a'\''b'\\'c'");
-        // POSIX sh decodes it to the original.
+    }
+
+    /// A POSIX `sh` decodes it to the original (the remote shell is POSIX; Windows has none to ask).
+    #[cfg(unix)]
+    #[test]
+    fn a_posix_shell_decodes_the_login_shell_quote() {
         let value = r"x'y\z $(id)";
         let out = std::process::Command::new("sh")
             .arg("-c")
