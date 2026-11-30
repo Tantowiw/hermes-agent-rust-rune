@@ -49,7 +49,15 @@ pub struct ChannelConfig {
     pub any_inbound_is_liveness: bool,
     /// Announced once per connection; `None` announces nothing.
     pub identity: Option<ClientIdentity>,
+    /// The subprotocol the server must select. The client also offers the ticket subprotocol,
+    /// and a WebSocket library only checks the pick is one of those offered, so the channel checks
+    /// it is this one (`gateway-internals.md`: "check that the server selected
+    /// `hermes-gateway-v1`"). `None` skips the check.
+    pub required_subprotocol: Option<String>,
 }
+
+/// The gateway WebSocket's protocol name.
+pub const GATEWAY_SUBPROTOCOL: &str = "hermes-gateway-v1";
 
 impl ChannelConfig {
     pub fn new(identity: Option<ClientIdentity>) -> ChannelConfig {
@@ -59,6 +67,7 @@ impl ChannelConfig {
             heartbeat_deadline_ms: 45_000,
             any_inbound_is_liveness: true,
             identity,
+            required_subprotocol: Some(GATEWAY_SUBPROTOCOL.to_owned()),
         }
     }
 }
@@ -132,7 +141,10 @@ pub enum Event {
     /// The socket is gone. Emitted exactly once per channel, also when it never opened.
     /// Pending requests were reported as [`FailCause::Disconnected`] just before this.
     Disconnected {
-        /// The close code, when the peer sent one (1013: gateway not ready, 4401/4403: refused).
+        /// The close code, when the peer sent one after the socket opened (4000: control taken,
+        /// 1013 on an open socket). A gateway that refuses before accepting (bad ticket, wrong
+        /// Origin, not ready) answers the upgrade with an HTTP status instead; the driver reports
+        /// that as a failure whose `reason` names the status.
         code: Option<u16>,
         reason: String,
         /// Whether the socket had opened.
@@ -314,11 +326,23 @@ impl Channel {
             return out;
         }
         match input {
-            Input::WsOpened { conn, .. } if conn == self.conn => {
-                if self.phase == Phase::Connecting {
-                    self.phase = Phase::Open;
-                    self.last_liveness = now;
+            Input::WsOpened { conn, protocol } if conn == self.conn => {
+                if self.phase != Phase::Connecting {
+                    return out;
                 }
+                if let Some(required) = &self.config.required_subprotocol
+                    && protocol.as_deref() != Some(required.as_str())
+                {
+                    // Opened, but not as the gateway protocol: count it as open so the close is
+                    // reported with `was_open`, then refuse it.
+                    self.phase = Phase::Open;
+                    let reason = format!("server selected subprotocol {protocol:?}, expected {required:?}");
+                    out.effects.push(Effect::WsClose { conn: self.conn, code: 1002, reason: reason.clone() });
+                    self.finish(None, reason, false, &mut out);
+                    return out;
+                }
+                self.phase = Phase::Open;
+                self.last_liveness = now;
             }
             Input::WsText { conn, text } if conn == self.conn && self.phase == Phase::Open => {
                 self.on_text(now, &text, &mut out);

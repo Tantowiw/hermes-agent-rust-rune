@@ -199,7 +199,7 @@ fn handshake_requests_stay_internal_and_set_capabilities() {
 #[test]
 fn no_identity_is_announced_without_one() {
     let mut ch = Channel::new(C, ChannelConfig::new(None));
-    let _ = ch.handle(Millis(0), Input::WsOpened { conn: C, protocol: None });
+    let _ = ch.handle(Millis(0), Input::WsOpened { conn: C, protocol: Some("hermes-gateway-v1".into()) });
     assert_eq!(sent(&ch.handle(Millis(0), ready(false))).len(), 1);
 }
 
@@ -313,7 +313,7 @@ fn a_local_stall_earns_one_grace_probe_instead_of_a_drop() {
     let mut cfg = ChannelConfig::new(None);
     cfg.any_inbound_is_liveness = false;
     let mut ch = Channel::new(C, cfg);
-    let _ = ch.handle(Millis(0), Input::WsOpened { conn: C, protocol: None });
+    let _ = ch.handle(Millis(0), Input::WsOpened { conn: C, protocol: Some("hermes-gateway-v1".into()) });
     let out = ch.handle(Millis(0), ready(true));
     let hb = timers_set(&out).into_iter().find(|(_, at)| *at == Millis(15_000)).map(|(t, _)| t).expect("heartbeat");
     let caps_id = sent(&out)[0]["id"].clone();
@@ -335,7 +335,7 @@ fn a_second_gateway_ready_restarts_the_heartbeat_and_resets_liveness() {
     let mut cfg = ChannelConfig::new(None);
     cfg.any_inbound_is_liveness = false;
     let mut ch = Channel::new(C, cfg);
-    let _ = ch.handle(Millis(0), Input::WsOpened { conn: C, protocol: None });
+    let _ = ch.handle(Millis(0), Input::WsOpened { conn: C, protocol: Some("hermes-gateway-v1".into()) });
     let first = ch.handle(Millis(0), ready(true));
     let old = timers_set(&first).into_iter().find(|(_, at)| *at == Millis(15_000)).map(|(t, _)| t).expect("hb");
     let _ = ch.handle(Millis(15_000), Input::TimerFired { timer: old });
@@ -432,5 +432,29 @@ fn inputs_for_another_connection_are_ignored() {
     let mut ch = open_channel();
     let out = ch.handle(Millis(0), Input::WsClosed { conn: ConnId(99), code: Some(1000), reason: String::new() });
     assert_eq!(out, Output::default());
+    assert!(ch.is_open());
+}
+
+#[test]
+fn a_socket_opened_with_another_subprotocol_is_refused() {
+    // The client offers the ticket subprotocol too; a server that picks it (or nothing) is not
+    // speaking the gateway protocol.
+    for picked in [None, Some("hermes-gateway-ticket.abc".to_owned())] {
+        let mut ch = Channel::new(C, ChannelConfig::new(None));
+        let out = ch.handle(Millis(0), Input::WsOpened { conn: C, protocol: picked.clone() });
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::WsClose { code: 1002, .. })), "{picked:?}");
+        assert!(
+            matches!(&out.events[..], [Event::Disconnected { was_open: true, by_heartbeat: false, .. }]),
+            "{picked:?}: {:?}",
+            out.events
+        );
+        assert_eq!(ch.phase(), Phase::Closed);
+    }
+
+    // The check can be turned off for a server that negotiates no subprotocol.
+    let mut cfg = ChannelConfig::new(None);
+    cfg.required_subprotocol = None;
+    let mut ch = Channel::new(C, cfg);
+    let _ = ch.handle(Millis(0), Input::WsOpened { conn: C, protocol: None });
     assert!(ch.is_open());
 }
