@@ -1,0 +1,16 @@
+[package]
+name = "hermes-store"
+description = "The machine's shared Hermes stores as pure document transforms: saved gateway connections, their OAuth sign-ins, and UI preferences."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# preserve_order: documents keep their key order, as Electron's JSON.stringify and Python's json do.
+serde_json = { workspace = true, features = ["preserve_order"] }
+url = "2"
+
+[lints]
+workspace = true

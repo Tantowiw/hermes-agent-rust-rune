@@ -33,6 +33,7 @@ hermes-gateway = { path = "crates/hermes-gateway" }
 hermes-native = { path = "platform/native" }
 hermes-wire = { path = "crates/hermes-wire" }
 hermes-proto = { path = "crates/hermes-proto" }
+hermes-store = { path = "crates/hermes-store" }
 hermes-ui = { path = "crates/hermes-ui" }
 
 # Cargo does not inherit [patch.crates-io] from a dependency: these must match Rune's root

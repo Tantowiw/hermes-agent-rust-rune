@@ -15,12 +15,18 @@ on:
       - "apps/desktop-rune/**"
       # The generated wire types must follow the catalog: a contracts change runs check-drift.
       - "apps/shared/src/gateway-contract.openrpc.json"
+      # Fixtures the Rust tests share with Electron and Python.
+      - "tests/fixtures/gateway_connections/**"
+      - "apps/desktop/src/lib/execution-authority.frames.json"
       - ".github/workflows/desktop-rune.yml"
   pull_request:
     paths:
       - "apps/desktop-rune/**"
       # The generated wire types must follow the catalog: a contracts change runs check-drift.
       - "apps/shared/src/gateway-contract.openrpc.json"
+      # Fixtures the Rust tests share with Electron and Python.
+      - "tests/fixtures/gateway_connections/**"
+      - "apps/desktop/src/lib/execution-authority.frames.json"
       - ".github/workflows/desktop-rune.yml"
   workflow_dispatch:
 

@@ -6,6 +6,8 @@
 //! - [`TicketServer`] keeps `hermes gateway tickets --serve --json` open and mints tickets over
 //!   it, including the host-scope `interactive` ticket the WebSocket needs (one socket serves
 //!   every profile, which Bot Mode relies on).
+//! - [`store::Stores`] reads and writes the machine's shared stores (saved connections, their
+//!   OAuth sign-ins, UI preferences) under the lock contract Electron and the Python server use.
 //!
 //! The same commands run unchanged over SSH for a VPS (`website/docs/developer-guide/
 //! gateway-ssh-clients.md`); only how the process is spawned differs. That comes in Fase 1.
@@ -15,6 +17,7 @@
 
 mod attach;
 mod driver;
+pub mod store;
 mod tickets;
 
 pub use attach::{ATTACH_TIMEOUT, Attach, AttachError, Endpoint, HermesCommand, attach, attach_within};
