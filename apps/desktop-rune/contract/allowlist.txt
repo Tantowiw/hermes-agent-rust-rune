@@ -30,6 +30,11 @@ legacy model.options
 legacy commands.catalog
 legacy complete.slash
 legacy complete.path
+# Fase 2a: attachments. The session authority serves image bytes and file references; the
+# legacy image.attach / pdf.attach answer "session not found" there and session.title is -32601
+# (recorded: crates/hermes-wire/tests/recorded.rs, UNSERVED), so they stay untyped.
+canonical image.attach_bytes
+legacy file.attach
 
 # Events the transcript renders
 event gateway.ready
@@ -53,6 +58,7 @@ event todo.updated
 event error
 event notice
 event request.cancel
+event agent.print
 
 # Server requests the composer answers
 server-request approval

@@ -41,6 +41,10 @@ struct FakeStore {
     busy: bool,
     /// A completed sign-in is refused with this (the connection was re-pointed).
     refuse_sign_in: Option<String>,
+    /// A newer Hermes wrote the store: reads work, every write fails with this.
+    read_only: Option<String>,
+    /// The next this many writes fail (a lock another app holds too long).
+    failing_writes: usize,
     reads: usize,
     writes: Vec<SignInWrite>,
 }
@@ -61,7 +65,7 @@ impl FakeStore {
                 self.reads += 1;
                 let result =
                     if self.busy { Err("busy".into()) } else { Ok(Sensitive(self.set.as_ref().map(Value::to_string))) };
-                Some(Input::SignInRead { op: *op, result })
+                Some(Input::SignInRead { op: *op, result, read_only: self.read_only.clone() })
             }
             Effect::WriteSignIn { op, connection, write } => {
                 assert_eq!(connection, "gw");
@@ -69,6 +73,11 @@ impl FakeStore {
                 let parse = |t: &Sensitive<String>| serde_json::from_str::<Value>(&t.0).expect("set");
                 let result = if self.busy {
                     Err("store busy".into())
+                } else if let Some(why) = &self.read_only {
+                    Err(why.clone())
+                } else if self.failing_writes > 0 {
+                    self.failing_writes -= 1;
+                    Err("the store lock is busy".into())
                 } else {
                     match write {
                         SignInWrite::SignedIn { tokens, issued_by } => {
@@ -230,7 +239,7 @@ impl H {
         self.feed(Input::WsOpened { conn, protocol: None });
         let ready =
             json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "gateway.ready", "payload": payload}});
-        self.feed(Input::WsText { conn, text: ready.to_string() });
+        self.feed(Input::WsText { conn, text: ready.to_string().into() });
     }
 
     fn sign_in_events(&self) -> Vec<SignInEvent> {
@@ -319,6 +328,38 @@ fn token_mode_dials_with_the_token_in_the_query_and_the_extra_headers_and_no_sub
     // No credential ever reaches a log line.
     let logged = format!("{:?}", h.effects);
     assert!(!logged.contains("sess-tok") && !logged.contains("cf-secret"), "{logged}");
+}
+
+#[test]
+fn a_saved_token_the_gateway_keeps_refusing_stops_once_no_restart_explains_it() {
+    // The gateway refuses a token dial with 1013 while it restarts and with 4403 for a bad
+    // token: both reach the client as an HTTP 403. A few quick refusals are a restart.
+    let mut h = H::new(RemoteAuth::Token(Sensitive("sess-tok".into())));
+    h.start();
+    let mut failed_at = None;
+    for round in 1..=60 {
+        let (conn, ..) = h.opened().expect("a dial");
+        h.feed(Input::WsRefused { conn, status: 403 });
+        if let Status::Failed { reason } = h.gw.status() {
+            assert!(reason.contains("saved token") && reason.contains("HTTP 403"), "{reason}");
+            assert!(!reason.contains("sess-tok"));
+            failed_at = Some((round, h.now));
+            break;
+        }
+        let (timer, at) = h
+            .effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Effect::TimerSet { timer, at } if timer.scope() == 0 => Some((*timer, *at)),
+                _ => None,
+            })
+            .expect("backoff");
+        h.now = at.0;
+        h.feed(Input::TimerFired { timer });
+    }
+    let (round, at) = failed_at.expect("it stops eventually");
+    assert!(round >= 20 && at >= 10 * 60_000, "not before 20 refusals over 10 minutes: round {round} at {at} ms");
 }
 
 #[test]
@@ -419,6 +460,66 @@ fn an_expiring_token_is_refreshed_once_for_every_caller_and_the_rotation_is_repo
     assert_eq!(header(&h.last_http("/api/auth/ws-ticket").1, "Authorization"), Some("Bearer new-at"));
     assert_eq!(header(&h.last_http("/api/sessions").1, "Authorization"), Some("Bearer new-at"));
     assert!(h.rest_result(rest).is_none());
+}
+
+#[test]
+fn a_store_a_newer_hermes_wrote_is_never_renewed_into() {
+    // Renewing would spend the refresh token on a rotation that cannot be saved: the store would
+    // keep the dead one for every other app.
+    const NEWER: &str = "The sign-in store was written by a newer Hermes (version 9)";
+    // Inside the renewal window but not expired: the access token still serves.
+    let mut h = H::oauth(Some(tokens("old-at", "old-rt", T0 + 30)));
+    h.store.read_only = Some(NEWER.into());
+    h.start();
+    assert!(h.http("/auth/native/refresh").is_empty(), "no refresh");
+    assert_eq!(header(&h.last_http("/api/auth/ws-ticket").1, "Authorization"), Some("Bearer old-at"));
+    assert!(h.store.writes.is_empty());
+
+    // Expired: nothing to serve, and still no refresh; the sign-in is kept, not dropped.
+    let mut h = H::oauth(Some(tokens("old-at", "old-rt", T0 - 10)));
+    h.store.read_only = Some(NEWER.into());
+    h.start();
+    assert!(h.http("/auth/native/refresh").is_empty(), "no refresh");
+    assert!(h.store.writes.is_empty(), "the sign-in is not dropped");
+    assert!(h.http("/api/auth/ws-ticket").is_empty(), "an expired token is not sent");
+    assert!(
+        !matches!(h.gw.status(), Status::SignInRequired { .. } | Status::Ready),
+        "kept signed in, waiting to retry: {:?}",
+        h.gw.status()
+    );
+}
+
+#[test]
+fn a_rotation_the_store_could_not_take_is_written_again() {
+    let mut h = H::oauth(Some(tokens("old-at", "old-rt", T0 + 30)));
+    h.store.failing_writes = 2;
+    h.start();
+    let (op, _) = h.last_http("/auth/native/refresh");
+    h.reply(
+        op,
+        200,
+        json!({"access_token": "new-at", "refresh_token": "new-rt", "expires_at": T0 + 900,
+        "provider": "nous", "user_id": "u1"}),
+    );
+    assert_eq!(h.store.writes.len(), 3, "two busy refusals, then it lands");
+    assert!(
+        h.store.writes.iter().all(|w| matches!(w, SignInWrite::Rotated { replaces, .. } if replaces.0 == "old-at")),
+        "every attempt replaces what the store holds"
+    );
+    assert_eq!(h.stored_access().as_deref(), Some("new-at"));
+
+    // A store that keeps refusing is asked a bounded number of times.
+    let mut h = H::oauth(Some(tokens("old-at", "old-rt", T0 + 30)));
+    h.store.failing_writes = 99;
+    h.start();
+    let (op, _) = h.last_http("/auth/native/refresh");
+    h.reply(
+        op,
+        200,
+        json!({"access_token": "new-at", "refresh_token": "new-rt", "expires_at": T0 + 900,
+        "provider": "nous", "user_id": "u1"}),
+    );
+    assert_eq!(h.store.writes.len(), 3);
 }
 
 #[test]

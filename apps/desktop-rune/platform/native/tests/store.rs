@@ -347,3 +347,15 @@ fn a_rotation_or_a_drop_lands_only_while_the_store_still_holds_the_set_it_replac
         SignInWrite::Superseded(hermes_platform::Sensitive(None))
     );
 }
+
+#[test]
+fn a_sign_in_store_a_newer_hermes_wrote_is_reported_read_only() {
+    let dir = common::TempDir::new("hermes-store-read-only");
+    let stores = Stores::at(dir.path());
+    assert_eq!(stores.tokens_read_only(), None, "no store yet: writable");
+    std::fs::write(stores.tokens_path(), r#"{"version": 1, "tokens": {}}"#).expect("tokens");
+    assert_eq!(stores.tokens_read_only(), None);
+    std::fs::write(stores.tokens_path(), r#"{"version": 99, "tokens": {}}"#).expect("tokens");
+    let why = stores.tokens_read_only().expect("read only");
+    assert!(why.contains("newer Hermes"), "{why}");
+}

@@ -68,7 +68,7 @@ pub(crate) fn run_store_effect(stores: &Stores, effect: Effect) -> Option<Input>
                 .dial_snapshot(&connection)
                 .map(|snapshot| Sensitive(snapshot.tokens.0.map(|set| set.to_string())))
                 .map_err(|e| e.to_string());
-            Input::SignInRead { op, result }
+            Input::SignInRead { op, result, read_only: stores.tokens_read_only() }
         }
         Effect::WriteSignIn { op, connection, write } => {
             Input::SignInWritten { op, result: write_sign_in(stores, &connection, write) }

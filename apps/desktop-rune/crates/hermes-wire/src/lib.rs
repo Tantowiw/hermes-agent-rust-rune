@@ -53,7 +53,7 @@ pub struct Empty {}
 /// schemas do not declare (`message.complete` carries `admission_id`, `content`, `outcome`), and
 /// [`EventFrame::payload_as`] gives the typed view on top. An absent payload
 /// (`tui_gateway/server.py` omits it when empty) reads as `{}`.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EventFrame {
     #[serde(rename = "type")]
     pub kind: String,
@@ -74,6 +74,25 @@ pub struct EventFrame {
     /// Envelope keys not listed above.
     #[serde(flatten)]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// The envelope, and only the payload's shape (its keys count): a payload is the conversation.
+impl std::fmt::Debug for EventFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let payload = match &self.payload {
+            serde_json::Value::Object(o) => format!("{{{} keys}}", o.len()),
+            serde_json::Value::Null => "{}".to_owned(),
+            other => format!("<{}>", if other.is_array() { "array" } else { "scalar" }),
+        };
+        f.debug_struct("EventFrame")
+            .field("kind", &self.kind)
+            .field("session_id", &self.session_id)
+            .field("seq", &self.seq)
+            .field("replay_epoch", &self.replay_epoch)
+            .field("execution_generation", &self.execution_generation)
+            .field("payload", &format_args!("{payload}"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl EventFrame {
@@ -112,6 +131,123 @@ pub mod manual {
     pub const AGENT_STEP: &str = "agent.step";
     /// Plugin events arrive as `plugin.<id>.<name>` (e.g. `plugin.<id>.settings.changed`).
     pub const PLUGIN_PREFIX: &str = "plugin.";
+
+    // Typed by hand from `apps/shared/src/gateway-events.ts` (`CanonicalPromptEvent`, the prompt
+    // events, `session.replay_gap`) and the recorded frames (`tests/fixtures/recorded*.json`).
+    // Like generated payloads they keep the keys they do not declare in `extra`.
+
+    use crate::EventKind;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    /// A dangerous command waits for the user (answer with `approval.respond`).
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ApprovalRequestPayload {
+        pub prompt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub execution_generation: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        /// What may be answered (`once`, `session`, `always`, `deny`), in the server's order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub choices: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub timeout_s: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub edit: Option<Value>,
+        #[serde(flatten)]
+        pub extra: BTreeMap<String, Value>,
+    }
+
+    /// A question waits for the user (answer with `clarify.respond`).
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ClarifyRequestPayload {
+        pub prompt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub execution_generation: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub question: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub choices: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub multi_select: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub timeout_s: Option<u64>,
+        #[serde(flatten)]
+        pub extra: BTreeMap<String, Value>,
+    }
+
+    /// A prompt was answered (here or elsewhere), withdrawn or timed out: close its card.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct PromptSettledPayload {
+        pub prompt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub execution_generation: Option<i64>,
+        #[serde(flatten)]
+        pub extra: BTreeMap<String, Value>,
+    }
+
+    /// A session mutation landed (`rename`, `archive`, `model`, ...), with the new revision.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SessionUpdatedPayload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub revision: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub execution_generation: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub operation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub title: Option<String>,
+        #[serde(flatten)]
+        pub extra: BTreeMap<String, Value>,
+    }
+
+    /// The server dropped this viewer's subscription: re-read the session.
+    #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ReplayGapPayload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub latest_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub replay_epoch: Option<String>,
+        #[serde(flatten)]
+        pub extra: BTreeMap<String, Value>,
+    }
+
+    /// One agent iteration of a turn.
+    #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct AgentStepPayload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub iteration: Option<i64>,
+        #[serde(flatten)]
+        pub extra: BTreeMap<String, Value>,
+    }
+
+    macro_rules! event {
+        ($ident:ident, $name:expr, $payload:ty) => {
+            #[derive(Clone, Copy, Debug)]
+            pub struct $ident;
+            impl EventKind for $ident {
+                const TYPE: &'static str = $name;
+                type Payload = $payload;
+            }
+        };
+    }
+
+    event!(ApprovalRequest, APPROVAL_REQUEST, ApprovalRequestPayload);
+    event!(ApprovalSettled, APPROVAL_SETTLED, PromptSettledPayload);
+    event!(ClarifyRequest, CLARIFY_REQUEST, ClarifyRequestPayload);
+    event!(ClarifySettled, CLARIFY_SETTLED, PromptSettledPayload);
+    event!(SessionUpdated, SESSION_UPDATED, SessionUpdatedPayload);
+    event!(SessionReplayGap, SESSION_REPLAY_GAP, ReplayGapPayload);
+    event!(AgentStep, AGENT_STEP, AgentStepPayload);
 }
 
 /// The rows of a collection, each parsed on its own.

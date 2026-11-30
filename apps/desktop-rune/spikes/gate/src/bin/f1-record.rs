@@ -25,6 +25,32 @@ use tokio::sync::mpsc;
 
 type R<T> = Result<T, String>;
 
+/// A 1x1 PNG.
+const PNG_1X1: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+/// A one-page PDF saying "Halo PDF" (with a correct xref table).
+const PDF_MINIMAL: &str = "JVBERi0xLjQKMSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFI+PgplbmRvYmoKMiAwIG9iago8PC9UeXBlL1BhZ2VzL0tpZHNbMyAwIFJdL0NvdW50IDE+PgplbmRvYmoKMyAwIG9iago8PC9UeXBlL1BhZ2UvUGFyZW50IDIgMCBSL01lZGlhQm94WzAgMCAyMDAgMjAwXS9Db250ZW50cyA0IDAgUi9SZXNvdXJjZXM8PC9Gb250PDwvRjEgNSAwIFI+Pj4+Pj4KZW5kb2JqCjQgMCBvYmoKPDwvTGVuZ3RoIDM5Pj4Kc3RyZWFtCkJUIC9GMSAyNCBUZiAyMCAxMDAgVGQgKEhhbG8gUERGKSBUaiBFVAplbmRzdHJlYW0KZW5kb2JqCjUgMCBvYmoKPDwvVHlwZS9Gb250L1N1YnR5cGUvVHlwZTEvQmFzZUZvbnQvSGVsdmV0aWNhPj4KZW5kb2JqCnhyZWYKMCA2CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAwOSAwMDAwMCBuIAowMDAwMDAwMDU0IDAwMDAwIG4gCjAwMDAwMDAxMDUgMDAwMDAgbiAKMDAwMDAwMDIxNyAwMDAwMCBuIAowMDAwMDAwMzA0IDAwMDAwIG4gCnRyYWlsZXIKPDwvU2l6ZSA2L1Jvb3QgMSAwIFI+PgpzdGFydHhyZWYKMzY3CiUlRU9GCg==";
+
+/// Standard base64 (no padding errors expected: the inputs are this file's constants).
+fn base64_decode(text: &str) -> Vec<u8> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        _ => 63,
+    };
+    let clean: Vec<u8> = text.bytes().filter(|c| *c != b'=').map(value).collect();
+    clean
+        .chunks(4)
+        .flat_map(|q| {
+            let n = q.iter().fold(0u32, |acc, v| (acc << 6) | u32::from(*v)) << (6 * (4 - q.len()));
+            let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+            bytes.into_iter().take(q.len().saturating_sub(1))
+        })
+        .collect()
+}
+
 struct Run {
     gw: Gateway,
     driver: Driver,
@@ -38,7 +64,7 @@ impl Run {
     fn apply(&mut self, out: Output) {
         for effect in out.effects {
             if let Effect::WsSendText { text, .. } = &effect {
-                self.frames.push(("out", text.clone()));
+                self.frames.push(("out", text.0.clone()));
             }
             self.driver.execute(effect);
         }
@@ -64,7 +90,7 @@ impl Run {
             })?
             .ok_or("driver channel closed")?;
         if let Input::WsText { text, .. } = &input {
-            self.frames.push(("in", text.clone()));
+            self.frames.push(("in", text.0.clone()));
         }
         let out = self.gw.handle(self.driver.now(), input);
         self.apply(out);
@@ -314,6 +340,15 @@ async fn scenario(r: &mut Run, home: &std::path::Path) -> R<()> {
     r.call("config.get", json!({"key": "reasoning", "session_id": sid})).await?.ok();
     r.call("config.get", json!({"key": "busy", "session_id": sid})).await?.ok();
     r.call("complete.path", json!({"word": "./", "session_id": sid})).await?.ok();
+    // Attachments, as the composer sends them: bytes for any gateway, a path for a local one.
+    std::fs::write(home.join("titik.png"), base64_decode(PNG_1X1)).map_err(|e| e.to_string())?;
+    std::fs::write(home.join("catatan.txt"), "catatan untuk fixture\n").map_err(|e| e.to_string())?;
+    r.call("image.attach_bytes", json!({"session_id": sid, "filename": "titik.png", "content_base64": PNG_1X1}))
+        .await?
+        .ok();
+    r.call("image.attach", json!({"session_id": sid, "path": home.join("titik.png")})).await?.ok();
+    r.call("file.attach", json!({"session_id": sid, "path": home.join("catatan.txt")})).await?.ok();
+    r.call("pdf.attach", json!({"session_id": sid, "filename": "halo.pdf", "content_base64": PDF_MINIMAL})).await?.ok();
     r.call("config.set", json!({"key": "show_reasoning", "value": true, "session_id": sid})).await?.ok();
 
     let submitted = r.turn(&sid, "[pikir] halo", "rec-in-1", false).await?;
@@ -358,6 +393,7 @@ async fn scenario(r: &mut Run, home: &std::path::Path) -> R<()> {
     })
     .await?;
 
+    r.call("session.title", json!({"session_id": sid})).await?.ok();
     // Reads of what happened, a rename, then resume and detach.
     // From the start (past the replay window: a snapshot is required), then from a recent seq.
     r.call("session.events.since", json!({"session_id": sid, "last_sequence": 0})).await?.ok();

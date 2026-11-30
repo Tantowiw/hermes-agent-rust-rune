@@ -318,6 +318,13 @@ async fn an_empty_marker_being_written_holds_until_its_grace_ends() {
     let mut driver = Driver::new(tx).with_discovery(fake.command());
     assert!(is_update_wait(&discover(&mut driver, &mut rx, 1).await));
     assert!(fake.log().is_empty());
+
+    // Still empty after its grace (an updater that died before writing its owner): not an update.
+    let marker = fake.home.join(".hermes-update-in-progress");
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&marker).expect("marker").set_modified(past).expect("mtime");
+    let after = discover(&mut driver, &mut rx, 2).await;
+    assert_eq!(instance(&after), "i1", "discovery goes ahead once the grace ended: {after:?}");
 }
 
 /// A canonical install under `fake.home` whose staged launcher is the fake CLI.

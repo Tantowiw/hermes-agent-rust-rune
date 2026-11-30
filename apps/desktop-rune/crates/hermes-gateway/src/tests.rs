@@ -116,7 +116,7 @@ impl Harness {
     }
 
     fn frame(&mut self, conn: ConnId, v: Value) {
-        self.feed(Input::WsText { conn, text: v.to_string() });
+        self.feed(Input::WsText { conn, text: v.to_string().into() });
     }
 
     fn open_socket(&mut self) -> ConnId {
@@ -273,7 +273,7 @@ fn a_socket_refused_before_opening_backs_off() {
     let op = h.mint_op();
     h.feed(Input::TicketMinted { op, ticket: Sensitive("tk".into()) });
     let conn = h.conn();
-    h.feed(Input::WsFailed { conn, message: "upgrade refused: HTTP 403".into() });
+    h.feed(Input::WsRefused { conn, status: 403 });
     assert!(matches!(h.gw.status(), Status::Reconnecting { attempt: 1, last_error, .. } if last_error.contains("403")));
 }
 
@@ -635,7 +635,15 @@ fn a_replay_error_still_releases_and_resubscribes() {
     h.drain_effects();
     let conn2 = h.reconnect(conn);
     let since = h.sent_method("session.events.since").expect("replay");
+    // A live frame arrives while the replay is in flight: it is parked, not delivered yet.
+    h.drain_events();
+    h.event(conn2, "s", 3, "e1");
+    assert!(h.delivered("s").is_empty(), "parked during the replay");
     h.frame(conn2, json!({"jsonrpc": "2.0", "id": since["id"], "error": {"code": 4001, "message": "busy"}}));
+    // The replay failed: what lay between is unknown (a gap), the parked frame is released, and
+    // the session is subscribed again.
+    assert_eq!(h.delivered("s"), [(3, false)], "the parked frame is released once");
+    assert!(h.gaps() >= 1, "the lost range is reported");
     assert!(h.sent_method("session.resume").is_some());
 }
 
@@ -877,4 +885,247 @@ fn a_server_request_is_surfaced_answered_once_and_answered_again_after_a_reconne
     let (ok, out) = h.gw.respond("req-2", Ok(json!({"choice": "deny"})));
     h.take(out);
     assert!(ok && h.sent().iter().any(|f| f["id"] == "req-2"));
+}
+
+impl Harness {
+    /// Discover, mint, dial, and have the gateway refuse the upgrade with `status`.
+    fn refused(&mut self, status: u16) {
+        let (op, _) = self.discover_op();
+        self.feed(Input::Discovered {
+            op,
+            url: "ws://127.0.0.1:1/api/ws".into(),
+            api_origin: "http://127.0.0.1:1".into(),
+            instance_id: "i".into(),
+        });
+        let op = self.mint_op();
+        self.feed(Input::TicketMinted { op, ticket: Sensitive("tk".into()) });
+        let conn = self.conn();
+        self.feed(Input::WsRefused { conn, status });
+    }
+}
+
+#[test]
+fn a_gateway_that_keeps_refusing_the_upgrade_stops_retrying_and_says_why() {
+    let mut h = Harness::new();
+    h.gw = Gateway::new(GatewayConfig {
+        refusal_limit: 4,
+        refusal_window_ms: 0,
+        ..GatewayConfig::new(ChannelConfig::new(None))
+    });
+    h.start();
+    for _ in 0..3 {
+        h.refused(403);
+        assert!(matches!(h.gw.status(), Status::Reconnecting { last_error, .. } if last_error.contains("HTTP 403")));
+        h.fire_backoff();
+    }
+    // A network failure in between ends the streak: what counts is refusals in a row.
+    let (op, _) = h.discover_op();
+    h.feed(Input::Discovered {
+        op,
+        url: "ws://127.0.0.1:1/api/ws".into(),
+        api_origin: "http://127.0.0.1:1".into(),
+        instance_id: "i".into(),
+    });
+    let op = h.mint_op();
+    h.feed(Input::TicketMinted { op, ticket: Sensitive("tk".into()) });
+    let conn = h.conn();
+    h.feed(Input::WsFailed { conn, message: "connection reset".into() });
+    h.fire_backoff();
+    for _ in 0..3 {
+        h.refused(403);
+        assert!(matches!(h.gw.status(), Status::Reconnecting { .. }), "{:?}", h.gw.status());
+        h.fire_backoff();
+    }
+    h.refused(403);
+    assert!(
+        matches!(h.gw.status(), Status::Failed { reason } if reason.contains("4 times") && reason.contains("HTTP 403")),
+        "{:?}",
+        h.gw.status()
+    );
+    // Nothing more is scheduled; `start` tries again from scratch.
+    h.drain_effects();
+    h.start();
+    assert!(h.effects.iter().any(|e| matches!(e, Effect::Discover { .. })));
+}
+
+#[test]
+fn a_gateway_refusing_while_it_restarts_is_waited_out_not_given_up_on() {
+    // A restart's after-turn wait refuses new sockets (1013 before accepting: an HTTP 403 here)
+    // for as long as the turn runs: many refusals in a few minutes are no reason to stop.
+    let mut h = Harness::new();
+    h.gw = Gateway::new(GatewayConfig { refusal_limit: 3, ..GatewayConfig::new(ChannelConfig::new(None)) });
+    h.start();
+    for _ in 0..8 {
+        h.refused(403);
+        assert!(matches!(h.gw.status(), Status::Reconnecting { .. }), "{:?} at {} ms", h.gw.status(), h.now);
+        h.fire_backoff();
+    }
+    assert!(h.now < 10 * 60_000, "still inside the window: {} ms", h.now);
+    // The gateway comes back: the streak is over.
+    let conn = h.open_socket();
+    h.frame(conn, json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "gateway.ready", "payload": {}}}));
+    assert_eq!(*h.gw.status(), Status::Ready);
+
+    // Refusing past the window (30 s apart at the backoff's cap): now it stops.
+    h.feed(Input::WsClosed { conn, code: None, reason: "blip".into() });
+    h.fire_backoff();
+    let mut stopped = false;
+    for _ in 0..40 {
+        h.refused(403);
+        if matches!(h.gw.status(), Status::Failed { .. }) {
+            stopped = true;
+            break;
+        }
+        h.fire_backoff();
+    }
+    assert!(stopped, "it stops once the refusals outlast any restart");
+    assert!(matches!(h.gw.status(), Status::Failed { reason } if reason.contains("minutes")));
+}
+
+#[test]
+fn a_refusal_that_is_not_401_or_403_never_counts() {
+    let mut h = Harness::new();
+    h.gw = Gateway::new(GatewayConfig { refusal_limit: 2, ..GatewayConfig::new(ChannelConfig::new(None)) });
+    h.start();
+    for _ in 0..5 {
+        h.refused(503);
+        assert!(matches!(h.gw.status(), Status::Reconnecting { .. }), "{:?}", h.gw.status());
+        h.fire_backoff();
+    }
+}
+
+#[test]
+fn a_server_request_no_screen_answers_is_declined_at_once_like_electron() {
+    let mut h = Harness::new();
+    h.gw = Gateway::new(GatewayConfig::desktop("1.0.0"));
+    let conn = h.connect();
+    h.drain_events();
+    h.drain_effects();
+    h.frame(conn, json!({"jsonrpc": "2.0", "id": "r-theme", "method": "theme.pick", "params": {}}));
+    assert!(
+        !h.drain_events().iter().any(|e| matches!(e, GatewayEvent::ServerRequest { .. })),
+        "nothing for the UI to show"
+    );
+    let answer = h.sent().into_iter().find(|f| f["id"] == "r-theme").expect("answered at once");
+    assert_eq!(answer["error"]["code"], -32601);
+    assert_eq!(answer["error"]["message"], "no handler for server request: theme.pick");
+
+    // What the UI answers still reaches it.
+    for method in crate::DESKTOP_SERVER_REQUESTS {
+        h.frame(conn, json!({"jsonrpc": "2.0", "id": format!("r-{method}"), "method": method, "params": {}}));
+        assert!(
+            h.drain_events().iter().any(|e| matches!(e, GatewayEvent::ServerRequest { method: m, .. } if m == method)),
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn debug_output_shows_the_shape_of_frames_and_events_never_their_text() {
+    let mut h = Harness::new();
+    let conn = h.connect();
+    h.drain_events();
+    h.drain_effects();
+    let (_, out) = h.gw.call(Millis(0), "prompt.submit", json!({"text": "rahasia-prompt-123"}), Timeout::Default);
+    h.take(out);
+    let call = h.sent_method("prompt.submit").expect("sent");
+    h.frame(conn, json!({"jsonrpc": "2.0", "id": call["id"], "result": {"echo": "rahasia-jawaban-456"}}));
+    h.frame(
+        conn,
+        json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "message.delta", "session_id": "s1", "seq": 1,
+            "payload": {"text": "rahasia-delta-789"}}}),
+    );
+    h.frame(
+        conn,
+        json!({"jsonrpc": "2.0", "id": "r1", "method": "approval", "params": {"command": "rahasia-perintah-000"}}),
+    );
+    let printed = format!("{:?} {:?}", h.effects, h.events);
+    for secret in ["rahasia-prompt-123", "rahasia-jawaban-456", "rahasia-delta-789", "rahasia-perintah-000"] {
+        assert!(!printed.contains(secret), "{secret} printed: {printed}");
+    }
+    assert!(printed.contains("message.delta") && printed.contains("prompt.submit"), "{printed}");
+    assert!(printed.contains("Frame(<"), "{printed}");
+}
+
+#[test]
+fn where_the_backend_counts_abstentions_an_unhandled_request_is_left_to_other_windows() {
+    // Electron, attached to the same session, may show `theme.pick`: abstain (4404) instead of
+    // refusing (-32601), which would settle it for everyone.
+    let mut h = Harness::new();
+    h.gw = Gateway::new(GatewayConfig::desktop("1.0.0"));
+    let conn = h.connect();
+    for caps in h.sent().into_iter().filter(|f| f["method"] == "client.capabilities") {
+        h.answer(conn, &caps, json!({"declines_not_shown": true}));
+    }
+    h.drain_effects();
+    h.frame(conn, json!({"jsonrpc": "2.0", "id": "r-theme", "method": "theme.pick", "params": {}}));
+    let answer = h.sent().into_iter().find(|f| f["id"] == "r-theme").expect("answered");
+    assert_eq!(answer["error"]["code"], 4404, "{answer}");
+}
+
+#[test]
+fn a_request_arriving_before_gateway_ready_is_answered_too() {
+    let mut h = Harness::new();
+    h.gw = Gateway::new(GatewayConfig::desktop("1.0.0"));
+    h.start();
+    let conn = h.open_socket();
+    h.drain_effects();
+    h.frame(conn, json!({"jsonrpc": "2.0", "id": "early", "method": "theme.pick", "params": {}}));
+    assert!(!matches!(h.gw.status(), Status::Ready), "still connecting");
+    assert!(h.sent().iter().any(|f| f["id"] == "early"), "declined while connecting");
+}
+
+#[test]
+fn a_replay_that_times_out_reports_the_gap_and_releases_what_it_parked() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    h.event(conn, "s", 1, "e1");
+    h.drain_effects();
+    let conn2 = h.reconnect(conn);
+    h.sent_method("session.events.since").expect("replay");
+    h.drain_events();
+    h.event(conn2, "s", 5, "e1");
+    // The replay's deadline passes (the gateway's default replay timeout is 15 s).
+    let deadline = h
+        .effects
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Effect::TimerSet { timer, at } if timer.scope() == conn2.0 && at.0 >= h.now + 10_000 => Some((*timer, *at)),
+            _ => None,
+        })
+        .expect("the replay's deadline");
+    h.now = deadline.1.0;
+    h.feed(Input::TimerFired { timer: deadline.0 });
+    assert!(h.gaps() >= 1, "seq 2..4 are unknown: reported");
+    assert_eq!(h.delivered("s"), [(5, false)]);
+    assert!(h.sent_method("session.resume").is_some());
+}
+
+#[test]
+fn debug_output_hides_an_errors_data_and_the_channels_own_events() {
+    let mut h = Harness::new();
+    let conn = h.connect();
+    h.drain_events();
+    let (_, out) = h.gw.call(Millis(0), "session.list", json!({}), Timeout::Default);
+    h.take(out);
+    let call = h.sent_method("session.list").expect("sent");
+    h.frame(
+        conn,
+        json!({"jsonrpc": "2.0", "id": call["id"], "error": {"code": 4001, "message": "invalid_params",
+            "data": {"text": "rahasia-data-111"}}}),
+    );
+    let printed = format!("{:?}", h.events);
+    assert!(!printed.contains("rahasia-data-111"), "{printed}");
+    assert!(printed.contains("invalid_params"), "the message stays: {printed}");
+
+    // The channel's own events (what the gateway is built on) print shapes too.
+    let mut channel = hermes_proto::Channel::new(ConnId(9), ChannelConfig::new(None));
+    let _ = channel.handle(Millis(0), Input::WsOpened { conn: ConnId(9), protocol: Some("hermes-gateway-v1".into()) });
+    let delta = json!({"jsonrpc": "2.0", "method": "event",
+        "params": {"type": "message.delta", "payload": {"text": "rahasia-delta-222"}}});
+    let out = channel.handle(Millis(1), Input::WsText { conn: ConnId(9), text: delta.to_string().into() });
+    let printed = format!("{out:?}");
+    assert!(!printed.contains("rahasia-delta-222") && printed.contains("message.delta"), "{printed}");
 }

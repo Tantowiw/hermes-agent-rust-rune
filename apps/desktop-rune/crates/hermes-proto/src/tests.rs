@@ -19,7 +19,7 @@ fn open_channel() -> Channel {
 }
 
 fn text(s: Value) -> Input {
-    Input::WsText { conn: C, text: s.to_string() }
+    Input::WsText { conn: C, text: s.to_string().into() }
 }
 
 fn sent(out: &Output) -> Vec<Value> {
@@ -359,7 +359,13 @@ fn a_refused_handshake_is_reported_with_its_close_code() {
     let out = ch.handle(Millis(0), Input::WsClosed { conn: C, code: Some(4401), reason: "bad ticket".into() });
     assert_eq!(
         out.events,
-        [Event::Disconnected { code: Some(4401), reason: "bad ticket".into(), was_open: false, by_heartbeat: false }]
+        [Event::Disconnected {
+            code: Some(4401),
+            reason: "bad ticket".into(),
+            refused: None,
+            was_open: false,
+            by_heartbeat: false
+        }]
     );
 
     let mut ch = Channel::new(C, ChannelConfig::new(None));
@@ -376,7 +382,13 @@ fn losing_the_socket_fails_pending_requests_then_reports_once() {
         out.events,
         [
             Event::Failed { id, method: "session.resume".into(), cause: FailCause::Disconnected },
-            Event::Disconnected { code: Some(1013), reason: "not ready".into(), was_open: true, by_heartbeat: false },
+            Event::Disconnected {
+                code: Some(1013),
+                reason: "not ready".into(),
+                refused: None,
+                was_open: true,
+                by_heartbeat: false
+            },
         ]
     );
     // The driver already lost the socket, so the channel does not ask to close it again.
@@ -422,9 +434,9 @@ fn binary_frames_carry_json_too() {
     let mut ch = open_channel();
     let bytes =
         json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "message.delta"}}).to_string().into_bytes();
-    let out = ch.handle(Millis(0), Input::WsBinary { conn: C, bytes });
+    let out = ch.handle(Millis(0), Input::WsBinary { conn: C, bytes: bytes.into() });
     assert!(matches!(&out.events[..], [Event::GatewayEvent(_)]));
-    assert!(ch.handle(Millis(0), Input::WsBinary { conn: C, bytes: vec![0xff, 0xfe] }).events.is_empty());
+    assert!(ch.handle(Millis(0), Input::WsBinary { conn: C, bytes: vec![0xff, 0xfe].into() }).events.is_empty());
 }
 
 #[test]
@@ -457,4 +469,56 @@ fn a_socket_opened_with_another_subprotocol_is_refused() {
     let mut ch = Channel::new(C, cfg);
     let _ = ch.handle(Millis(0), Input::WsOpened { conn: C, protocol: None });
     assert!(ch.is_open());
+}
+
+#[test]
+fn a_deadline_that_fell_due_while_the_machine_slept_waits_one_heartbeat_deadline_more() {
+    let (mut ch, hb) = ready_channel(true);
+    let hb = hb.expect("heartbeat");
+    // A 120 s call at t = 1 s; the laptop sleeps from t = 2 s to t = 10 min.
+    let (id, out) = request(&mut ch, 1_000, "prompt.submit", Timeout::After(120_000));
+    let (deadline, _) = timers_set(&out).into_iter().find(|(t, _)| *t != hb).expect("its deadline");
+    let woke = ch.handle(Millis(600_000), Input::TimerFired { timer: deadline });
+    assert!(!woke.events.iter().any(|e| matches!(e, Event::Failed { .. })), "not failed on waking");
+    assert!(woke.effects.contains(&Effect::TimerSet { timer: deadline, at: Millis(645_000) }));
+    // The answer arrives after the wake: the caller gets it.
+    let answer = ch.handle(Millis(601_000), text(json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}})));
+    assert!(answer.events.iter().any(|e| matches!(e, Event::Response { .. })));
+}
+
+#[test]
+fn a_deadline_extended_on_waking_still_ends_if_nothing_answers() {
+    let (mut ch, hb) = ready_channel(true);
+    let hb = hb.expect("heartbeat");
+    let (_, out) = request(&mut ch, 1_000, "session.list", Timeout::After(120_000));
+    let (deadline, _) = timers_set(&out).into_iter().find(|(t, _)| *t != hb).expect("its deadline");
+    let _ = ch.handle(Millis(600_000), Input::TimerFired { timer: deadline });
+    let later = ch.handle(Millis(645_000), Input::TimerFired { timer: deadline });
+    assert!(later.events.iter().any(|e| matches!(e, Event::Failed { cause: FailCause::TimedOut { .. }, .. })));
+}
+
+#[test]
+fn a_deadline_without_a_sleep_ends_on_time() {
+    let (mut ch, hb) = ready_channel(true);
+    let hb = hb.expect("heartbeat");
+    let (_, out) = request(&mut ch, 1_000, "session.list", Timeout::After(5_000));
+    let (deadline, _) = timers_set(&out).into_iter().find(|(t, _)| *t != hb).expect("its deadline");
+    let fired = ch.handle(Millis(6_000), Input::TimerFired { timer: deadline });
+    assert!(fired.events.iter().any(|e| matches!(e, Event::Failed { cause: FailCause::TimedOut { .. }, .. })));
+}
+
+#[test]
+fn a_call_made_after_waking_keeps_its_own_deadline() {
+    let (mut ch, hb) = ready_channel(true);
+    let hb = hb.expect("heartbeat");
+    // The machine sleeps from 15 s to 10 min; the first input after it marks the wake.
+    let _ = ch.handle(Millis(15_000), Input::TimerFired { timer: hb });
+    let _ = ch.handle(Millis(600_000), Input::TimerFired { timer: hb });
+    let (_, out) = request(&mut ch, 602_000, "session.list", Timeout::After(5_000));
+    let (deadline, _) = timers_set(&out).into_iter().find(|(t, _)| *t != hb).expect("its deadline");
+    let fired = ch.handle(Millis(607_000), Input::TimerFired { timer: deadline });
+    assert!(
+        fired.events.iter().any(|e| matches!(e, Event::Failed { cause: FailCause::TimedOut { .. }, .. })),
+        "a call that never slept times out on time"
+    );
 }

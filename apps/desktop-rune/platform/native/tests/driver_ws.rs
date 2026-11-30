@@ -116,6 +116,29 @@ async fn timers_fire_and_cancelled_timers_do_not() {
     assert!(quiet.is_err(), "the cancelled timer stayed silent");
 }
 
+#[tokio::test]
+async fn a_timer_longer_than_one_slice_fires_on_time_and_a_re_armed_one_only_once() {
+    // The driver waits in slices of at most 1 s against its sleep-aware clock: a 2.5 s timer
+    // crosses several slices and must fire neither early nor twice; re-arming it moves it.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut driver = Driver::new(tx);
+    let start = driver.now();
+    let long = hermes_platform::TimerId::scoped(0, 7);
+    let moved = hermes_platform::TimerId::scoped(0, 8);
+    driver.execute(Effect::TimerSet { timer: long, at: start.plus(2_500) });
+    driver.execute(Effect::TimerSet { timer: moved, at: start.plus(1_200) });
+    driver.execute(Effect::TimerSet { timer: moved, at: start.plus(3_200) });
+    let first = tokio::time::timeout(Duration::from_secs(6), rx.recv()).await.expect("in time").expect("open");
+    assert_eq!(first, Input::TimerFired { timer: long }, "the re-armed timer did not fire at its old time");
+    let at = driver.now().since(start);
+    assert!((2_500..3_400).contains(&at), "fired after {at} ms");
+    let second = tokio::time::timeout(Duration::from_secs(6), rx.recv()).await.expect("in time").expect("open");
+    assert_eq!(second, Input::TimerFired { timer: moved });
+    assert!(driver.now().since(start) >= 3_200);
+    let quiet = tokio::time::timeout(Duration::from_millis(1_300), rx.recv()).await;
+    assert!(quiet.is_err(), "each timer fired once");
+}
+
 /// A TLS server on `127.0.0.1` presenting a self-signed certificate for `localhost`, which no
 /// system trust store knows. It accepts one connection and tries the handshake.
 async fn untrusted_tls_server() -> std::net::SocketAddr {
@@ -239,4 +262,27 @@ async fn the_sign_in_listener_answers_on_loopback_only_and_closes_when_told() {
         assert!(tokio::time::Instant::now() < deadline, "the listener outlived its close");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn a_refused_upgrade_reports_its_http_status() {
+    // A gateway that closes before accepting (a bad ticket's 4403, a drain's 1013) answers the
+    // upgrade with a plain HTTP 403, as Starlette does.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut tcp, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4096];
+        let _ = tcp.read(&mut buf).await;
+        let _ = tcp.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut driver = Driver::new(tx);
+    driver.execute(open(ConnId(1), format!("ws://{addr}/api/ws")));
+    match next(&mut rx).await {
+        Input::WsRefused { conn: ConnId(1), status: 403 } => {}
+        other => panic!("{other:?}"),
+    }
+    server.await.expect("server");
 }

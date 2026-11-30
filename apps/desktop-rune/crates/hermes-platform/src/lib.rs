@@ -111,6 +111,60 @@ impl<T> fmt::Display for Sensitive<T> {
     }
 }
 
+/// The text of one WebSocket frame. It prints as its length only: frames carry prompts,
+/// transcripts, approvals and answers, and effects and inputs get logged. Read it through
+/// `Deref` (`&frame` is a `&str`) or `.0`.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct Frame(pub String);
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Frame(<{} bytes>)", self.0.len())
+    }
+}
+
+impl std::ops::Deref for Frame {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Frame {
+    fn from(text: String) -> Frame {
+        Frame(text)
+    }
+}
+
+impl From<&str> for Frame {
+    fn from(text: &str) -> Frame {
+        Frame(text.to_owned())
+    }
+}
+
+/// The bytes of one binary WebSocket frame; prints as its length only, like [`Frame`].
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct FrameBytes(pub Vec<u8>);
+
+impl fmt::Debug for FrameBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FrameBytes(<{} bytes>)", self.0.len())
+    }
+}
+
+impl std::ops::Deref for FrameBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for FrameBytes {
+    fn from(bytes: Vec<u8>) -> FrameBytes {
+        FrameBytes(bytes)
+    }
+}
+
 /// What a gateway ticket may be used for (`gateway/runtime_bootstrap.py`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TicketPurpose {
@@ -163,7 +217,7 @@ pub enum Effect {
     /// (form-encoded, such as a remote gateway's `?token=` / `?ticket=`) and `secret_headers` on
     /// the upgrade request (a saved connection's extra headers). `url` itself never carries a
     /// credential. No `Origin` header. Answer with [`Input::WsOpened`], or with
-    /// [`Input::WsFailed`] / [`Input::WsClosed`] if it never opens.
+    /// [`Input::WsFailed`] / [`Input::WsRefused`] / [`Input::WsClosed`] if it never opens.
     WsOpen {
         conn: ConnId,
         url: String,
@@ -173,7 +227,7 @@ pub enum Effect {
         secret_headers: Vec<(String, Sensitive<String>)>,
     },
     /// Send one text frame on an open socket.
-    WsSendText { conn: ConnId, text: String },
+    WsSendText { conn: ConnId, text: Frame },
     /// Close a socket. No further input is expected for this connection; any that arrives is
     /// ignored.
     WsClose { conn: ConnId, code: u16, reason: String },
@@ -280,14 +334,17 @@ pub enum Input {
     /// The socket opened; `protocol` is the subprotocol the server selected.
     WsOpened { conn: ConnId, protocol: Option<String> },
     /// One text frame arrived.
-    WsText { conn: ConnId, text: String },
+    WsText { conn: ConnId, text: Frame },
     /// One binary frame arrived (the gateway may send UTF-8 JSON in binary frames).
-    WsBinary { conn: ConnId, bytes: Vec<u8> },
+    WsBinary { conn: ConnId, bytes: FrameBytes },
     /// The peer closed the socket, or it dropped; `code` is absent when no close frame arrived.
     /// May arrive before [`Input::WsOpened`] when the handshake is refused.
     WsClosed { conn: ConnId, code: Option<u16>, reason: String },
     /// Opening or using the socket failed without a close frame.
     WsFailed { conn: ConnId, message: String },
+    /// The gateway refused the upgrade with this HTTP status (it refuses before accepting, so its
+    /// close code, 4403 or 1013, arrives as a 403).
+    WsRefused { conn: ConnId, status: u16 },
     /// A timer the core set is due (or was, before it was cancelled: see the module docs).
     TimerFired { timer: TimerId },
     /// A ticket was minted.
@@ -314,7 +371,14 @@ pub enum Input {
     BrowserFailed { op: OpId, message: String },
     /// The stored sign-in (JSON text; `None`: none for the URL the connection names), or why it
     /// could not be read.
-    SignInRead { op: OpId, result: Result<Sensitive<Option<String>>, String> },
+    SignInRead {
+        op: OpId,
+        result: Result<Sensitive<Option<String>>, String>,
+        /// Why the store cannot take a write now (a newer Hermes wrote it), if it cannot: a renewal
+        /// must not spend the refresh token then, because its rotation could not be saved and the
+        /// other apps would replay the dead one.
+        read_only: Option<String>,
+    },
     /// What a [`Effect::WriteSignIn`] found, or why nothing was written (the message is for the
     /// user: a re-pointed connection, a busy store).
     SignInWritten { op: OpId, result: Result<SignInStored, String> },

@@ -275,6 +275,16 @@ impl Stores {
         })
     }
 
+    /// Why the sign-in store cannot take a write (a newer Hermes wrote it), if it cannot. A read of
+    /// its own, not under the lock: a store upgraded between this and a write is still caught by
+    /// the write, which refuses a newer document.
+    pub fn tokens_read_only(&self) -> Option<String> {
+        match read_file(&self.tokens_path(), TOKENS) {
+            Ok(read) => read.check_version(TOKENS_VERSION, TOKENS).err().map(|e| e.to_string()),
+            Err(e) => Some(e.to_string()),
+        }
+    }
+
     /// Run `f` on the token document under the tokens lock, with the registry as it is now; land
     /// the document when `f` returns `true`.
     fn with_tokens(&self, f: impl FnOnce(&Value, &mut TokenDoc) -> Result<bool, StoreError>) -> Result<(), StoreError> {

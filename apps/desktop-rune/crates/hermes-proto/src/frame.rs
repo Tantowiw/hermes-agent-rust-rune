@@ -2,12 +2,38 @@
 
 use serde_json::{Value, json};
 
-/// A JSON-RPC error object.
-#[derive(Clone, Debug, PartialEq)]
+/// A JSON-RPC error object. Its `Debug` shows `data`'s shape only ([`JsonShape`]): an error's data
+/// may echo what was sent.
+#[derive(Clone, PartialEq)]
 pub struct RpcError {
     pub code: i64,
     pub message: String,
     pub data: Option<Value>,
+}
+
+impl std::fmt::Debug for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcError")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("data", &self.data.as_ref().map(JsonShape))
+            .finish()
+    }
+}
+
+/// A JSON value's shape for `Debug`: `{3 keys}`, `[12 items]`, `<40 chars>`; other scalars as
+/// they are. Frames carry the conversation, which does not belong in a log.
+pub struct JsonShape<'a>(pub &'a Value);
+
+impl std::fmt::Debug for JsonShape<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Value::Object(o) => write!(f, "{{{} keys}}", o.len()),
+            Value::Array(a) => write!(f, "[{} items]", a.len()),
+            Value::String(s) => write!(f, "<{} chars>", s.chars().count()),
+            other => write!(f, "{other}"),
+        }
+    }
 }
 
 impl RpcError {

@@ -86,7 +86,9 @@ struct Flight {
 #[derive(Debug)]
 enum Pending {
     SignedIn(TokenSet),
-    Rotated(TokenSet),
+    /// A rotation, the access token it replaces in the store, and how many times it was asked
+    /// for (a write that fails is asked again, unchanged).
+    Rotated(TokenSet, Sensitive<String>, u8),
     Dropped,
     SignedOut,
 }
@@ -106,6 +108,9 @@ pub(crate) struct Auth {
     login: Option<Login>,
     writes: BTreeMap<OpId, Pending>,
 }
+
+/// How many times a rotation's write is asked for before giving up (each waits out a busy lock).
+const ROTATION_WRITE_TRIES: u8 = 3;
 
 const NOT_SIGNED_IN: &str = "This gateway uses OAuth and you are not signed in: sign in to connect.";
 const EXPIRED: &str = "Your sign-in to this gateway expired: sign in again.";
@@ -208,7 +213,9 @@ impl Auth {
     pub fn handle(&mut self, now: Millis, ids: &mut Ids, input: Input, out: &mut AuthOutput) {
         let (reading, refreshing) = (self.reading_op(), self.refreshing_op());
         match input {
-            Input::SignInRead { op, result } if Some(op) == reading => self.read(now, ids, result, out),
+            Input::SignInRead { op, result, read_only } if Some(op) == reading => {
+                self.read(now, ids, result, read_only, out);
+            }
             Input::HttpDone { op, response } if Some(op) == refreshing => {
                 let result = read_response(&response);
                 self.refreshed(ids, result, out);
@@ -218,7 +225,7 @@ impl Auth {
                 let failure = hermes_platform::HttpFailure::Other;
                 self.refreshed(ids, Err(RestError::Transport { failure, message }), out);
             }
-            Input::SignInWritten { op, result } => self.written(op, result, out),
+            Input::SignInWritten { op, result } => self.written(ids, op, result, out),
             other => self.login_input(now, ids, other, out),
         }
     }
@@ -229,6 +236,7 @@ impl Auth {
         now: Millis,
         ids: &mut Ids,
         result: Result<Sensitive<Option<String>>, String>,
+        read_only: Option<String>,
         out: &mut AuthOutput,
     ) {
         if let Ok(stored) = result {
@@ -251,6 +259,20 @@ impl Auth {
                     Some((false, _)) => {}
                 }
             }
+        }
+        // A rotation this client could not save would leave the store's refresh token dead for
+        // every other app: do not renew. The access token serves until it really expires.
+        if let Some(reason) = read_only {
+            let rejected = self.flight.as_ref().and_then(|f| f.rejected.clone());
+            let now_secs = self.wall.unix_secs(now);
+            let grant = match &self.tokens {
+                Some(t) if t.expires_at > now_secs && rejected.as_ref() != Some(&t.access_token) => {
+                    Grant::Access(t.access_token.clone())
+                }
+                Some(_) => Grant::Failed(format!("the sign-in cannot be renewed: {reason}")),
+                None => Grant::SignedOut(NOT_SIGNED_IN.into()),
+            };
+            return self.answer(grant, out);
         }
         // The store still holds what this client knew (or could not be read): renew.
         self.renew(ids, out);
@@ -293,11 +315,14 @@ impl Auth {
         let grant = match result {
             Ok(body) => match TokenSet::from_response(&body.0) {
                 Ok(set) => {
-                    let write =
-                        SignInWrite::Rotated { tokens: stored_text(&set), replaces, issued_by: self.base_url.clone() };
+                    let write = SignInWrite::Rotated {
+                        tokens: stored_text(&set),
+                        replaces: replaces.clone(),
+                        issued_by: self.base_url.clone(),
+                    };
                     let access = set.access_token.clone();
                     self.tokens = Some(set.clone());
-                    self.write(ids, write, Pending::Rotated(set), out);
+                    self.write(ids, write, Pending::Rotated(set, replaces, 1), out);
                     Grant::Access(access)
                 }
                 Err(e) => Grant::Failed(e),
@@ -314,7 +339,7 @@ impl Auth {
     }
 
     /// A store write ended.
-    fn written(&mut self, op: OpId, result: Result<SignInStored, String>, out: &mut AuthOutput) {
+    fn written(&mut self, ids: &mut Ids, op: OpId, result: Result<SignInStored, String>, out: &mut AuthOutput) {
         let Some(pending) = self.writes.remove(&op) else { return };
         match (pending, result) {
             (Pending::SignedIn(set), Ok(_)) => {
@@ -324,10 +349,10 @@ impl Auth {
                 out.signed_in = true;
             }
             (Pending::SignedIn(_), Err(reason)) => out.sign_in.push(SignInEvent::Failed { reason }),
-            (Pending::Rotated(set), Ok(SignInStored::Landed)) => self.landed = Some(set.access_token),
+            (Pending::Rotated(set, ..), Ok(SignInStored::Landed)) => self.landed = Some(set.access_token),
             (Pending::Dropped | Pending::SignedOut, Ok(SignInStored::Landed)) => self.landed = None,
             // Another writer got there first: its set wins, unless this client moved on since.
-            (Pending::Rotated(set), Ok(SignInStored::Superseded(current))) => {
+            (Pending::Rotated(set, ..), Ok(SignInStored::Superseded(current))) => {
                 if self.tokens.as_ref().map(|t| &t.access_token) == Some(&set.access_token) {
                     self.adopt(parse_stored(current.0.as_ref()), out);
                 }
@@ -338,9 +363,25 @@ impl Auth {
                 }
             }
             (Pending::SignedOut, Ok(SignInStored::Superseded(_))) => {}
+            // Nothing was written, and the store still holds the refresh token the provider just
+            // retired: other apps would replay it. Ask again (a busy lock passes) while this set is
+            // still the current one.
+            (Pending::Rotated(set, replaces, tries), Err(reason)) => {
+                let current = self.tokens.as_ref().is_some_and(|t| t.access_token == set.access_token);
+                if current && tries < ROTATION_WRITE_TRIES {
+                    let write = SignInWrite::Rotated {
+                        tokens: stored_text(&set),
+                        replaces: replaces.clone(),
+                        issued_by: self.base_url.clone(),
+                    };
+                    self.write(ids, write, Pending::Rotated(set, replaces, tries + 1), out);
+                } else if current {
+                    tracing::warn!(reason = %reason, "a renewed sign-in could not be saved");
+                }
+            }
             // Nothing was written: the store still holds what `landed` says, so the next write
             // replaces that.
-            (Pending::Rotated(_) | Pending::Dropped | Pending::SignedOut, Err(_)) => {}
+            (Pending::Dropped | Pending::SignedOut, Err(_)) => {}
         }
     }
 

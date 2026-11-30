@@ -160,6 +160,13 @@ pub mod canonical {
         type Params = super::types::ClarifyLockParams;
         type Result = super::types::ClarifyLockResult;
     }
+    #[derive(Clone, Copy, Debug)]
+    pub struct ImageAttachBytes;
+    impl crate::Method for ImageAttachBytes {
+        const NAME: &'static str = "image.attach_bytes";
+        type Params = super::types::ImageAttachBytesParams;
+        type Result = super::types::CanonicalAttachedImageResult;
+    }
 }
 
 /// Methods answered by the older `tui_gateway/server.py` handlers (`methods`).
@@ -195,6 +202,14 @@ pub mod legacy {
         const NAME: &'static str = "complete.path";
         type Params = super::types::CompletePathParams;
         type Result = super::types::CompletionItemsResult;
+    }
+    /// Stage a non-image file into the session workspace and hand back its @file: ref.
+    #[derive(Clone, Copy, Debug)]
+    pub struct FileAttach;
+    impl crate::Method for FileAttach {
+        const NAME: &'static str = "file.attach";
+        type Params = super::types::FileAttachParams;
+        type Result = super::types::FileAttachResult;
     }
 }
 
@@ -347,6 +362,13 @@ pub mod events {
         const TYPE: &'static str = "request.cancel";
         type Payload = super::types::RequestCancelPayload;
     }
+    /// A status line the agent printed during a local viewer's turn.
+    #[derive(Clone, Copy, Debug)]
+    pub struct AgentPrint;
+    impl crate::EventKind for AgentPrint {
+        const TYPE: &'static str = "agent.print";
+        type Payload = super::types::AgentPrintPayload;
+    }
 }
 
 /// Requests the gateway sends to the client (`x-server-requests`).
@@ -423,6 +445,17 @@ pub mod types {
         /// A value this client does not know yet (a newer gateway), kept verbatim.
         #[serde(untagged)]
         Unrecognized(String),
+    }
+
+    /// A session-authority local-viewer turn: one line the agent printed through ``_print_fn``
+    /// (subagent completion, compaction, errors, budget notices), which main's classic CLI rendered
+    /// through ``_agent_status_print``.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct AgentPrintPayload {
+        pub text: String,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -558,6 +591,32 @@ pub mod types {
         pub profile: Option<String>,
         pub prompt_id: String,
         pub session_id: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct CanonicalAttachedImageResult {
+        pub attached: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub bytes: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub count: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub height: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub message: Option<String>,
+        pub mime: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub remainder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub token_estimate: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub width: Option<i64>,
     }
 
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1974,6 +2033,33 @@ pub mod types {
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
+    /// ``path`` when the file is gateway-visible, else ``data_url`` carries the bytes; ``name`` labels
+    /// an uploaded file.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct FileAttachParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub data_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub staged_upload: Option<StagedFileUpload>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct FileAttachResult {
+        pub attached: bool,
+        pub name: String,
+        pub path: String,
+        pub ref_path: String,
+        pub ref_text: String,
+        pub uploaded: bool,
+    }
+
     /// ``tui_gateway/entry.py`` (stdio) / ``tui_gateway/ws.py`` (WebSocket) first frame.
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct GatewayReadyPayload {
@@ -1987,6 +2073,23 @@ pub mod types {
         /// Keys the schema does not declare (an open model).
         #[serde(flatten)]
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    /// ``content_base64`` (or the ``data`` alias) carries the bytes; ``filename`` / ``ext`` only hint
+    /// the extension — magic bytes decide.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ImageAttachBytesParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub content_base64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ext: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub filename: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub session_id: String,
     }
 
     /// The slow steps of an install, as ids; the desktop catalog card words them in its own language.
@@ -2795,6 +2898,14 @@ pub mod types {
         /// Keys the schema does not declare (an open model).
         #[serde(flatten)]
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    /// Source identity returned by the browser upload route, checked against the live profile.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct StagedFileUpload {
+        pub install_id: String,
+        pub path: String,
+        pub profile_home: String,
     }
 
     /// ``server._status_update`` and the direct emitters (goal / loop / heartbeat / process).

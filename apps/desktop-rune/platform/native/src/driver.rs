@@ -238,7 +238,9 @@ impl Driver {
     fn store_effect(&mut self, effect: Effect) {
         let Some(stores) = self.stores.clone() else {
             let input = match effect {
-                Effect::ReadSignIn { op, .. } => Input::SignInRead { op, result: Err(NO_STORES.into()) },
+                Effect::ReadSignIn { op, .. } => {
+                    Input::SignInRead { op, result: Err(NO_STORES.into()), read_only: Some(NO_STORES.into()) }
+                }
                 Effect::WriteSignIn { op, .. } => Input::SignInWritten { op, result: Err(NO_STORES.into()) },
                 _ => return,
             };
@@ -361,7 +363,7 @@ impl Driver {
             }
             Effect::WsSendText { conn, text } => {
                 if let Some(tx) = self.sockets.get(&conn) {
-                    let _ = tx.send(Outgoing::Text(text));
+                    let _ = tx.send(Outgoing::Text(text.0));
                 }
             }
             Effect::WsClose { conn, code, reason } => {
@@ -516,8 +518,28 @@ async fn tcp_connect(host: &url::Host<String>, port: u16) -> std::io::Result<tok
     }
 }
 
+/// Why a socket did not open.
+enum DialError {
+    /// The gateway answered the upgrade with this HTTP status (it refuses before accepting: a bad
+    /// credential, an Origin, a drain; the close code it chose does not reach the client).
+    Refused(u16),
+    Failed(String),
+}
+
+impl From<String> for DialError {
+    fn from(message: String) -> DialError {
+        DialError::Failed(message)
+    }
+}
+
+impl From<&str> for DialError {
+    fn from(message: &str) -> DialError {
+        DialError::Failed(message.to_owned())
+    }
+}
+
 /// Connect and upgrade. Errors never echo the URL (its query may carry a credential).
-async fn connect(dial: Dial) -> Result<(Socket, tungstenite::handshake::client::Response), String> {
+async fn connect(dial: Dial) -> Result<(Socket, tungstenite::handshake::client::Response), DialError> {
     let mut url = url::Url::parse(&dial.url).map_err(|e| format!("bad url: {e}"))?;
     if !dial.secret_query.is_empty() {
         let mut query = url.query_pairs_mut();
@@ -528,7 +550,7 @@ async fn connect(dial: Dial) -> Result<(Socket, tungstenite::handshake::client::
     let tls = match url.scheme() {
         "ws" => false,
         "wss" => true,
-        other => return Err(format!("unsupported WebSocket scheme {other:?}")),
+        other => return Err(format!("unsupported WebSocket scheme {other:?}").into()),
     };
     let port = url.port_or_known_default().ok_or("the URL has no port")?;
     let host = url.host().ok_or("the URL has no host")?.to_owned();
@@ -569,8 +591,8 @@ async fn connect(dial: Dial) -> Result<(Socket, tungstenite::handshake::client::
     tokio_tungstenite::client_async_with_config(request, stream, None).await.map_err(|e| match e {
         // A gateway refusing the upgrade (bad credential, Origin, not ready) answers with an HTTP
         // status before accepting.
-        WsError::Http(resp) => format!("upgrade refused: HTTP {}", resp.status()),
-        other => other.to_string(),
+        WsError::Http(resp) => DialError::Refused(resp.status().as_u16()),
+        other => DialError::Failed(other.to_string()),
     })
 }
 
@@ -1009,7 +1031,11 @@ async fn run_socket(
     };
     let (stream, response) = match opened {
         Err(_) => return fail(format!("no WebSocket after {} s", CONNECT_TIMEOUT.as_secs())),
-        Ok(Err(e)) => return fail(e),
+        Ok(Err(DialError::Refused(status))) => {
+            let _ = inputs.send(Input::WsRefused { conn, status });
+            return;
+        }
+        Ok(Err(DialError::Failed(e))) => return fail(e),
         Ok(Ok(ok)) => ok,
     };
     let protocol = response.headers().get("Sec-WebSocket-Protocol").and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -1044,8 +1070,8 @@ async fn run_socket(
                 return;
             }
             msg = source.next() => match msg {
-                Some(Ok(Message::Text(t))) => { let _ = inputs.send(Input::WsText { conn, text: t.to_string() }); }
-                Some(Ok(Message::Binary(b))) => { let _ = inputs.send(Input::WsBinary { conn, bytes: b.to_vec() }); }
+                Some(Ok(Message::Text(t))) => { let _ = inputs.send(Input::WsText { conn, text: t.to_string().into() }); }
+                Some(Ok(Message::Binary(b))) => { let _ = inputs.send(Input::WsBinary { conn, bytes: b.to_vec().into() }); }
                 Some(Ok(Message::Close(frame))) => {
                     // Answer the Close (tungstenite queued the reply) and flush it.
                     let _ = sink.close().await;

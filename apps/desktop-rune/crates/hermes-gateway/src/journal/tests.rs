@@ -92,7 +92,7 @@ impl H {
         });
         self.feed(Input::WsOpened { conn, protocol: Some("hermes-gateway-v1".into()) });
         let ready = json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "gateway.ready", "payload": {}}});
-        self.feed(Input::WsText { conn, text: ready.to_string() });
+        self.feed(Input::WsText { conn, text: ready.to_string().into() });
         assert_eq!(*self.gw.status(), Status::Ready);
         conn
     }
@@ -122,7 +122,7 @@ impl H {
             Ok(r) => json!({"jsonrpc": "2.0", "id": request["id"], "result": r}),
             Err(e) => json!({"jsonrpc": "2.0", "id": request["id"], "error": e}),
         };
-        self.feed(Input::WsText { conn, text: frame.to_string() });
+        self.feed(Input::WsText { conn, text: frame.to_string().into() });
     }
 
     fn submissions(&self) -> Vec<SubmissionEvent> {
@@ -244,7 +244,7 @@ impl H {
         });
         self.feed(Input::WsOpened { conn, protocol: Some("hermes-gateway-v1".into()) });
         let ready = json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "gateway.ready", "payload": {}}});
-        self.feed(Input::WsText { conn, text: ready.to_string() });
+        self.feed(Input::WsText { conn, text: ready.to_string().into() });
         conn
     }
 }
@@ -527,7 +527,7 @@ fn input_after_a_replay_gap_waits_for_the_fresh_resume() {
     // The server dropped this viewer's subscription (overflow).
     let gap = json!({"jsonrpc": "2.0", "method": "event",
         "params": {"type": "session.replay_gap", "session_id": "s1", "payload": {}}});
-    h.feed(Input::WsText { conn, text: gap.to_string() });
+    h.feed(Input::WsText { conn, text: gap.to_string().into() });
     let resume = h.sent("session.resume").pop().expect("a fresh resume");
     h.submit("in-1", params());
     assert!(h.sent("prompt.submit").is_empty(), "not to an unsubscribed session");

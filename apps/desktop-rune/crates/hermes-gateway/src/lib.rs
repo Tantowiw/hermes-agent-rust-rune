@@ -12,7 +12,8 @@
 //!   gateway that accepts and drops at once is not hammered (`apps/shared/src/reconnect-backoff.ts`).
 //!   Discovery may start a gateway at most 3 times a minute (the TS client's bounded recover);
 //!   otherwise it only looks for one. A permanent discovery failure (no CLI, an install too old,
-//!   an incompatible gateway) stops and says so in [`Status::Failed`].
+//!   an incompatible gateway) stops and says so in [`Status::Failed`], and so do upgrades refused
+//!   with 401/403 for longer than any restart explains ([`GatewayConfig::refusal_limit`]).
 //! - **Update gate**: while an update owns the install ([`update_marker`]), the driver answers
 //!   discovery with [`DiscoverFailure::UpdateInProgress`]: [`Status::WaitingForUpdate`] shows
 //!   why, discovery looks again every second without backing off, and those looks do not use up
@@ -23,7 +24,8 @@
 //!   parked frames, and re-subscribes with `session.resume`, whatever the replay's outcome. Every
 //!   `seq` reaches the caller at most once and in order. Whatever the gateway cannot replay
 //!   (`snapshot_required`, `truncated`, a new epoch, a cursor the resume answer jumps, a server
-//!   `session.replay_gap`) is reported as [`GatewayEvent::ReplayGap`]: re-read the session.
+//!   `session.replay_gap`, a replay that failed or timed out) is reported as
+//!   [`GatewayEvent::ReplayGap`]: re-read the session (it may be reported twice for one hole).
 //!   Requests carry the session's profile, since one host-scope socket serves every profile.
 //!
 //! - **REST**: [`Gateway::request`] calls the discovered gateway's HTTP API with a fresh one-use
@@ -41,6 +43,10 @@
 //!   explicit retry never admits it twice ([`journal`]).
 //! - **Identity**: [`GatewayConfig::desktop`] announces the client (`client.capabilities
 //!   {client: {name, version}}`) and [`Gateway::create_session`] creates sessions as `gui`.
+//! - **Server requests** the UI does not handle ([`GatewayConfig::server_requests`]) are answered
+//!   at once: abstained from with 4404 where the backend counts abstentions (another window may
+//!   answer), refused with -32601 elsewhere. The rest reach the caller as
+//!   [`GatewayEvent::ServerRequest`]. `Debug` of what the gateway reports shows JSON shapes only.
 //!
 //! The gateway expects the canonical session authority (`attach` checks `session-authority-v1`;
 //! a remote gateway must announce `session_authority` in `gateway.ready`, else [`Status::Failed`]):
@@ -51,7 +57,9 @@ use hermes_platform::{
     ConnId, DiscoverFailure, Effect, Input, Millis, OpId, Sensitive, TicketFailure, TicketPurpose, TicketRequest,
     TicketScope, TimerId,
 };
-use hermes_proto::{Channel, ChannelConfig, ClientIdentity, Event, FailCause, GATEWAY_SUBPROTOCOL, RpcError, Timeout};
+use hermes_proto::{
+    Channel, ChannelConfig, ClientIdentity, Event, FailCause, GATEWAY_SUBPROTOCOL, JsonShape, RpcError, Timeout,
+};
 use hermes_wire::EventFrame;
 use journal::{Journal, JournalOutput};
 use oauth::session::{Auth, AuthOutput, Grant, Waiter};
@@ -90,7 +98,22 @@ pub struct GatewayConfig {
     pub start_window_ms: u64,
     /// How often to look again while an update owns the install.
     pub update_poll_ms: u64,
+    /// Stop ([`Status::Failed`] with the reason; [`Gateway::start`] tries again) once this many
+    /// upgrades in a row were refused with 401/403 AND the refusals have lasted
+    /// [`GatewayConfig::refusal_window_ms`]. Both, because a gateway that is starting, restarting
+    /// or in a restart's after-turn wait refuses new sockets the same way (its 1013 reaches the
+    /// client as a 403, like a bad ticket or token): only a refusal that outlasts any restart is
+    /// worth stopping for.
+    pub refusal_limit: u32,
+    pub refusal_window_ms: u64,
+    /// The server requests the UI answers. Any other is answered at once with -32601 `no handler
+    /// for server request: <method>`, as Electron's channel does, so the gateway never waits on
+    /// one nobody will show. `None` passes every request through (tests, tools).
+    pub server_requests: Option<std::collections::BTreeSet<String>>,
 }
+
+/// The server requests the Fase 2a desktop UI answers.
+pub const DESKTOP_SERVER_REQUESTS: [&str; 5] = ["approval", "clarify", "sudo", "secret", "display.install.sudo"];
 
 /// The name this client announces (Electron announces `hermes-desktop`).
 pub const CLIENT_NAME: &str = "hermes-desktop-rune";
@@ -107,7 +130,10 @@ impl GatewayConfig {
             .take(64)
             .collect();
         let identity = ClientIdentity { kind: "desktop".into(), name: CLIENT_NAME.into(), version };
-        GatewayConfig::new(ChannelConfig::new(Some(identity)))
+        GatewayConfig {
+            server_requests: Some(DESKTOP_SERVER_REQUESTS.iter().map(|m| (*m).to_owned()).collect()),
+            ..GatewayConfig::new(ChannelConfig::new(Some(identity)))
+        }
     }
 
     pub fn new(channel: ChannelConfig) -> GatewayConfig {
@@ -122,6 +148,9 @@ impl GatewayConfig {
             max_starts: 3,
             start_window_ms: 60_000,
             update_poll_ms: update_marker::UPDATE_WAIT_POLL_MS,
+            refusal_limit: 20,
+            refusal_window_ms: 10 * 60_000,
+            server_requests: None,
         }
     }
 }
@@ -168,8 +197,9 @@ pub enum CallFailure {
     },
 }
 
-/// What the gateway reports.
-#[derive(Clone, Debug, PartialEq)]
+/// What the gateway reports. Its `Debug` shows the shape of every JSON value it carries, never
+/// the content (transcripts, prompts and answers do not belong in a log).
+#[derive(Clone, PartialEq)]
 pub enum GatewayEvent {
     Status(Status),
     /// A gateway event. `replayed`: delivered by a reconnect replay rather than live.
@@ -226,6 +256,50 @@ pub enum GatewayEvent {
     SignIn(SignInEvent),
     /// What became of a journaled input ([`Gateway::submit`]).
     Submission(SubmissionEvent),
+}
+
+impl std::fmt::Debug for GatewayEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GatewayEvent::Status(s) => f.debug_tuple("Status").field(s).finish(),
+            GatewayEvent::Event { frame, replayed } => {
+                f.debug_struct("Event").field("frame", frame).field("replayed", replayed).finish()
+            }
+            GatewayEvent::ReplayGap { session_id, truncated } => {
+                f.debug_struct("ReplayGap").field("session_id", session_id).field("truncated", truncated).finish()
+            }
+            GatewayEvent::Resumed { session_id, snapshot } => f
+                .debug_struct("Resumed")
+                .field("session_id", session_id)
+                .field("snapshot", &JsonShape(snapshot))
+                .finish(),
+            GatewayEvent::ResumeFailed { session_id, error } => {
+                f.debug_struct("ResumeFailed").field("session_id", session_id).field("error", error).finish()
+            }
+            GatewayEvent::SessionGone { session_id } => {
+                f.debug_struct("SessionGone").field("session_id", session_id).finish()
+            }
+            GatewayEvent::Response { id, method, result } => {
+                let result = result.as_ref().map(JsonShape);
+                f.debug_struct("Response").field("id", id).field("method", method).field("result", &result).finish()
+            }
+            GatewayEvent::Failed { id, method, failure } => {
+                f.debug_struct("Failed").field("id", id).field("method", method).field("failure", failure).finish()
+            }
+            GatewayEvent::ServerRequest { id, method, params, replayed } => f
+                .debug_struct("ServerRequest")
+                .field("id", id)
+                .field("method", method)
+                .field("params", &JsonShape(params))
+                .field("replayed", replayed)
+                .finish(),
+            GatewayEvent::Rest { id, result } => {
+                f.debug_struct("Rest").field("id", id).field("result", result).finish()
+            }
+            GatewayEvent::SignIn(e) => f.debug_tuple("SignIn").field(e).finish(),
+            GatewayEvent::Submission(e) => f.debug_tuple("Submission").field(e).finish(),
+        }
+    }
 }
 
 /// Effects to execute plus events to deliver, in order.
@@ -378,6 +452,10 @@ pub struct Gateway {
     next_call: u64,
     /// Consecutive connection attempts without a stable `Ready`.
     attempt: u32,
+    /// Consecutive upgrades refused with 401/403 (any other outcome ends the streak), and when the
+    /// streak began.
+    refusals: u32,
+    refused_since: Option<Millis>,
     /// When recent discoveries were allowed to start a gateway.
     starts: VecDeque<Millis>,
     /// JSON-RPC id on the current channel -> purpose.
@@ -412,6 +490,8 @@ impl Gateway {
             ids: Ids::new(),
             next_call: 1,
             attempt: 0,
+            refusals: 0,
+            refused_since: None,
             starts: VecDeque::new(),
             requests: BTreeMap::new(),
             watched: BTreeMap::new(),
@@ -633,6 +713,7 @@ impl Gateway {
         match &self.phase {
             Phase::Idle | Phase::Failed | Phase::SignInRequired => {
                 self.attempt = 0;
+                self.end_refusals();
                 self.discover(now, &mut out);
             }
             Phase::Backoff { timer } | Phase::UpdateWait { timer } => {
@@ -766,6 +847,7 @@ impl Gateway {
     fn resume_after_sign_in(&mut self, now: Millis, out: &mut Output) {
         if matches!(self.phase, Phase::SignInRequired) {
             self.attempt = 0;
+            self.end_refusals();
             self.discover(now, out);
         }
     }
@@ -966,7 +1048,7 @@ impl Gateway {
     /// frame was sent.
     pub fn respond(&mut self, id: &str, result: Result<Value, RpcError>) -> (bool, Output) {
         let mut out = Output::default();
-        let Phase::Ready { channel, .. } = &mut self.phase else { return (false, out) };
+        let Some(channel) = self.channel_mut() else { return (false, out) };
         let mut sent = hermes_proto::Output::default();
         let ok = channel.respond(id, result, &mut sent);
         out.absorb(sent.effects);
@@ -976,11 +1058,27 @@ impl Gateway {
     /// Decline a server request because its session is not shown (see `Channel::decline`).
     pub fn decline(&mut self, id: &str, message: &str) -> (bool, Output) {
         let mut out = Output::default();
-        let Phase::Ready { channel, .. } = &mut self.phase else { return (false, out) };
+        let Some(channel) = self.channel_mut() else { return (false, out) };
         let mut sent = hermes_proto::Output::default();
         let ok = channel.decline(id, message, &mut sent);
         out.absorb(sent.effects);
         (ok, out)
+    }
+
+    /// The open (or opening) socket's channel: server requests can arrive, and be answered,
+    /// before `gateway.ready`.
+    fn channel(&self) -> Option<&Channel> {
+        match &self.phase {
+            Phase::Ready { channel, .. } | Phase::Connecting { channel, .. } => Some(channel),
+            _ => None,
+        }
+    }
+
+    fn channel_mut(&mut self) -> Option<&mut Channel> {
+        match &mut self.phase {
+            Phase::Ready { channel, .. } | Phase::Connecting { channel, .. } => Some(channel),
+            _ => None,
+        }
     }
 
     /// Feed one driver input.
@@ -1305,9 +1403,33 @@ impl Gateway {
                 Event::Response { id, result, .. } => self.on_response(now, id, result, out),
                 Event::Failed { id, cause, .. } => self.on_failed(now, id, cause, out),
                 Event::ServerRequest { id, method, params, replayed } => {
+                    if self.config.server_requests.as_ref().is_some_and(|handled| !handled.contains(&method)) {
+                        // Another window attached to the session (Electron) may answer it: abstain
+                        // with 4404 where the backend counts abstentions (it settles the request
+                        // only once every viewer abstained); an older backend gets -32601, as
+                        // Electron's channel answers a request it has no handler for.
+                        let message = format!("no handler for server request: {method}");
+                        tracing::warn!(method = %method, "no handler for this server request: declined");
+                        let abstains = self.channel().is_some_and(|c| c.server_caps().declines_not_shown);
+                        let (_, declined) = if abstains {
+                            self.decline(&id, &message)
+                        } else {
+                            let error = RpcError { code: RpcError::METHOD_NOT_FOUND, message, data: None };
+                            self.respond(&id, Err(error))
+                        };
+                        out.absorb(declined.effects);
+                        continue;
+                    }
                     out.events.push(GatewayEvent::ServerRequest { id, method, params, replayed });
                 }
-                Event::Disconnected { reason, by_heartbeat, code, .. } => {
+                Event::Disconnected { reason, by_heartbeat, code, refused, was_open } => {
+                    match refused {
+                        Some(401 | 403) if !was_open => {
+                            self.refusals = self.refusals.saturating_add(1);
+                            self.refused_since.get_or_insert(now);
+                        }
+                        _ => self.end_refusals(),
+                    }
                     let reason = match (by_heartbeat, code) {
                         (true, _) => format!("heartbeat: {reason}"),
                         (false, Some(code)) => format!("closed {code}: {reason}"),
@@ -1327,7 +1449,9 @@ impl Gateway {
                     self.fail_requests(out);
                     self.parked.clear();
                     self.resuming.clear();
-                    if !matches!(self.phase, Phase::Idle) {
+                    if let Some(verdict) = self.refused_for_good(now, refused) {
+                        self.fail(verdict, out);
+                    } else if !matches!(self.phase, Phase::Idle) {
                         self.back_off(now, reason, out);
                     }
                 }
@@ -1335,11 +1459,42 @@ impl Gateway {
         }
     }
 
+    fn end_refusals(&mut self) {
+        self.refusals = 0;
+        self.refused_since = None;
+    }
+
+    /// The reason to stop, once the refusals in a row reach their count and have lasted long
+    /// enough that no restart explains them.
+    fn refused_for_good(&self, now: Millis, refused: Option<u16>) -> Option<String> {
+        let status = refused?;
+        let lasted = self.refused_since.map_or(0, |since| now.since(since));
+        if self.refusals < self.config.refusal_limit.max(1) || lasted < self.config.refusal_window_ms {
+            return None;
+        }
+        let minutes = lasted / 60_000;
+        let token = self.remote.as_ref().is_some_and(|r| r.token.is_some());
+        Some(if token {
+            format!(
+                "the gateway refused this connection {} times over {minutes} minutes (HTTP {status}): \
+                 the saved token may be wrong (update it in the Electron app), then connect again",
+                self.refusals
+            )
+        } else {
+            format!(
+                "the gateway refused this client {} times over {minutes} minutes (HTTP {status}): \
+                 connect again",
+                self.refusals
+            )
+        })
+    }
+
     fn became_ready(&mut self, now: Millis, out: &mut Output) {
         let Phase::Connecting { channel, ready_timer } = std::mem::replace(&mut self.phase, Phase::Idle) else {
             return;
         };
         out.effects.push(Effect::TimerCancel { timer: ready_timer });
+        self.end_refusals();
         self.phase = Phase::Ready { channel, since: now };
         self.set_status(Status::Ready, out);
         let sessions: Vec<(String, Watch)> = self.watched.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -1484,8 +1639,10 @@ impl Gateway {
                 match result {
                     Err(e) if is_not_found(&e) => self.gone(now, &session_id, out),
                     Err(_) => {
-                        // Replay is best effort: keep the cursor, let parked frames through,
-                        // and still subscribe.
+                        // Replay is best effort: what was missed is unknown, so say so (the
+                        // caller re-reads the session from the full snapshot the resume brings),
+                        // let parked frames through, and still subscribe.
+                        out.events.push(GatewayEvent::ReplayGap { session_id: session_id.clone(), truncated: false });
                         self.release(&session_id, out);
                         self.resume(now, session_id, false, out);
                     }
@@ -1573,11 +1730,13 @@ impl Gateway {
                 };
                 out.events.push(GatewayEvent::Failed { id, method, failure });
             }
-            // A replay that timed out keeps its cursor (the next reconnect asks again), lets the
-            // parked frames through, and still re-subscribes. On a disconnect the whole
-            // connection is being torn down; the next one replays.
+            // A replay that timed out, like one refused, leaves what was missed unknown: say so (the
+            // caller re-reads the session from the full snapshot the resume brings), let the
+            // parked frames through, and still re-subscribe. On a disconnect the whole connection
+            // is being torn down; the next one replays.
             Purpose::Replay { session_id } => {
                 if matches!(cause, FailCause::TimedOut { .. }) && self.watched.contains_key(&session_id) {
+                    out.events.push(GatewayEvent::ReplayGap { session_id: session_id.clone(), truncated: false });
                     self.release(&session_id, out);
                     self.resume(now, session_id, false, out);
                 }

@@ -14,7 +14,12 @@
 //!   (and reads the backend's capability flags from the answer), announces the client identity
 //!   once per connection, and (re)starts the heartbeat when `payload.heartbeat` is set: a
 //!   `gateway.ping` every 15 s, the socket declared dead after 45 s without liveness, with one
-//!   grace probe after a local stall.
+//!   grace probe after a local stall;
+//! - a request's deadline that falls due right after such a stall (the machine slept while the
+//!   request waited) gets one more heartbeat deadline, in which the heartbeat settles whether the
+//!   socket survived; a request sent after the wake keeps its own deadline;
+//! - an upgrade the gateway refused reaches the layer above with its HTTP status
+//!   ([`Event::Disconnected`]`.refused`). `Debug` of events shows JSON shapes only.
 //!
 //! One [`Channel`] serves one socket ([`ConnId`]) from opening to close. A reconnect is a new
 //! socket and a new channel. The channel never touches a socket or a clock: it consumes
@@ -22,7 +27,7 @@
 
 mod frame;
 
-pub use frame::{Incoming, RpcError, classify};
+pub use frame::{Incoming, JsonShape, RpcError, classify};
 
 use hermes_platform::{ConnId, Effect, Input, Millis, TimerId};
 use serde_json::{Value, json};
@@ -125,8 +130,8 @@ impl std::fmt::Display for NotOpen {
 
 impl std::error::Error for NotOpen {}
 
-/// What the channel reports to the layer above.
-#[derive(Clone, Debug, PartialEq)]
+/// What the channel reports to the layer above. Its `Debug` shows JSON values' shapes only.
+#[derive(Clone, PartialEq)]
 pub enum Event {
     /// A request the caller sent was answered.
     Response { id: u64, method: String, result: Result<Value, RpcError> },
@@ -147,11 +152,48 @@ pub enum Event {
         /// that as a failure whose `reason` names the status.
         code: Option<u16>,
         reason: String,
+        /// The HTTP status the gateway refused the upgrade with (401, 403, 503, ...), when it did.
+        refused: Option<u16>,
         /// Whether the socket had opened.
         was_open: bool,
         /// The channel gave up on a silent peer (and asked the driver to close the socket).
         by_heartbeat: bool,
     },
+}
+
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Event::Response { id, method, result } => f
+                .debug_struct("Response")
+                .field("id", id)
+                .field("method", method)
+                .field("result", &result.as_ref().map(JsonShape))
+                .finish(),
+            Event::Failed { id, method, cause } => {
+                f.debug_struct("Failed").field("id", id).field("method", method).field("cause", cause).finish()
+            }
+            Event::GatewayEvent(params) => {
+                let kind = params.get("type").and_then(Value::as_str).unwrap_or("?");
+                f.debug_struct("GatewayEvent").field("type", &kind).field("params", &JsonShape(params)).finish()
+            }
+            Event::ServerRequest { id, method, params, replayed } => f
+                .debug_struct("ServerRequest")
+                .field("id", id)
+                .field("method", method)
+                .field("params", &JsonShape(params))
+                .field("replayed", replayed)
+                .finish(),
+            Event::Disconnected { code, reason, refused, was_open, by_heartbeat } => f
+                .debug_struct("Disconnected")
+                .field("code", code)
+                .field("reason", reason)
+                .field("refused", refused)
+                .field("was_open", was_open)
+                .field("by_heartbeat", by_heartbeat)
+                .finish(),
+        }
+    }
 }
 
 /// Effects to execute plus events to deliver, in order.
@@ -166,6 +208,10 @@ pub struct Output {
 struct Pending {
     method: String,
     timer: Option<(TimerId, u64)>,
+    /// Its deadline already got the one extension a wake from sleep earns.
+    extended: bool,
+    /// When it was sent: only a request that was waiting through the sleep earns the extension.
+    sent_at: Millis,
     /// Sent by the channel itself (handshake); its answer never reaches the caller.
     internal: Internal,
 }
@@ -205,6 +251,12 @@ pub struct Channel {
     deadlines: BTreeMap<TimerId, u64>,
     /// Server requests delivered and not yet answered.
     open_server_requests: BTreeSet<String>,
+    /// The HTTP status of a refused upgrade, for the `Disconnected` it ends in.
+    refused: Option<u16>,
+    /// When the channel last handled an input, and when it last woke from a local stall (a gap
+    /// of 1.5 heartbeat intervals without any input on an open socket: sleep, a frozen process).
+    last_input_at: Millis,
+    woke_at: Option<Millis>,
     announced_identity: bool,
     caps: ServerCaps,
     heartbeat: Option<Heartbeat>,
@@ -224,6 +276,9 @@ impl Channel {
             pending: BTreeMap::new(),
             deadlines: BTreeMap::new(),
             open_server_requests: BTreeSet::new(),
+            refused: None,
+            last_input_at: Millis(0),
+            woke_at: None,
             announced_identity: false,
             caps: ServerCaps::default(),
             heartbeat: None,
@@ -325,6 +380,14 @@ impl Channel {
         if self.phase == Phase::Closed {
             return out;
         }
+        // An open socket hears from its heartbeat every interval: a longer silence was ours.
+        if self.phase == Phase::Open
+            && self.heartbeat.is_some()
+            && now.since(self.last_input_at) * 2 >= self.config.heartbeat_interval_ms * 3
+        {
+            self.woke_at = Some(now);
+        }
+        self.last_input_at = now;
         match input {
             Input::WsOpened { conn, protocol } if conn == self.conn => {
                 if self.phase != Phase::Connecting {
@@ -358,6 +421,10 @@ impl Channel {
             Input::WsFailed { conn, message } if conn == self.conn => {
                 self.finish(None, message, false, &mut out);
             }
+            Input::WsRefused { conn, status } if conn == self.conn => {
+                self.refused = Some(status);
+                self.finish(None, format!("upgrade refused: HTTP {status}"), false, &mut out);
+            }
             Input::TimerFired { timer } if timer.scope() == self.conn.0 => self.on_timer(now, timer, &mut out),
             _ => {}
         }
@@ -365,7 +432,7 @@ impl Channel {
     }
 
     fn send(&self, frame: Value) -> Effect {
-        Effect::WsSendText { conn: self.conn, text: frame.to_string() }
+        Effect::WsSendText { conn: self.conn, text: frame.to_string().into() }
     }
 
     fn new_timer(&mut self) -> TimerId {
@@ -400,7 +467,7 @@ impl Channel {
         }
         .filter(|ms| *ms > 0);
         let timer = after.map(|ms| (self.new_timer(), ms));
-        self.pending.insert(id, Pending { method: method.to_owned(), timer, internal });
+        self.pending.insert(id, Pending { method: method.to_owned(), timer, internal, extended: false, sent_at: now });
         out.effects.push(self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})));
         if let Some((timer, ms)) = timer {
             self.deadlines.insert(timer, id);
@@ -542,6 +609,18 @@ impl Channel {
         }
         // A fire for a timer we no longer hold (settled, cancelled, re-armed) is stale: ignore it.
         let Some(id) = self.deadlines.remove(&timer) else { return };
+        // A deadline that fell due while this machine slept says nothing about the request: give it
+        // one more heartbeat deadline, in which the heartbeat (with its own grace probe) settles
+        // whether the socket survived. A dead one ends the channel and fails it as disconnected.
+        let woke = self.woke_at.filter(|at| now.since(*at) < self.config.heartbeat_interval_ms);
+        if let Some(woke) = woke
+            && let Some(p) = self.pending.get_mut(&id).filter(|p| !p.extended && p.sent_at < woke)
+        {
+            p.extended = true;
+            self.deadlines.insert(timer, id);
+            out.effects.push(Effect::TimerSet { timer, at: now.plus(self.config.heartbeat_deadline_ms) });
+            return;
+        }
         let Some(p) = self.pending.remove(&id) else { return };
         if p.internal == Internal::No {
             let after_ms = p.timer.map_or(0, |(_, ms)| ms);
@@ -610,7 +689,8 @@ impl Channel {
         }
         self.deadlines.clear();
         self.open_server_requests.clear();
-        out.events.push(Event::Disconnected { code, reason, was_open, by_heartbeat });
+        let refused = self.refused.take();
+        out.events.push(Event::Disconnected { code, reason, refused, was_open, by_heartbeat });
     }
 }
 
