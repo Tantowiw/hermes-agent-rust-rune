@@ -783,6 +783,14 @@ langkah yang membutuhkannya dimulai, supaya tidak ada crate kosong.
 | | Insiden `~/.hermes` (dipulihkan) | — | Vitest Electron tanpa `HERMES_PYTHON` memprovisikan lingkungan dev ke `~/.hermes` (829 MB). Dengan izin pemilik dihapus kembali (install checkout, tool `just`, receipt pm, lock), `tools/facts.json` dikembalikan ke pemilik `b108fe48…` saja, `latest.json` dipulihkan dari arsip update 25 Nov. Sejak itu vitest selalu dijalankan dengan `HERMES_PYTHON` + `HERMES_HOME` sementara; `tests-js` punya konfigurasi vitest sendiri tanpa global-setup itu |
 | | Sisa Fase 1 → Fase 2a | belum | Dari review akhir, dikerjakan sebelum/di awal Fase 2a: kode tutup 1013/4403 tidak sampai ke klien (gateway menolak sebelum upgrade → `HTTP 403`; sama dengan Electron) sehingga gateway yang selalu menolak dan token remote yang ditolak berputar di `Reconnecting` selamanya — perlu batas penolakan berturut-turut → `Failed`/`SignInRequired`; tulis rotasi token yang gagal tidak diulang (store dari Hermes lebih baru: refresh jangan dibelanjakan bila store tidak bisa ditulis); server-request yang tidak dikenal UI perlu ditolak otomatis (klien mengiklankan `server_requests: true`); deadline call ikut menghitung waktu tidur (setelah sleep > 120 s, call yang sedang jalan langsung timeout, `prompt.submit` jadi `Uncertain`); `GatewayEvent`/`Output`/`WsText` Debug mencetak frame utuh (belum ada yang me-log-nya); beberapa tes lemah (`tests.rs` replay error tanpa frame parkir, grace `discover.rs`, timer 30/60 ms di `driver_ws.rs`, `ssh` palsu tanpa master sungguhan, 5 dari 10 file tes native tidak jalan di Windows); NIT: id koneksi di luar `[A-Za-z0-9._-]` membuat semua submit `NotSent`, `tokenPreview` di Debug `DialSnapshot.entry`, `HermesCommand.env` jadi argv lewat SSH. CI macOS GitHub tidak mendapat runner (dibatalkan 3×); bukti macOS dari Mac lokal |
 
+### Log kemajuan Fase 2a
+
+Prompt per bagian: `FASE2A-PROMPTS.md` (9 prompt, satu per sesi).
+
+| Tanggal | Langkah | Status | Catatan |
+|---|---|---|---|
+| 2026-11-30 | Rencana prompt Fase 2a | ✅ | 1 pembukaan + sisa Fase 1 (batas penolakan, tolak otomatis server-request, deadline sadar-tidur, retry tulis rotasi, Debug frame, tes lemah, allowlist 2a); 2 `hermes-model`; 3 jembatan runtime + pemilih/status koneksi; 4 daftar sesi + transcript; 5 composer + kirim lewat journal; 6 approval/clarify/secret/sudo; 7 Settings ke Webapp + aksesibilitas D12 + golden di CI; 8 build macOS bertanda tangan + cek update manual (butuh keputusan D9); 9 penutupan (dogfooding harian dengan VPS) |
+
 ---
 
 ## Lampiran: riwayat revisi
