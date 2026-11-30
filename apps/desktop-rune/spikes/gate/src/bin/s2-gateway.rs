@@ -159,8 +159,7 @@ fn ok(name: &str, detail: impl std::fmt::Display) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let program = arg("--hermes").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("hermes"));
-    let mut iso = Isolation::new("hermes-s2", program);
+    let mut iso = Isolation::new("hermes-s2", arg("--hermes").map(PathBuf::from));
     println!("S2 gateway (isolated under {})", iso.root.display());
     let outcome = tokio::select! {
         r = run(&mut iso) => r,
@@ -181,6 +180,8 @@ async fn main() {
 }
 
 async fn run(iso: &mut Isolation) -> R<()> {
+    let (found, _) = iso.resolve().await?;
+    ok("hermes", found);
     // Mock LLM: 120 words, 30 ms apart (about 3.6 s of streaming per turn).
     iso.start_mock(120, 0.03).await?;
     steps(&iso.hermes).await

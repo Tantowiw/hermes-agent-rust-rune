@@ -4,19 +4,14 @@
 use hermes_native::store::{REGISTRY_NAME, Stores};
 use hermes_store::StoreError;
 use serde_json::{Map, Value, json};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-fn temp_root() -> PathBuf {
+mod common;
+
+/// A fresh directory, removed when the returned guard drops.
+fn temp_root() -> common::TempDir {
     static N: AtomicU32 = AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "hermes-store-test-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp root");
-    dir
+    common::TempDir::new(&format!("hermes-store-test-{}", N.fetch_add(1, Ordering::SeqCst)))
 }
 
 fn obj(v: Value) -> Map<String, Value> {
@@ -29,7 +24,8 @@ fn on_disk(stores: &Stores, name: &str) -> Value {
 
 #[test]
 fn a_profile_home_names_the_root_and_the_first_save_lands_owner_only() {
-    let root = temp_root();
+    let tmp = temp_root();
+    let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join("profiles").join("coder")).expect("profile");
     let stores = Stores::for_hermes_home(&root.join("profiles").join("coder"));
     assert_eq!(stores.root(), std::fs::canonicalize(&root).expect("root"));
@@ -61,12 +57,12 @@ fn a_profile_home_names_the_root_and_the_first_save_lands_owner_only() {
         .filter(|n| n.ends_with(".tmp") || n.ends_with(".lock"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn a_write_keeps_what_another_writer_owns() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     let electron = json!({"version": 2, "revision": 9, "importedFrom": ["/Users/x/Library/Application Support/Hermes"],
         "importNotices": [{"kind": "undecrypted", "id": "c"}], "primary": "local", "launchMode": "primary", "lastUsed": "local",
         "connections": [{"id": "local", "kind": "local", "label": "This device"},
@@ -93,7 +89,8 @@ fn a_write_keeps_what_another_writer_owns() {
 
 #[test]
 fn a_corrupt_store_is_kept_aside_before_it_is_replaced() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     std::fs::write(stores.registry_path(), b"{\"connections\": [trunc").expect("seed");
     assert_eq!(stores.read_registry().expect("reads as empty")["revision"], 0);
     stores.set_launch_mode("last-used").expect("write");
@@ -109,7 +106,8 @@ fn a_corrupt_store_is_kept_aside_before_it_is_replaced() {
 
 #[test]
 fn a_held_lock_refuses_the_write_instead_of_racing_it() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     let lock = stores.root().join("ui-preferences.json.lock");
     std::fs::create_dir(&lock).expect("lock");
     std::fs::write(lock.join("owner"), "someone-else").expect("owner");
@@ -124,7 +122,8 @@ fn a_held_lock_refuses_the_write_instead_of_racing_it() {
 #[cfg(unix)]
 #[test]
 fn a_lock_left_by_a_dead_writer_is_broken() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     let lock = stores.root().join("ui-preferences.json.lock");
     std::fs::create_dir(&lock).expect("lock");
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
@@ -136,7 +135,8 @@ fn a_lock_left_by_a_dead_writer_is_broken() {
 
 #[test]
 fn concurrent_writers_keep_each_others_saves() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     let threads: Vec<_> = (0..8)
         .map(|i| {
             let stores = stores.clone();
@@ -158,7 +158,8 @@ fn concurrent_writers_keep_each_others_saves() {
 
 #[test]
 fn a_re_pointed_connection_loses_its_sign_in() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     stores
         .save_connection(&obj(
             json!({"kind": "remote", "label": "GW", "url": "https://gw.example", "authMode": "oauth"}),
@@ -180,7 +181,8 @@ fn a_re_pointed_connection_loses_its_sign_in() {
 
 #[test]
 fn preferences_merge_per_key_and_seeds_never_overwrite() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     let first = stores.write_prefs(&[("hermes.desktop.theme".into(), Some("dark".into()))], false).expect("write");
     assert_eq!(first.generation.len(), 16);
     let seeded = stores
@@ -202,7 +204,8 @@ fn preferences_merge_per_key_and_seeds_never_overwrite() {
 
 #[test]
 fn a_label_electron_cut_inside_an_emoji_does_not_make_the_store_corrupt() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     // Electron's uniqueLabel cuts by UTF-16 unit and can leave half a surrogate pair.
     let electron = br#"{"version": 2, "revision": 12, "importedFrom": ["/x"], "primary": "local", "launchMode": "primary",
       "lastUsed": "local", "connections": [{"id": "local", "kind": "local", "label": "This device"},
@@ -222,7 +225,8 @@ fn a_label_electron_cut_inside_an_emoji_does_not_make_the_store_corrupt() {
 
 #[test]
 fn a_non_ascii_ssh_host_reads_and_saves() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     std::fs::write(
         stores.registry_path(),
         serde_json::to_vec(&json!({"connections": [{"id": "z", "kind": "ssh", "label": "Z", "host": "zoë.local"}]}))
@@ -241,7 +245,8 @@ fn registry_host(stores: &Stores, id: &str) -> String {
 
 #[test]
 fn an_unreadable_store_refuses_the_write() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     std::fs::create_dir(stores.registry_path()).expect("a directory where the file should be");
     assert!(matches!(stores.read_registry(), Err(StoreError::Busy(_))));
     assert!(matches!(stores.set_launch_mode("last-used"), Err(StoreError::Busy(_))));
@@ -250,7 +255,8 @@ fn an_unreadable_store_refuses_the_write() {
 
 #[test]
 fn a_store_a_newer_hermes_wrote_is_read_but_not_rewritten() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     let newer = json!({"version": 3, "revision": 2, "primary": "local", "connections": [{"id": "local", "kind": "local",
         "label": "Here", "newField": true}], "newTopLevel": 1});
     std::fs::write(stores.registry_path(), serde_json::to_vec(&newer).expect("json")).expect("seed");
@@ -261,17 +267,18 @@ fn a_store_a_newer_hermes_wrote_is_read_but_not_rewritten() {
 
 #[test]
 fn a_profile_path_with_dot_dot_names_the_same_root_as_python() {
-    let root = temp_root();
+    let tmp = temp_root();
+    let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join("profiles").join("x")).expect("x");
     std::fs::create_dir_all(root.join("profiles").join("y")).expect("y");
     let via_dots = Stores::for_hermes_home(&root.join("profiles").join("x").join("..").join("y"));
     assert_eq!(via_dots.root(), std::fs::canonicalize(&root).expect("root"));
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn sign_out_forgets_the_set_and_a_busy_cleanup_is_caught_up_later() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     for (label, url) in [("A", "https://a.example"), ("B", "https://b.example")] {
         stores
             .save_connection(&obj(json!({"kind": "remote", "label": label, "url": url, "authMode": "oauth"})))
@@ -295,7 +302,8 @@ fn sign_out_forgets_the_set_and_a_busy_cleanup_is_caught_up_later() {
 
 #[test]
 fn secrets_never_reach_debug_output() {
-    let stores = Stores::at(temp_root());
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
     stores
         .save_connection(&obj(json!({"kind": "remote", "label": "S", "url": "http://s:1", "token": "t0p-secret-token",
             "headers": {"CF-Access-Client-Secret": "hdr-secret"}})))

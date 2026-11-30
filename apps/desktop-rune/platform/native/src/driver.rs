@@ -5,17 +5,22 @@
 //! subscriber an app installs must keep that target below `trace` (the contract: "a client must
 //! not log them", `gateway-ssh-clients.md`).
 
-use crate::attach::{ATTACH_TIMEOUT, HermesCommand, attach_within};
+use crate::attach::{ATTACH_TIMEOUT, Attach, AttachError, HermesCommand, attach_within};
+use crate::clock::Clock;
+use crate::resolve::{LocalFacts, resolve_hermes};
 use crate::tickets::TicketServer;
+use crate::update_gate::{HostFacts, read_marker, update_hold};
 use futures_util::{SinkExt, StreamExt};
+use hermes_gateway::update_marker::MarkerFile;
 use hermes_platform::{
     ConnId, DiscoverFailure, Effect, Input, Millis, OpId, Sensitive, TicketPurpose, TicketScope, TimerId,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -27,6 +32,70 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long to wait for the peer's Close after sending ours.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
+/// Timers sleep in slices of at most this, checking the suspend-aware clock between them:
+/// tokio's own clock stops while the machine sleeps, so a timer due during a nap fires within
+/// this much of waking instead of the nap's length later.
+const TIMER_SLICE: Duration = Duration::from_secs(1);
+/// `hermes gateway restart` drains in-flight turns before the owner exits; the client is bounded
+/// so a wedged drain cannot hang discovery (`GATEWAY_RESTART_CLIENT_TIMEOUT_MS`).
+const RESTART_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often to re-attach while a stale owner's restart runs (`STALE_RESTART_POLL_MS`).
+const STALE_RESTART_POLL: Duration = Duration::from_secs(1);
+
+/// How long a CLI `update_paused` answer is believed before the CLI is asked again (Electron
+/// re-asks its checkout helper every `HELD_REPROBE_MS`); the marker file is still read on every
+/// look.
+const FENCE_REPROBE_MS: u64 = 5_000;
+
+/// Where the `hermes` for [`Effect::Discover`] comes from.
+#[derive(Clone)]
+enum Source {
+    /// Exactly this command.
+    Fixed(HermesCommand),
+    /// [`resolve_hermes`] with the template's home and environment.
+    Resolve { template: HermesCommand, facts: LocalFacts },
+}
+
+/// Everything discoveries share.
+struct Local {
+    source: Source,
+    /// The root Hermes home whose update marker gates discovery.
+    update_root: Option<PathBuf>,
+    /// The last good resolution: reused until running it fails (Electron memoizes the launcher
+    /// probe too: it can take seconds and runs the passive update check).
+    resolved: SyncMutex<Option<HermesCommand>>,
+    /// Process facts for the gate, remembered for one wait.
+    host: HostFacts,
+    /// Until when the CLI's `update_paused` answer stands.
+    fenced_until: SyncMutex<Option<Millis>>,
+    /// Stale-owner restarts by (owner profile, gateway code, client code): `false` while the
+    /// restart client runs, `true` once it exited.
+    restarts: SyncMutex<HashMap<String, watch::Receiver<bool>>>,
+    clock: Clock,
+}
+
+impl Local {
+    fn new(source: Source, clock: Clock) -> Local {
+        let home = match &source {
+            Source::Fixed(cmd) => cmd.home.clone(),
+            Source::Resolve { template, .. } => template.home.clone(),
+        };
+        Local {
+            update_root: home.map(|h| crate::store::Stores::for_hermes_home(&h).root().to_path_buf()),
+            source,
+            resolved: SyncMutex::default(),
+            host: HostFacts::default(),
+            fenced_until: SyncMutex::default(),
+            restarts: SyncMutex::default(),
+            clock,
+        }
+    }
+}
+
+/// A mutex nothing panics under; recover the data if something ever did.
+fn lock<T>(m: &SyncMutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 enum Outgoing {
     Text(String),
@@ -36,14 +105,14 @@ enum Outgoing {
 /// Runs inside a tokio runtime. Effects go in through [`Driver::execute`]; inputs come out on the
 /// channel given to [`Driver::new`].
 pub struct Driver {
-    started: Instant,
+    clock: Clock,
     inputs: mpsc::UnboundedSender<Input>,
     sockets: HashMap<ConnId, mpsc::UnboundedSender<Outgoing>>,
     timers: HashMap<TimerId, AbortHandle>,
     /// The ticket channel of the instance last discovered (or given with [`Driver::with_tickets`]).
     tickets: Arc<Mutex<Option<TicketServer>>>,
-    /// How to run `hermes` for [`Effect::Discover`].
-    discovery: Option<HermesCommand>,
+    /// How [`Effect::Discover`] runs `hermes`.
+    local: Option<Arc<Local>>,
     /// The newest [`Effect::Discover`]; only its ticket channel may be installed, so a slow,
     /// older discovery cannot replace the channel of a newer one.
     newest_discover: Arc<AtomicU64>,
@@ -52,12 +121,12 @@ pub struct Driver {
 impl Driver {
     pub fn new(inputs: mpsc::UnboundedSender<Input>) -> Driver {
         Driver {
-            started: Instant::now(),
+            clock: Clock::new(),
             inputs,
             sockets: HashMap::new(),
             timers: HashMap::new(),
             tickets: Arc::new(Mutex::new(None)),
-            discovery: None,
+            local: None,
             newest_discover: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -68,15 +137,31 @@ impl Driver {
         self
     }
 
-    /// Answer [`Effect::Discover`] by running this `hermes` (`attach`, then `tickets --serve`).
-    pub fn with_discovery(mut self, hermes: HermesCommand) -> Driver {
-        self.discovery = Some(hermes);
+    /// Answer [`Effect::Discover`] by running exactly this `hermes` (`attach`, then
+    /// `tickets --serve`). Without a home it gets the machine's ([`crate::resolve_hermes_home`]):
+    /// the gate and the CLI must agree on it, and Electron always passes `HERMES_HOME`.
+    pub fn with_discovery(mut self, mut hermes: HermesCommand) -> Driver {
+        if hermes.home.is_none() {
+            hermes.home = crate::home::resolve_hermes_home();
+        }
+        self.local = Some(Arc::new(Local::new(Source::Fixed(hermes), self.clock)));
         self
     }
 
-    /// Milliseconds since the driver started (see the crate docs on suspend).
+    /// Answer [`Effect::Discover`] with the `hermes` [`resolve_hermes`] finds (an install made
+    /// while the app waits is picked up), run with `template`'s environment and home (the
+    /// resolved home, `facts.hermes_home`, when it has none). Its program is ignored.
+    pub fn with_local(mut self, mut template: HermesCommand, facts: LocalFacts) -> Driver {
+        if template.home.is_none() {
+            template.home = Some(facts.hermes_home.clone());
+        }
+        self.local = Some(Arc::new(Local::new(Source::Resolve { template, facts }, self.clock)));
+        self
+    }
+
+    /// Milliseconds since the driver started, counting time the machine slept ([`Clock`]).
     pub fn now(&self) -> Millis {
-        Millis(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX))
+        self.clock.now()
     }
 
     pub fn execute(&mut self, effect: Effect) {
@@ -101,10 +186,16 @@ impl Driver {
                 if let Some(old) = self.timers.remove(&timer) {
                     old.abort();
                 }
-                let delay = Duration::from_millis(at.since(self.now()));
                 let inputs = self.inputs.clone();
+                let clock = self.clock;
                 let task = tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
+                    loop {
+                        let left = at.since(clock.now());
+                        if left == 0 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(left).min(TIMER_SLICE)).await;
+                    }
                     let _ = inputs.send(Input::TimerFired { timer });
                 });
                 self.timers.insert(timer, task.abort_handle());
@@ -147,7 +238,7 @@ impl Driver {
 
     fn discover(&mut self, op: OpId, start: bool) {
         let inputs = self.inputs.clone();
-        let Some(hermes) = self.discovery.clone() else {
+        let Some(local) = self.local.clone() else {
             let reason = "no discovery configured (Driver::with_discovery)".to_owned();
             let _ = inputs.send(Input::DiscoverFailed { op, reason, failure: DiscoverFailure::Permanent });
             return;
@@ -156,7 +247,8 @@ impl Driver {
         let slot = self.tickets.clone();
         let newest = self.newest_discover.clone();
         tokio::spawn(async move {
-            let _ = inputs.send(discover(&hermes, start, &slot, &newest, op).await);
+            let ctx = Discover { op, start, slot: &slot, newest: &newest, local: &local };
+            let _ = inputs.send(ctx.run().await);
         });
     }
 
@@ -167,46 +259,245 @@ impl Driver {
     }
 }
 
-/// `attach`, then the ticket channel of the same instance: the current one when it still serves
-/// that instance, else a fresh `tickets --serve` (replacing the previous one).
-async fn discover(
-    hermes: &HermesCommand,
-    start: bool,
-    slot: &Mutex<Option<TicketServer>>,
-    newest: &AtomicU64,
+struct Discover<'a> {
     op: OpId,
-) -> Input {
-    let failed = |reason: String, failure| Input::DiscoverFailed { op, reason, failure };
-    let attached = match attach_within(hermes, start, ATTACH_TIMEOUT).await {
-        Ok(a) => a,
-        Err(e) => return failed(e.to_string(), discover_failure(e.is_permanent())),
-    };
-    let (Some(url), Some(endpoint)) = (attached.ws_url(), attached.endpoint.clone()) else {
-        return failed("attach returned no endpoint".into(), DiscoverFailure::Retryable);
-    };
-    let reusable = |current: &Option<TicketServer>| {
-        current.as_ref().is_some_and(|s| !s.is_poisoned() && s.endpoint.instance_id == endpoint.instance_id)
-    };
-    if reusable(&*slot.lock().await) {
-        return Input::Discovered { op, url, instance_id: endpoint.instance_id };
+    start: bool,
+    slot: &'a Mutex<Option<TicketServer>>,
+    newest: &'a AtomicU64,
+    local: &'a Arc<Local>,
+}
+
+/// The wait text while the CLI's own fence holds (the boot screen's wording in `electron/main.ts`).
+const UPDATE_FINISHING: &str = "An update is finishing; Hermes will start automatically when it completes.";
+
+impl Discover<'_> {
+    fn failed(&self, reason: String, failure: DiscoverFailure) -> Input {
+        Input::DiscoverFailed { op: self.op, reason, failure }
     }
-    let server = match TicketServer::start(hermes).await {
-        Ok(server) => server,
-        Err(e) => return failed(format!("tickets --serve: {e}"), discover_failure(e.code == "unsupported")),
+
+    /// `Some` (the text to show) while an update owns the install. A look that finds none ends
+    /// the wait, and with it the remembered process facts.
+    async fn update_hold(&self) -> Option<String> {
+        let local = self.local.clone();
+        tokio::task::spawn_blocking(move || {
+            let root = local.update_root.as_deref()?;
+            let hold = update_hold(root, &local.host).map(|h| h.message());
+            if hold.is_none() {
+                local.host.end_wait();
+            }
+            hold
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Whether the marker file exists at all (dead or alive).
+    async fn marker_exists(&self) -> bool {
+        let Some(root) = self.local.update_root.clone() else { return false };
+        tokio::task::spawn_blocking(move || read_marker(&root) != MarkerFile::Absent).await.unwrap_or(false)
+    }
+
+    fn attach_failed(&self, e: &AttachError) -> Input {
+        if e.is_update_paused() {
+            *lock(&self.local.fenced_until) = Some(self.local.clock.now().plus(FENCE_REPROBE_MS));
+            return self.failed(UPDATE_FINISHING.to_owned(), DiscoverFailure::UpdateInProgress);
+        }
+        self.failed(e.to_string(), discover_failure(e.is_permanent()))
+    }
+
+    /// The command to run, and whether it came from the memo.
+    async fn hermes(&self) -> Result<(HermesCommand, bool), Input> {
+        let (template, facts) = match &self.local.source {
+            Source::Fixed(cmd) => return Ok((cmd.clone(), false)),
+            Source::Resolve { template, facts } => (template, facts),
+        };
+        if let Some(cmd) = lock(&self.local.resolved).clone() {
+            return Ok((cmd, true));
+        }
+        match resolve_hermes(template, facts).await {
+            Ok(resolved) => {
+                *lock(&self.local.resolved) = Some(resolved.command.clone());
+                Ok((resolved.command, false))
+            }
+            // A killed update's surviving child may still be rewriting the checkout while its
+            // marker is dead: a failed probe then says nothing about the install. Look again.
+            Err(e) if self.marker_exists().await => {
+                Err(self.failed(format!("{e} (an update marker is present)"), DiscoverFailure::Retryable))
+            }
+            Err(e) => Err(self.failed(e.to_string(), DiscoverFailure::Permanent)),
+        }
+    }
+
+    /// The update gate, `hermes` resolution, `attach` (restarting a stale owner once), then the
+    /// ticket channel of the same instance: the current one when it still serves that instance,
+    /// else a fresh `tickets --serve` (replacing the previous one).
+    async fn run(&self) -> Input {
+        // While an update owns the install, not even the CLI runs: the checkout under it is
+        // being replaced (`waitForUpdateToFinish` parks before resolving anything).
+        if let Some(reason) = self.update_hold().await {
+            return self.failed(reason, DiscoverFailure::UpdateInProgress);
+        }
+        if lock(&self.local.fenced_until).is_some_and(|until| self.local.clock.now() < until) {
+            return self.failed(UPDATE_FINISHING.to_owned(), DiscoverFailure::UpdateInProgress);
+        }
+        let (hermes, memoized) = match self.hermes().await {
+            Ok(found) => found,
+            Err(input) => return input,
+        };
+        let attached = match attach_within(&hermes, self.start, ATTACH_TIMEOUT).await {
+            Ok(a) => a,
+            // The remembered `hermes` no longer runs (uninstalled, moved): resolve afresh next time.
+            Err(e @ (AttachError::CannotRun(_) | AttachError::NoJson { .. })) if memoized => {
+                *lock(&self.local.resolved) = None;
+                return self.failed(e.to_string(), DiscoverFailure::Retryable);
+            }
+            Err(e) => return self.attach_failed(&e),
+        };
+        *lock(&self.local.fenced_until) = None;
+        let attached = match self.settle_stale(&hermes, attached).await {
+            Ok(a) => a,
+            Err(input) => return input,
+        };
+        self.open_tickets(&hermes, attached).await
+    }
+
+    /// A ready owner running other code than this CLI (it outlived `hermes update`) is restarted
+    /// once before attaching: attaching would pin it, and it answers model calls 503 "Restart
+    /// required" (`ensureLocalGateway` + `createStaleGatewayRestarter`). One restart per (owner
+    /// profile, gateway code, client code) per driver: concurrent discoveries share it, and an
+    /// owner a restart cannot move (a service pinned to another checkout) is then attached as is.
+    async fn settle_stale(&self, hermes: &HermesCommand, attached: Attach) -> Result<Attach, Input> {
+        let (Some((gateway, client)), Some(endpoint)) = (attached.stale_code(), attached.endpoint.clone()) else {
+            return Ok(attached);
+        };
+        if attached.state != "ready" {
+            return Ok(attached);
+        }
+        let profile = endpoint.owner_profile();
+        let key = format!("{profile}\n{gateway}\n{client}").to_lowercase();
+        let pending = lock(&self.local.restarts).get(&key).cloned();
+        let done = match pending {
+            Some(done) if !*done.borrow() => done,
+            // Restarted once already and still stale: attach as is.
+            Some(_) => return Ok(attached),
+            None => {
+                if let Some(reason) = self.update_hold().await {
+                    return Err(self.failed(reason, DiscoverFailure::UpdateInProgress));
+                }
+                let mut restarts = lock(&self.local.restarts);
+                match restarts.get(&key) {
+                    // Another discovery got there between the two looks: join it.
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let (tx, rx) = watch::channel(false);
+                        restarts.insert(key, rx.clone());
+                        let hermes = hermes.clone();
+                        tokio::spawn(async move {
+                            restart_owner(&hermes, &profile).await;
+                            let _ = tx.send(true);
+                        });
+                        rx
+                    }
+                }
+            }
+        };
+        self.reattach_during_restart(hermes, done, &endpoint.instance_id).await
+    }
+
+    /// Re-attach while the restart runs, without waiting for it to finish: the first answer that
+    /// is no longer the stale owner wins (its restart wait, which still owns turns parked on an
+    /// approval only this client can answer; or a replacement). Once the restart client exited,
+    /// whatever answers next is final (`reensureDuringRestart`).
+    async fn reattach_during_restart(
+        &self,
+        hermes: &HermesCommand,
+        mut done: watch::Receiver<bool>,
+        stale_instance: &str,
+    ) -> Result<Attach, Input> {
+        // Also set when the restart task went away without saying so.
+        let mut finished = false;
+        loop {
+            let last = finished || *done.borrow();
+            match attach_within(hermes, self.start, ATTACH_TIMEOUT).await {
+                Ok(a) => {
+                    let replaced =
+                        a.state == "ready" && a.endpoint.as_ref().is_some_and(|e| e.instance_id != stale_instance);
+                    if last || replaced || a.is_restart_wait() {
+                        return Ok(a);
+                    }
+                }
+                // Not ready yet (the old owner is draining, the new one starting): keep looking
+                // until the restart is over. A CLI that cannot answer at all, or an update that
+                // fenced the install meanwhile, ends it now.
+                Err(e @ (AttachError::NotReady { .. } | AttachError::TimedOut { .. }))
+                    if !last && !e.is_update_paused() => {}
+                Err(e) => return Err(self.attach_failed(&e)),
+            }
+            if let Ok(Err(_)) = tokio::time::timeout(STALE_RESTART_POLL, done.changed()).await {
+                finished = true;
+            }
+        }
+    }
+
+    async fn open_tickets(&self, hermes: &HermesCommand, attached: Attach) -> Input {
+        let op = self.op;
+        let (Some(url), Some(endpoint)) = (attached.ws_url(), attached.endpoint.clone()) else {
+            return self.failed("attach returned no endpoint".into(), DiscoverFailure::Retryable);
+        };
+        let reusable = |current: &Option<TicketServer>| {
+            current.as_ref().is_some_and(|s| !s.is_poisoned() && s.endpoint.instance_id == endpoint.instance_id)
+        };
+        if reusable(&*self.slot.lock().await) {
+            return Input::Discovered { op, url, instance_id: endpoint.instance_id };
+        }
+        let server = match TicketServer::start(hermes).await {
+            Ok(server) => server,
+            Err(e) => {
+                return self.failed(format!("tickets --serve: {e}"), discover_failure(e.code == "unsupported"));
+            }
+        };
+        if server.endpoint.instance_id != endpoint.instance_id {
+            server.shutdown().await;
+            return self.failed("the gateway was replaced while attaching".into(), DiscoverFailure::Retryable);
+        }
+        let mut current = self.slot.lock().await;
+        // A newer discovery owns the slot now; the core ignores this op's answer anyway.
+        if self.newest.load(Ordering::SeqCst) != op.0 || reusable(&current) {
+            drop(current);
+            server.shutdown().await;
+        } else if let Some(previous) = current.replace(server) {
+            tokio::spawn(previous.shutdown());
+        }
+        Input::Discovered { op, url, instance_id: endpoint.instance_id }
+    }
+}
+
+/// `hermes --profile P gateway restart --detach` (without a service, the CLI would otherwise run
+/// the replacement as this bounded client, a child its timeout kills). A runtime older than
+/// `--detach` rejects the flag (exit 2): it gets the plain restart, which still works wherever a
+/// service owns the gateway (`runGatewayOwnerRestart`). The outcome is not judged here: the
+/// re-attach reports what answers.
+async fn restart_owner(hermes: &HermesCommand, profile: &str) {
+    let run = |detach: bool| {
+        let mut args = vec!["--profile", profile, "gateway", "restart"];
+        if detach {
+            args.push("--detach");
+        }
+        let mut cmd = hermes.command(args);
+        async move { tokio::time::timeout(RESTART_TIMEOUT, cmd.output()).await.ok().and_then(Result::ok) }
     };
-    if server.endpoint.instance_id != endpoint.instance_id {
-        server.shutdown().await;
-        return failed("the gateway was replaced while attaching".into(), DiscoverFailure::Retryable);
+    if let Some(out) = run(true).await
+        && out.status.code() == Some(2)
+        && rejects_detach(&String::from_utf8_lossy(&out.stderr))
+    {
+        let _ = run(false).await;
     }
-    let mut current = slot.lock().await;
-    // A newer discovery owns the slot now; the core ignores this op's answer anyway.
-    if newest.load(Ordering::SeqCst) != op.0 || reusable(&current) {
-        drop(current);
-        server.shutdown().await;
-    } else if let Some(previous) = current.replace(server) {
-        tokio::spawn(previous.shutdown());
-    }
-    Input::Discovered { op, url, instance_id: endpoint.instance_id }
+}
+
+/// argparse's refusal of `--detach` (`unrecognized arguments: ... --detach`).
+fn rejects_detach(stderr: &str) -> bool {
+    stderr.lines().any(|l| l.split_once("unrecognized arguments:").is_some_and(|(_, rest)| rest.contains("--detach")))
 }
 
 const fn discover_failure(permanent: bool) -> DiscoverFailure {

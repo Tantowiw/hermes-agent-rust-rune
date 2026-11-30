@@ -401,6 +401,85 @@ fn a_permanent_discovery_failure_stops_retrying_and_start_tries_again() {
     assert!(matches!(&out.effects[..], [Effect::Discover { .. }]));
 }
 
+/// The poll timer armed for the current `WaitingForUpdate` status.
+fn update_timer(h: &Harness) -> (TimerId, Millis) {
+    assert!(matches!(h.gw.status(), Status::WaitingForUpdate { .. }), "{:?}", h.gw.status());
+    h.effects
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Effect::TimerSet { timer, at } if timer.scope() == 0 => Some((*timer, *at)),
+            _ => None,
+        })
+        .expect("an update poll timer")
+}
+
+#[test]
+fn an_update_in_progress_waits_and_polls_without_backing_off() {
+    let mut h = Harness::new();
+    h.start();
+    for round in 0..5 {
+        let (op, _) = h.discover_op();
+        h.drain_effects();
+        let reason = "An update is running (process 6080)".to_owned();
+        h.feed(Input::DiscoverFailed { op, reason: reason.clone(), failure: DiscoverFailure::UpdateInProgress });
+        assert_eq!(*h.gw.status(), Status::WaitingForUpdate { reason }, "round {round}");
+        let (timer, at) = update_timer(&h);
+        assert_eq!(at, Millis(h.now + 1_000), "polls every second, round {round}");
+        h.now = at.0;
+        h.drain_effects();
+        h.feed(Input::TimerFired { timer });
+    }
+    // The status stayed on the wait the whole time: no Discovering between looks.
+    let statuses = h.statuses();
+    assert!(!statuses.iter().skip(2).any(|s| *s == Status::Discovering), "{statuses:?}");
+    // The update finished: the next failure backs off from the first step, not the sixth.
+    let (op, _) = h.discover_op();
+    h.drain_effects();
+    h.feed(Input::DiscoverFailed { op, reason: "starting".into(), failure: DiscoverFailure::Retryable });
+    assert!(matches!(h.gw.status(), Status::Reconnecting { attempt: 1, .. }), "{:?}", h.gw.status());
+    assert_eq!(h.backoff_timer().1, Millis(h.now + 500));
+}
+
+#[test]
+fn waiting_for_an_update_does_not_use_up_the_start_budget() {
+    let mut h = Harness::new();
+    h.start();
+    for _ in 0..10 {
+        let (op, start) = h.discover_op();
+        assert!(start, "every look may still start a gateway once the update ends");
+        h.drain_effects();
+        h.feed(Input::DiscoverFailed { op, reason: "update".into(), failure: DiscoverFailure::UpdateInProgress });
+        let (timer, at) = update_timer(&h);
+        h.now = at.0;
+        h.drain_effects();
+        h.feed(Input::TimerFired { timer });
+    }
+}
+
+#[test]
+fn start_and_stop_while_waiting_for_an_update() {
+    let mut h = Harness::new();
+    h.start();
+    let (op, _) = h.discover_op();
+    h.drain_effects();
+    h.feed(Input::DiscoverFailed { op, reason: "update".into(), failure: DiscoverFailure::UpdateInProgress });
+    let (timer, _) = update_timer(&h);
+    h.drain_effects();
+    h.start();
+    assert!(h.effects.contains(&Effect::TimerCancel { timer }), "start looks again now");
+    let (op, _) = h.discover_op();
+    h.drain_effects();
+    h.feed(Input::DiscoverFailed { op, reason: "update".into(), failure: DiscoverFailure::UpdateInProgress });
+    let (timer, _) = update_timer(&h);
+    let out = h.gw.stop(Millis(h.now));
+    assert!(out.effects.contains(&Effect::TimerCancel { timer }));
+    assert_eq!(*h.gw.status(), Status::Idle);
+    // A poll that fires after the stop is ignored.
+    let out = h.gw.handle(Millis(h.now + 1_000), Input::TimerFired { timer });
+    assert!(out.effects.is_empty());
+}
+
 #[test]
 fn a_host_that_cannot_mint_the_socket_ticket_fails_instead_of_looping() {
     let mut h = Harness::new();

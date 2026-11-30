@@ -1,6 +1,8 @@
 //! `TicketServer` against a fake `hermes` CLI (a Python script), on Unix.
 #![cfg(unix)]
 
+mod common;
+
 use hermes_native::{HermesCommand, TicketServer};
 use hermes_platform::TicketPurpose;
 use std::ffi::OsString;
@@ -37,9 +39,7 @@ for line in sys.stdin:
 fn fake_program() -> &'static PathBuf {
     static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
     PROGRAM.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("hermes-native-fake-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = common::process_dir("hermes-native-fake");
         let script = dir.join("fake.py");
         std::fs::write(&script, FAKE).expect("write script");
         let wrapper = dir.join("hermes");
@@ -55,6 +55,7 @@ fn fake_program() -> &'static PathBuf {
 fn fake(mode: &str) -> HermesCommand {
     HermesCommand {
         program: fake_program().clone(),
+        prefix: Vec::new(),
         home: None,
         env: vec![
             (OsString::from("FAKE_MODE"), OsString::from(mode)),

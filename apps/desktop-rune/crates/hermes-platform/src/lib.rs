@@ -29,9 +29,11 @@ use std::fmt;
 /// The clock must be monotonic **and keep advancing while the machine sleeps**, so that a gap
 /// after a laptop wakes up is visible (the gateway heartbeat's stall detection depends on it).
 /// `std::time::Instant` does not qualify everywhere: it stops during sleep on macOS
-/// (`CLOCK_UPTIME_RAW`) and Linux (`CLOCK_MONOTONIC`). Drivers use a suspend-aware source such as
-/// `CLOCK_MONOTONIC_RAW`/`mach_continuous_time` on Apple platforms, `CLOCK_BOOTTIME` on Linux and
-/// Android, `QueryInterruptTime` on Windows, and `performance.now()` in browsers.
+/// (`CLOCK_UPTIME_RAW`) and Linux (`CLOCK_MONOTONIC`). Drivers use a suspend-aware source:
+/// Darwin's `CLOCK_MONOTONIC` on Apple platforms (unlike Linux's, it counts sleep),
+/// `CLOCK_BOOTTIME` on Linux and Android, `QueryPerformanceCounter` (what `Instant` is there) or
+/// `QueryInterruptTime` on Windows, and `performance.now()` in browsers. The native driver's is
+/// `hermes_native::Clock`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Millis(pub u64);
 
@@ -176,6 +178,10 @@ pub enum DiscoverFailure {
     /// Retrying will not help until something changes (no `hermes` CLI, an install too old for
     /// the protocol, a conflicting supervisor): tell the user.
     Permanent,
+    /// An update owns the Hermes install (`.hermes-update-in-progress`, or the CLI's own
+    /// `update_paused` fence): nothing may start or restart a local gateway until it finishes.
+    /// Look again soon, without backing off; the reason is the text to show while waiting.
+    UpdateInProgress,
 }
 
 /// Something that happened, reported by the driver.

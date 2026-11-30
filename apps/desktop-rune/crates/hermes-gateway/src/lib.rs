@@ -13,6 +13,10 @@
 //!   Discovery may start a gateway at most 3 times a minute (the TS client's bounded recover);
 //!   otherwise it only looks for one. A permanent discovery failure (no CLI, an install too old,
 //!   an incompatible gateway) stops and says so in [`Status::Failed`].
+//! - **Update gate**: while an update owns the install ([`update_marker`]), the driver answers
+//!   discovery with [`DiscoverFailure::UpdateInProgress`]: [`Status::WaitingForUpdate`] shows
+//!   why, discovery looks again every second without backing off, and those looks do not use up
+//!   the gateway-start budget.
 //! - **Replay**: sessions the caller [watches](Gateway::watch) have a cursor (last `seq` and
 //!   `replay_epoch`). After a reconnect the gateway parks their live frames, asks
 //!   `session.events.since` for what was missed, delivers it with `replayed: true`, releases the
@@ -34,6 +38,8 @@ use hermes_wire::EventFrame;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 
+pub mod update_marker;
+
 /// Tunables.
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
@@ -51,6 +57,8 @@ pub struct GatewayConfig {
     /// At most this many discoveries per [`GatewayConfig::start_window_ms`] may start a gateway.
     pub max_starts: usize,
     pub start_window_ms: u64,
+    /// How often to look again while an update owns the install.
+    pub update_poll_ms: u64,
 }
 
 impl GatewayConfig {
@@ -65,6 +73,7 @@ impl GatewayConfig {
             start_gateway: true,
             max_starts: 3,
             start_window_ms: 60_000,
+            update_poll_ms: update_marker::UPDATE_WAIT_POLL_MS,
         }
     }
 }
@@ -84,6 +93,9 @@ pub enum Status {
     Ready,
     /// Lost; trying again at `retry_at` (attempt 1, 2, ...). [`Gateway::start`] retries now.
     Reconnecting { attempt: u32, retry_at: Millis, last_error: String },
+    /// An update owns the Hermes install: nothing is started until it finishes, and discovery
+    /// looks again every [`GatewayConfig::update_poll_ms`]. `reason` is the text to show.
+    WaitingForUpdate { reason: String },
     /// Gave up: retrying cannot help until something changes (see the reason).
     Failed { reason: String },
 }
@@ -196,11 +208,30 @@ enum Purpose {
 #[derive(Debug)]
 enum Phase {
     Idle,
-    Discovering { op: OpId },
-    Minting { op: OpId, url: String },
-    Connecting { channel: Box<Channel>, ready_timer: TimerId },
-    Ready { channel: Box<Channel>, since: Millis },
-    Backoff { timer: TimerId },
+    /// `start`: this discovery used one of the gateway-start budget's slots.
+    Discovering {
+        op: OpId,
+        start: bool,
+    },
+    Minting {
+        op: OpId,
+        url: String,
+    },
+    Connecting {
+        channel: Box<Channel>,
+        ready_timer: TimerId,
+    },
+    Ready {
+        channel: Box<Channel>,
+        since: Millis,
+    },
+    Backoff {
+        timer: TimerId,
+    },
+    /// An update owns the install; look again when the timer fires.
+    UpdateWait {
+        timer: TimerId,
+    },
     Failed,
 }
 
@@ -260,7 +291,7 @@ impl Gateway {
                 self.attempt = 0;
                 self.discover(now, &mut out);
             }
-            Phase::Backoff { timer } => {
+            Phase::Backoff { timer } | Phase::UpdateWait { timer } => {
                 out.effects.push(Effect::TimerCancel { timer: *timer });
                 self.discover(now, &mut out);
             }
@@ -282,7 +313,9 @@ impl Gateway {
                 let closed = channel.close("client stopped");
                 self.channel_output(now, closed, &mut out);
             }
-            Phase::Backoff { timer } => out.effects.push(Effect::TimerCancel { timer }),
+            Phase::Backoff { timer } | Phase::UpdateWait { timer } => {
+                out.effects.push(Effect::TimerCancel { timer });
+            }
             _ => {}
         }
         self.phase = Phase::Idle;
@@ -370,7 +403,7 @@ impl Gateway {
         let mut out = Output::default();
         match input {
             Input::Discovered { op, url, .. } => {
-                if matches!(self.phase, Phase::Discovering { op: o } if o == op) {
+                if matches!(self.phase, Phase::Discovering { op: o, .. } if o == op) {
                     let op = self.op();
                     out.effects.push(Effect::MintTicket {
                         op,
@@ -381,10 +414,13 @@ impl Gateway {
                 }
             }
             Input::DiscoverFailed { op, reason, failure } => {
-                if matches!(self.phase, Phase::Discovering { op: o } if o == op) {
+                if let Phase::Discovering { op: o, start } = self.phase
+                    && o == op
+                {
                     match failure {
                         DiscoverFailure::Permanent => self.fail(reason, &mut out),
                         DiscoverFailure::Retryable => self.back_off(now, reason, &mut out),
+                        DiscoverFailure::UpdateInProgress => self.wait_for_update(now, start, reason, &mut out),
                     }
                 }
             }
@@ -411,12 +447,14 @@ impl Gateway {
             Input::TimerFired { timer } => {
                 enum Fired {
                     Backoff,
+                    UpdatePoll,
                     ReadyDeadline,
                     Channel,
                     Stale,
                 }
                 let fired = match &self.phase {
                     Phase::Backoff { timer: t } if *t == timer => Fired::Backoff,
+                    Phase::UpdateWait { timer: t } if *t == timer => Fired::UpdatePoll,
                     Phase::Connecting { ready_timer, .. } if *ready_timer == timer => Fired::ReadyDeadline,
                     Phase::Connecting { channel, .. } | Phase::Ready { channel, .. }
                         if timer.scope() == channel.conn().0 =>
@@ -427,6 +465,8 @@ impl Gateway {
                 };
                 match fired {
                     Fired::Backoff => self.discover(now, &mut out),
+                    // Each look keeps showing the wait, so the UI does not flicker once a second.
+                    Fired::UpdatePoll => self.look(now, &mut out),
                     Fired::ReadyDeadline => {
                         let secs = self.config.ready_timeout_ms / 1000;
                         if let Phase::Connecting { channel, .. } = &mut self.phase {
@@ -481,6 +521,12 @@ impl Gateway {
     }
 
     fn discover(&mut self, now: Millis, out: &mut Output) {
+        self.look(now, out);
+        self.set_status(Status::Discovering, out);
+    }
+
+    /// Issue a discovery without changing the status.
+    fn look(&mut self, now: Millis, out: &mut Output) {
         // Bounded recover: only a few discoveries a minute may start a gateway.
         while self.starts.front().is_some_and(|t| now.since(*t) >= self.config.start_window_ms) {
             self.starts.pop_front();
@@ -491,8 +537,7 @@ impl Gateway {
         }
         let op = self.op();
         out.effects.push(Effect::Discover { op, start });
-        self.phase = Phase::Discovering { op };
-        self.set_status(Status::Discovering, out);
+        self.phase = Phase::Discovering { op, start };
     }
 
     fn dial(&mut self, now: Millis, url: String, ticket: Sensitive<String>, out: &mut Output) {
@@ -509,6 +554,18 @@ impl Gateway {
         let channel = Box::new(Channel::new(conn, self.config.channel.clone()));
         self.phase = Phase::Connecting { channel, ready_timer };
         self.set_status(Status::Connecting, out);
+    }
+
+    /// An update owns the install. Waiting is not a failed attempt: the backoff stays where it
+    /// was, and a discovery that could have started a gateway gives its start back.
+    fn wait_for_update(&mut self, now: Millis, started: bool, reason: String, out: &mut Output) {
+        if started {
+            self.starts.pop_back();
+        }
+        let timer = self.timer();
+        out.effects.push(Effect::TimerSet { timer, at: now.plus(self.config.update_poll_ms) });
+        self.phase = Phase::UpdateWait { timer };
+        self.set_status(Status::WaitingForUpdate { reason }, out);
     }
 
     fn back_off(&mut self, now: Millis, reason: String, out: &mut Output) {

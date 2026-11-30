@@ -13,9 +13,12 @@ use tokio::process::Command;
 pub const ATTACH_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// How to run the `hermes` CLI: which binary, and which `HERMES_HOME` (profile) it acts on.
+/// [`crate::resolve_hermes`] finds the program the way Electron does.
 #[derive(Clone, Debug)]
 pub struct HermesCommand {
     pub program: PathBuf,
+    /// Arguments before the CLI's own (`-m hermes_cli.main` when the program is a Python).
+    pub prefix: Vec<OsString>,
     /// `None` uses the CLI's own default (`~/.hermes`).
     pub home: Option<PathBuf>,
     /// Extra environment, e.g. `HERMES_GATEWAY_LOCK_DIR` to keep a test gateway off the user's
@@ -27,6 +30,11 @@ pub struct HermesCommand {
 }
 
 impl HermesCommand {
+    /// `program` with the CLI's defaults: no prefix, the user's `HERMES_HOME`, this environment.
+    pub fn new(program: impl Into<PathBuf>) -> HermesCommand {
+        HermesCommand { program: program.into(), prefix: Vec::new(), home: None, env: Vec::new(), clear_env: false }
+    }
+
     /// A tokio command for `hermes <args>`: stdin closed, `HERMES_HOME` set when given, and the
     /// variables that must not leak into a daemon removed (as `electron/backend-env.ts` does).
     pub fn command<I, S>(&self, args: I) -> Command
@@ -35,6 +43,7 @@ impl HermesCommand {
         S: Into<OsString>,
     {
         let mut cmd = Command::new(&self.program);
+        cmd.args(&self.prefix);
         cmd.args(args.into_iter().map(Into::into));
         if self.clear_env {
             cmd.env_clear();
@@ -51,6 +60,10 @@ impl HermesCommand {
         }
         cmd.stdin(Stdio::null());
         cmd.kill_on_drop(true);
+        // A GUI app would otherwise flash a console for every probe and keep one open for
+        // `tickets --serve` (`windowsHide: true` in Electron).
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd
     }
 }
@@ -70,6 +83,24 @@ pub struct Endpoint {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub code_sha: Option<String>,
+    /// The home whose control socket answers for this endpoint: the profile's own, or the
+    /// default multiplexer's root when that serves the profile.
+    #[serde(default)]
+    pub control_home: Option<String>,
+}
+
+impl Endpoint {
+    /// The profile whose `hermes --profile P gateway restart` replaces the process behind this
+    /// endpoint (`gatewayOwnerProfile`): `default` for the multiplexer root or a profile it
+    /// serves, else the profile's own name.
+    pub fn owner_profile(&self) -> String {
+        let home = self.control_home.as_deref().filter(|h| !h.is_empty()).or(self.profile_id.as_deref()).unwrap_or("");
+        let home = std::path::Path::new(home);
+        match (home.parent().and_then(|p| p.file_name()), home.file_name()) {
+            (Some(parent), Some(name)) if parent == "profiles" => name.to_string_lossy().into_owned(),
+            _ => "default".to_owned(),
+        }
+    }
 }
 
 fn sensitive_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Sensitive<String>>, D::Error> {
@@ -125,10 +156,21 @@ impl Attach {
     /// The gateway runs other code than this CLI (`code_sha` differs): Electron restarts it with
     /// `hermes gateway restart --detach` (`electron/local-gateway.ts`).
     pub fn is_stale(&self) -> bool {
-        match (self.endpoint.as_ref().and_then(|e| e.code_sha.as_deref()), self.client_code_sha.as_deref()) {
-            (Some(server), Some(client)) => server != client,
-            _ => false,
-        }
+        self.stale_code().is_some()
+    }
+
+    /// `(gateway, client)` commits when a ready owner provably runs other code than this CLI (a
+    /// gateway that outlived `hermes update` answers model calls 503 "Restart required"); `None`
+    /// when they match, ignoring case, or either side cannot name its code (`staleGatewayCode`).
+    pub fn stale_code(&self) -> Option<(String, String)> {
+        let gateway = self.endpoint.as_ref()?.code_sha.as_deref().filter(|s| !s.is_empty())?;
+        let client = self.client_code_sha.as_deref().filter(|s| !s.is_empty())?;
+        (!gateway.eq_ignore_ascii_case(client)).then(|| (gateway.to_owned(), client.to_owned()))
+    }
+
+    /// A restart's after-turn wait that still hands out its endpoint (attachable).
+    pub fn is_restart_wait(&self) -> bool {
+        self.state == "draining" && self.reason_code.as_deref() == Some("restart_wait") && self.endpoint.is_some()
     }
 }
 
@@ -179,6 +221,12 @@ pub enum AttachError {
 }
 
 impl AttachError {
+    /// An update owns the install: the CLI's fence answers `draining` / `update_paused` and
+    /// starts nothing until it finishes (`gateway_runtime._fenced_verdict`).
+    pub fn is_update_paused(&self) -> bool {
+        matches!(self, AttachError::NotReady { reason_code: Some(code), .. } if code == "update_paused")
+    }
+
     /// Whether retrying can help. A missing or too-old CLI, or an endpoint this client must not
     /// dial, stays that way until the user changes something.
     pub fn is_permanent(&self) -> bool {

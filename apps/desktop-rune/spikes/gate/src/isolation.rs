@@ -2,7 +2,7 @@
 //! a private gateway lock dir, the spikes' own `uv` cache, a stdlib mock LLM, and cleanup on every
 //! path (stop, pid kill, launchd sweep, directory removal). Nothing of the user's is written.
 
-use hermes_native::HermesCommand;
+use hermes_native::{HermesCommand, LocalFacts, resolve_hermes, user_bin_launchers};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -20,18 +20,56 @@ pub struct Isolation {
     pub root: PathBuf,
     pub hermes: HermesCommand,
     mock: Option<std::process::Child>,
+    /// No program was given: [`Isolation::resolve`] finds it.
+    resolve: bool,
 }
 
 impl Isolation {
-    /// An isolated `hermes` under `$TMPDIR/<prefix>-<pid>`; `program` is the `hermes` CLI.
-    pub fn new(prefix: &str, program: PathBuf) -> Isolation {
+    /// An isolated `hermes` under `$TMPDIR/<prefix>-<pid>`; `program` is the `hermes` CLI, or
+    /// `None` to find it the way the app does ([`Isolation::resolve`]).
+    pub fn new(prefix: &str, program: Option<PathBuf>) -> Isolation {
         let root = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
         let env = isolated_env(&root);
-        Isolation {
-            hermes: HermesCommand { program, home: Some(root.join("hermes-home")), env, clear_env: true },
-            root,
-            mock: None,
+        let resolve = program.is_none();
+        let mut hermes = HermesCommand::new(program.unwrap_or_default());
+        hermes.home = Some(root.join("hermes-home"));
+        hermes.env = env;
+        hermes.clear_env = true;
+        Isolation { hermes, root, mock: None, resolve }
+    }
+
+    /// Resolve the `hermes` to run when none was given (`resolve_hermes`, as the app does): the
+    /// install is looked up from this user's machine, every probe runs isolated. Returns how it
+    /// was found, and the facts for `Driver::with_local` (`None` when `--hermes` named it).
+    ///
+    /// A brand-new `HERMES_HOME` has no dependency environment yet, and a launcher's `--version`
+    /// refuses until a first command installs it (a real user's home has long had one). So when
+    /// nothing resolves, each published user-bin launcher runs `gateway attach --json` (no
+    /// `--start`) once in the isolated home, as a first use would, and resolution is retried.
+    pub async fn resolve(&mut self) -> Result<(String, Option<LocalFacts>), String> {
+        if !self.resolve {
+            return Ok((format!("{} (--hermes)", self.hermes.program.display()), None));
         }
+        let facts = LocalFacts::from_process(self.home());
+        let resolved = match resolve_hermes(&self.hermes, &facts).await {
+            Ok(resolved) => resolved,
+            Err(_) => {
+                for launcher in user_bin_launchers(&facts, &[]) {
+                    let mut first_use = self.hermes.clone();
+                    first_use.program = launcher;
+                    let _ = first_use
+                        .command(["gateway", "attach", "--json"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
+                }
+                resolve_hermes(&self.hermes, &facts).await.map_err(|e| e.to_string())?
+            }
+        };
+        let label = resolved.label();
+        self.hermes = resolved.command;
+        Ok((label, Some(facts)))
     }
 
     /// Start the mock LLM (`words` words, `delay` seconds apart) and write the isolated home's
@@ -60,16 +98,18 @@ impl Isolation {
     /// Stop and remove everything this isolation created (also runs on drop).
     pub fn cleanup(&mut self) {
         // 1. Ask the gateway to stop (--yes: it refuses while a session is live otherwise).
-        let stopped = std::process::Command::new(&self.hermes.program)
-            .args(["gateway", "stop", "--yes"])
-            .env_clear()
-            .envs(self.hermes.env.iter().map(|(k, v)| (k, v)))
-            .env("HERMES_HOME", self.home())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let stopped = !self.hermes.program.as_os_str().is_empty()
+            && std::process::Command::new(&self.hermes.program)
+                .args(&self.hermes.prefix)
+                .args(["gateway", "stop", "--yes"])
+                .env_clear()
+                .envs(self.hermes.env.iter().map(|(k, v)| (k, v)))
+                .env("HERMES_HOME", self.home())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
         // 2. If it is still up, kill the pid recorded in the temporary home.
         if !stopped && let Ok(text) = std::fs::read_to_string(self.home().join("gateway.pid")) {
             let pid: String = text.chars().filter(char::is_ascii_digit).collect();

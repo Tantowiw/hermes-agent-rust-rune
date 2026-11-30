@@ -24,11 +24,13 @@
 //!   public view;
 //! - [`tokens`]: OAuth token sets bound to the URL that issued them;
 //! - [`prefs`]: per-key preference merges with seed semantics;
-//! - [`doc`]: reading a store file's bytes and the document a write lands.
+//! - [`doc`]: reading a store file's bytes and the document a write lands;
+//! - [`home`]: which Hermes home (root) the stores and the local gateway belong to.
 
 pub mod address;
 pub mod connection;
 pub mod doc;
+pub mod home;
 pub mod js;
 pub mod prefs;
 pub mod registry;

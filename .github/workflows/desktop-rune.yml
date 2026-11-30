@@ -17,6 +17,7 @@ on:
       - "apps/shared/src/gateway-contract.openrpc.json"
       # Fixtures the Rust tests share with Electron and Python.
       - "tests/fixtures/gateway_connections/**"
+      - "tests/fixtures/update_marker_corpus.json"
       - "apps/desktop/src/lib/execution-authority.frames.json"
       - ".github/workflows/desktop-rune.yml"
   pull_request:
@@ -26,6 +27,7 @@ on:
       - "apps/shared/src/gateway-contract.openrpc.json"
       # Fixtures the Rust tests share with Electron and Python.
       - "tests/fixtures/gateway_connections/**"
+      - "tests/fixtures/update_marker_corpus.json"
       - "apps/desktop/src/lib/execution-authority.frames.json"
       - ".github/workflows/desktop-rune.yml"
   workflow_dispatch:

@@ -7,6 +7,7 @@
 //!
 //! ```text
 //! cargo run -p spike-gate --bin f1-gateway -- --hermes ~/.local/bin/hermes
+//! cargo run -p spike-gate --bin f1-gateway        # finds hermes like the app (resolve_hermes)
 //! ```
 
 use hermes_gateway::{CallFailure, CallId, Gateway, GatewayConfig, GatewayEvent, Output, Status};
@@ -117,8 +118,7 @@ fn ok(name: &str, detail: impl std::fmt::Display) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let program = arg("--hermes").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("hermes"));
-    let mut iso = Isolation::new("hermes-f1", program);
+    let mut iso = Isolation::new("hermes-f1", arg("--hermes").map(PathBuf::from));
     println!("F1 gateway (isolated under {})", iso.root.display());
     let outcome = tokio::select! {
         r = run(&mut iso) => r,
@@ -139,13 +139,19 @@ async fn main() {
 }
 
 async fn run(iso: &mut Isolation) -> R<()> {
+    let (found, facts) = iso.resolve().await?;
+    ok("hermes", found);
     iso.start_mock(200, 0.03).await?;
     let (tx, rx) = mpsc::unbounded_channel();
     let identity =
         ClientIdentity { kind: "desktop".into(), name: "hermes-desktop-rune".into(), version: "0.0.0-f1".into() };
     let mut r = Run {
         gw: Gateway::new(GatewayConfig::new(ChannelConfig::new(Some(identity)))),
-        driver: Driver::new(tx).with_discovery(iso.hermes.clone()),
+        // Without --hermes, discovery resolves the CLI itself each time, as the app does.
+        driver: match facts {
+            Some(facts) => Driver::new(tx).with_local(iso.hermes.clone(), facts),
+            None => Driver::new(tx).with_discovery(iso.hermes.clone()),
+        },
         rx,
         events: Vec::new(),
         conn: None,

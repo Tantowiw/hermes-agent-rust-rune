@@ -9,19 +9,28 @@
 //! - [`store::Stores`] reads and writes the machine's shared stores (saved connections, their
 //!   OAuth sign-ins, UI preferences) under the lock contract Electron and the Python server use.
 //!
+//! - [`resolve_hermes_home`] and [`resolve_hermes`] find the machine's Hermes home and the
+//!   `hermes` to run, the way Electron does; [`update_gate`] keeps discovery from starting
+//!   anything while an update owns the install.
+//! - [`Clock`] supplies `Millis` that keep counting while the machine sleeps.
+//!
 //! The same commands run unchanged over SSH for a VPS (`website/docs/developer-guide/
 //! gateway-ssh-clients.md`); only how the process is spawned differs. That comes in Fase 1.
-//!
-//! Fase 0 caveat: [`Driver::now`] uses `std::time::Instant`, which stops while macOS and Linux
-//! sleep; the suspend-aware clock `hermes_platform::Millis` asks for arrives with Fase 1.
 
 mod attach;
+mod clock;
 mod driver;
+mod home;
+mod resolve;
 pub mod store;
 mod tickets;
+pub mod update_gate;
 
 pub use attach::{ATTACH_TIMEOUT, Attach, AttachError, Endpoint, HermesCommand, attach, attach_within};
+pub use clock::Clock;
 pub use driver::{CONNECT_TIMEOUT, Driver};
+pub use home::resolve_hermes_home;
+pub use resolve::{HermesSource, LocalFacts, ResolveError, ResolvedHermes, resolve_hermes, user_bin_launchers};
 pub use tickets::{HELLO_TIMEOUT, MINT_TIMEOUT, Probe, TicketError, TicketServer};
 
 pub use hermes_platform::{Effect, Input};
