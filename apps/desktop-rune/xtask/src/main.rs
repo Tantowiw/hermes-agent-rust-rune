@@ -6,11 +6,14 @@
 //! - `check-drift`: fail when that generated file is stale.
 //! - `golden [--update] [--scene NAME]`: every scene of the app rendered headless against the PNGs
 //!   in `apps/hermes-desktop/golden/` (pinned to macOS; see `golden.rs`).
+//! - `package-macos [--out DIR]`: the signed `.app`, `.zip` and `.dmg` (see `package.rs`);
+//!   `notarize-macos FILE...` submits them to Apple's notary service and staples the dmg.
 //! - `record-fixtures [--hermes PATH]`: record real frames from an isolated gateway into
 //!   `crates/hermes-wire/tests/fixtures/recorded.json` (runs `spikes/gate`'s `f1-record`).
 
 mod contract;
 mod golden;
+mod package;
 mod portable;
 
 use std::process::ExitCode;
@@ -24,10 +27,13 @@ fn main() -> ExitCode {
         Some("check-drift") => contract::check_drift(),
         Some("record-fixtures") => record_fixtures(&args[1..]),
         Some("golden") => golden::golden(&args[1..]),
+        Some("package-macos") => package::package_macos(&args[1..]),
+        Some("notarize-macos") => package::notarize_macos(&args[1..]),
         _ => {
             eprintln!(
                 "usage: cargo xtask <check-portable [--install] [--strict] | gen-contract | check-drift | \
-                 record-fixtures [--hermes PATH] | golden [--update] [--scene NAME]>"
+                 record-fixtures [--hermes PATH] | golden [--update] [--scene NAME] | \
+                 package-macos [--out DIR] | notarize-macos FILE...>"
             );
             ExitCode::from(2)
         }

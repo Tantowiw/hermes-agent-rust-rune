@@ -35,6 +35,7 @@ pub mod edits;
 pub mod prompts;
 pub mod sessions;
 pub mod transcript;
+pub mod update;
 
 use composer::{AttachItem, BusyLoad, CompletionKind, Composer, Control, FileData, SendHow};
 use edits::{Edit, ModelCatalog, ModelConfirm, PendingEdit, Retained};
@@ -46,6 +47,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 pub use transcript::Sending;
 use transcript::{Transcript, UserEntry, merge};
+pub use update::{Update, UpdateState};
 
 /// A saved connection as the picker shows it (from the shared store; no secrets).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -304,6 +306,12 @@ pub enum Command {
     /// Try the connection again now (`Gateway::start`: after a permanent failure, or to skip a
     /// reconnect's wait).
     Reconnect,
+    /// Ask the update feed for the newest release; the answer is [`Event::UpdateChecked`].
+    CheckUpdate,
+    /// Open an update's download page; the answer is [`Event::DownloadOpened`].
+    OpenDownload {
+        url: String,
+    },
     /// Open the Hermes Webapp (its Settings) in the system browser for this connection (`None`:
     /// this computer's gateway); the answer is [`Event::SettingsOpened`].
     OpenSettings {
@@ -395,6 +403,20 @@ pub enum Event {
         session_id: String,
         id: String,
     },
+    /// The user asks whether a newer version exists.
+    CheckUpdate,
+    /// What the feed said.
+    UpdateChecked {
+        result: Result<Update, String>,
+    },
+    /// The user opens the download page of the update on offer.
+    OpenDownload,
+    /// Whether the download page opened.
+    DownloadOpened {
+        result: Result<(), String>,
+    },
+    /// The view showed the outcome: it stops showing it.
+    DismissUpdate,
     /// The user asks for the Webapp's Settings.
     OpenSettings,
     /// What opening it came to.
@@ -510,6 +532,8 @@ pub struct State {
     pub drafts: BTreeMap<String, String>,
     /// Opening the Webapp's Settings in the browser.
     pub settings: SettingsState,
+    /// The manual update check.
+    pub update: UpdateState,
     /// Attachments and completions, per session.
     pub composers: BTreeMap<String, Composer>,
     /// Each session's busy-input mode, once asked.
@@ -597,6 +621,8 @@ impl fmt::Debug for Command {
             Command::RetryInput { input_id } => f.debug_struct("RetryInput").field("input_id", input_id).finish(),
             Command::DiscardInput { input_id } => f.debug_struct("DiscardInput").field("input_id", input_id).finish(),
             Command::Reconnect => f.write_str("Reconnect"),
+            Command::CheckUpdate => f.write_str("CheckUpdate"),
+            Command::OpenDownload { url } => f.debug_struct("OpenDownload").field("url", url).finish(),
             Command::OpenSettings { connection_id } => {
                 f.debug_struct("OpenSettings").field("connection_id", connection_id).finish()
             }
@@ -672,6 +698,16 @@ impl fmt::Debug for Event {
                 .field("id", id)
                 .field("result", &result.as_ref().map(|d| d.bytes.len()).map_err(|e| Len(e)))
                 .finish(),
+            Event::CheckUpdate => f.write_str("CheckUpdate"),
+            Event::UpdateChecked { result } => f
+                .debug_struct("UpdateChecked")
+                .field("result", &result.as_ref().map(|u| &u.latest).map_err(|e| Len(e)))
+                .finish(),
+            Event::OpenDownload => f.write_str("OpenDownload"),
+            Event::DownloadOpened { result } => {
+                f.debug_struct("DownloadOpened").field("result", &result.as_ref().map_err(|e| Len(e))).finish()
+            }
+            Event::DismissUpdate => f.write_str("DismissUpdate"),
             Event::OpenSettings => f.write_str("OpenSettings"),
             Event::SettingsOpened { result } => {
                 f.debug_struct("SettingsOpened").field("result", &result.as_ref().map_err(|e| Len(e))).finish()
@@ -880,6 +916,35 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         }
         Event::ConfirmModel { session_id, request_id } => edits::confirm(state, &session_id, request_id, &mut out),
         Event::DeclineModel { session_id } => edits::decline(state, &session_id),
+        Event::CheckUpdate => {
+            if state.update != UpdateState::Checking {
+                state.update = UpdateState::Checking;
+                out.push(Command::CheckUpdate);
+            }
+        }
+        Event::UpdateChecked { result } => {
+            state.update = match result {
+                Ok(u) if u.newer => UpdateState::Available(u),
+                Ok(u) => UpdateState::UpToDate { current: u.current },
+                Err(why) => UpdateState::Failed(why),
+            };
+        }
+        // Only the page of the update the user was shown is ever opened.
+        Event::OpenDownload => {
+            if let UpdateState::Available(u) = &state.update {
+                out.push(Command::OpenDownload { url: u.page.clone() });
+            }
+        }
+        Event::DownloadOpened { result } => {
+            if let Err(why) = result {
+                state.update = UpdateState::Failed(why);
+            }
+        }
+        Event::DismissUpdate => {
+            if !matches!(state.update, UpdateState::Available(_) | UpdateState::Checking) {
+                state.update = UpdateState::Idle;
+            }
+        }
         Event::OpenSettings => {
             // One at a time: a second press while it opens does nothing.
             if state.connected && state.settings != SettingsState::Opening {

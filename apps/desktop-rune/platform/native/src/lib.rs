@@ -45,6 +45,7 @@ mod resolve;
 pub mod ssh;
 pub mod store;
 mod tickets;
+pub mod update_check;
 pub mod update_gate;
 pub mod webapp;
 

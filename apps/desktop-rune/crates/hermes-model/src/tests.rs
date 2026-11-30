@@ -1657,3 +1657,38 @@ fn settings_open_for_the_connection_in_use_one_at_a_time_and_say_why_they_did_no
     step(&mut state, Event::SettingsOpened { result: Ok(()) });
     assert_eq!(state.settings, SettingsState::Idle);
 }
+
+#[test]
+fn the_update_check_offers_a_newer_version_once_and_opens_only_the_page_it_found() {
+    let mut state = State::default();
+    let found = |newer: bool| Update {
+        current: "0.1.0".into(),
+        latest: if newer { "0.2.0" } else { "0.1.0" }.into(),
+        newer,
+        page: "https://github.com/o/r/releases/tag/desktop-rune-v0.2.0".into(),
+    };
+    // Nothing to open before a check found something.
+    assert!(step(&mut state, Event::OpenDownload).is_empty());
+    assert_eq!(step(&mut state, Event::CheckUpdate), [Command::CheckUpdate]);
+    assert!(step(&mut state, Event::CheckUpdate).is_empty(), "one check at a time");
+    assert_eq!(state.update, UpdateState::Checking);
+    step(&mut state, Event::UpdateChecked { result: Ok(found(false)) });
+    assert_eq!(state.update, UpdateState::UpToDate { current: "0.1.0".into() });
+    step(&mut state, Event::DismissUpdate);
+    assert_eq!(state.update, UpdateState::Idle);
+
+    step(&mut state, Event::CheckUpdate);
+    step(&mut state, Event::UpdateChecked { result: Ok(found(true)) });
+    assert!(matches!(&state.update, UpdateState::Available(u) if u.latest == "0.2.0"));
+    // An offer stays until acted on: dismissing is for outcomes, not offers.
+    step(&mut state, Event::DismissUpdate);
+    assert!(matches!(state.update, UpdateState::Available(_)));
+    let out = step(&mut state, Event::OpenDownload);
+    assert_eq!(out, [Command::OpenDownload { url: "https://github.com/o/r/releases/tag/desktop-rune-v0.2.0".into() }]);
+    // The page did not open: it says why.
+    step(&mut state, Event::DownloadOpened { result: Err("no browser".into()) });
+    assert_eq!(state.update, UpdateState::Failed("no browser".into()));
+    step(&mut state, Event::CheckUpdate);
+    step(&mut state, Event::UpdateChecked { result: Err("offline".into()) });
+    assert_eq!(state.update, UpdateState::Failed("offline".into()));
+}

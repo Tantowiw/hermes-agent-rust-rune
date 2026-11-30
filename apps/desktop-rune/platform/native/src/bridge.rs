@@ -358,6 +358,27 @@ impl Worker {
                 self.open_settings(connection_id);
                 return;
             }
+            Command::CheckUpdate => {
+                let (queue, version) = (self.queue.clone(), self.config.version.clone());
+                tokio::spawn(async move {
+                    let result = crate::update_check::check_github(&version).await;
+                    queue.push_all([Event::UpdateChecked { result }]);
+                });
+                return;
+            }
+            Command::OpenDownload { url } => {
+                let queue = self.queue.clone();
+                tokio::spawn(async move {
+                    // Whatever the model asks for, only a page of the feed's own repository opens.
+                    let result = if crate::update_check::is_release_page(&url, crate::update_check::REPO) {
+                        crate::browser::system_browser()(url).await
+                    } else {
+                        Err("that is not a page of the update feed".to_owned())
+                    };
+                    queue.push_all([Event::DownloadOpened { result }]);
+                });
+                return;
+            }
             Command::ReadFile { session_id, id, path, max_bytes } => {
                 // Disk, not the gateway: it needs no connection, and never blocks the loop.
                 let queue = self.queue.clone();
@@ -387,7 +408,11 @@ impl Worker {
         };
         let now = conn.driver.now();
         let out = match command {
-            Command::Connect { .. } | Command::ReadFile { .. } | Command::OpenSettings { .. } => return,
+            Command::Connect { .. }
+            | Command::ReadFile { .. }
+            | Command::OpenSettings { .. }
+            | Command::CheckUpdate
+            | Command::OpenDownload { .. } => return,
             Command::Call { tag, method, params } => {
                 let (id, out) = conn.gateway.call(now, method, params, Timeout::Default);
                 // Before `apply`: an answer can already be in `out` (not connected).

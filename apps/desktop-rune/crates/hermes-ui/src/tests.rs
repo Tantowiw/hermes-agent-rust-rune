@@ -1264,3 +1264,43 @@ fn tab_goes_to_the_card_only_while_the_message_is_empty() {
     key(&mut rt, Key::Tab);
     assert_ne!(rt.presented_focus_key(), Some("approval-once"), "a message being typed keeps Tab");
 }
+
+// ── the update check ────────────────────────────────────────────────────────
+
+#[test]
+fn the_update_check_says_what_it_found_and_opens_the_download_page_on_request() {
+    let (mut rt, fake) = scene(|app| scenes::connected(app, 4, false));
+    rt.frame(0.0);
+    press(&mut rt, "check-update");
+    assert!(sent(&mut rt, &fake).contains(&Command::CheckUpdate));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("update-checking").is_some());
+    // Pressing again while it checks asks nothing more.
+    press(&mut rt, "check-update");
+    assert!(!sent(&mut rt, &fake).contains(&Command::CheckUpdate));
+
+    // Up to date.
+    let current =
+        hermes_model::Update { current: "0.1.0".into(), latest: "0.1.0".into(), newer: false, page: String::new() };
+    fake.events.borrow_mut().push(Event::UpdateChecked { result: Ok(current) });
+    rt.update(|s, _| {
+        s.poll();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("update-current").is_some());
+    press(&mut rt, "update-dismiss");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("update-current").is_none());
+
+    // A newer version: its page opens only when asked for.
+    let (mut rt, fake) = scene(scenes::update_available);
+    rt.frame(0.0);
+    assert!(rt.find("update-available").is_some());
+    assert!(sent(&mut rt, &fake).is_empty(), "offering it opens nothing");
+    press(&mut rt, "update-download");
+    let out = sent(&mut rt, &fake);
+    assert!(
+        out.iter().any(|c| matches!(c, Command::OpenDownload { url } if url.ends_with("desktop-rune-v0.2.0"))),
+        "{out:?}"
+    );
+}

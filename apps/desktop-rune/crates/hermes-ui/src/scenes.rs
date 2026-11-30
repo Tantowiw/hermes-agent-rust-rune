@@ -361,6 +361,20 @@ pub fn composer_attachments(app: &mut App) {
     take(app);
 }
 
+/// A newer version, with its download page on offer.
+pub fn update_available(app: &mut App) {
+    connected(app, 12, false);
+    app.dispatch(Event::CheckUpdate);
+    let update = hermes_model::Update {
+        current: "0.1.0".into(),
+        latest: "0.2.0".into(),
+        newer: true,
+        page: "https://github.com/Tantowiw/hermes-agent-rust-rune/releases/tag/desktop-rune-v0.2.0".into(),
+    };
+    app.dispatch(Event::UpdateChecked { result: Ok(update) });
+    take(app);
+}
+
 /// The queue behind a running turn: two waiting prompts (one steerable) and a lost one.
 pub fn queue(app: &mut App) {
     connected(app, 12, false);
@@ -527,6 +541,7 @@ pub const SCENES: &[Scene] = &[
     ("composer-path", composer_path),
     ("composer-attachments", composer_attachments),
     ("queue", queue),
+    ("update-available", update_available),
     ("approval", approval),
     ("approval-always", approval_always),
     ("clarify", clarify),

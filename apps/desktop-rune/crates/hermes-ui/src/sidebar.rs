@@ -195,7 +195,72 @@ pub fn settings(s: &App) -> El {
     }
     let busy = s.model.settings == SettingsState::Opening;
     let ready = s.model.status == Some(hermes_gateway::Status::Ready);
-    out.child(row().child(crate::composer::action("open-settings", "Settings", s.dark, ready && !busy, |s| {
-        s.dispatch(Event::OpenSettings);
-    })))
+    out = out.child(update_status(s));
+    let checking = s.model.update == hermes_model::UpdateState::Checking;
+    out.child(
+        row()
+            .gap(8.0)
+            .items_center()
+            .child(crate::composer::action("open-settings", "Settings", s.dark, ready && !busy, |s| {
+                s.dispatch(Event::OpenSettings);
+            }))
+            .child(link("check-update", "Check for updates", s.dark, move |s| {
+                if !checking {
+                    s.dispatch(Event::CheckUpdate);
+                }
+            })),
+    )
+}
+
+/// What the last update check found: up to date, a newer version with its download page, or why
+/// it could not be told. Nothing is downloaded or installed (Fase 2a): the page is opened in the
+/// browser.
+fn update_status(s: &App) -> El {
+    use hermes_model::UpdateState;
+    let t = tok::theme(s.dark);
+    match &s.model.update {
+        UpdateState::Idle => col().key("update-idle"),
+        UpdateState::Checking => row()
+            .key("update-checking")
+            .role("status")
+            .label("Checking for updates")
+            .gap(6.0)
+            .items_center()
+            .child(dot(tok::accent(3, s.dark)))
+            .child(muted("Checking for updates…", s.dark)),
+        UpdateState::UpToDate { current } => row()
+            .key("update-current")
+            .role("status")
+            .label(format!("Up to date, version {current}"))
+            .gap(6.0)
+            .items_center()
+            .child(dot(tok::accent(4, s.dark)))
+            .child(muted(format!("Up to date (version {current})."), s.dark).grow(1.0))
+            .child(link("update-dismiss", "Dismiss", s.dark, |s| s.dispatch(Event::DismissUpdate))),
+        UpdateState::Available(u) => col()
+            .key("update-available")
+            .role("group")
+            .label(format!("Version {} is available", u.latest))
+            .gap(4.0)
+            .child(
+                row().gap(6.0).items_center().child(dot(tok::accent(3, s.dark))).child(
+                    text(format!("Version {} is available (you have {}).", u.latest, u.current))
+                        .wrap()
+                        .font(type_::LABEL)
+                        .color(t.text),
+                ),
+            )
+            .child(row().child(crate::composer::action("update-download", "Open download page", s.dark, true, |s| {
+                s.dispatch(Event::OpenDownload);
+            }))),
+        UpdateState::Failed(why) => row()
+            .key("update-error")
+            .role("alert")
+            .label(why.clone())
+            .gap(6.0)
+            .items_center()
+            .child(dot(tok::accent(2, s.dark)))
+            .child(text(why.clone()).wrap().font(type_::LABEL).color(t.text).grow(1.0))
+            .child(link("update-dismiss", "Dismiss", s.dark, |s| s.dispatch(Event::DismissUpdate))),
+    }
 }

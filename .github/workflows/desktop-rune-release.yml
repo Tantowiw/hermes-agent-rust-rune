@@ -1,0 +1,170 @@
+# .github/workflows/desktop-rune-release.yml
+name: Desktop (Rune) release
+
+# The macOS release of the Rust/Rune desktop client: a signed, notarized dmg and zip, built on a
+# tag `desktop-rune-v<version>` (the version of apps/desktop-rune/Cargo.toml) or by hand.
+#
+# Signing and notarization need an Apple Developer ID, which the repository owner provides as
+# secrets (never in the repository, never typed by an agent):
+#   APPLE_CERTIFICATE_P12_BASE64   the Developer ID Application certificate and key, base64 of the .p12
+#   APPLE_CERTIFICATE_PASSWORD     that file's password
+#   APPLE_SIGNING_IDENTITY         its name, e.g. "Developer ID Application: Name (TEAMID)"
+#   APPLE_API_KEY_P8_BASE64        an App Store Connect API key (.p8), base64
+#   APPLE_API_KEY_ID, APPLE_API_ISSUER   that key's ids
+# Without all six the build is ad-hoc signed: it runs on the machine that built it and Gatekeeper
+# rejects it elsewhere. Such a build is kept as a workflow artifact, and is published as a
+# prerelease only when a person runs this by hand with "publish_unsigned".
+#
+# The update check inside the app reads this repository's releases (tag prefix desktop-rune-v).
+
+on:
+  push:
+    tags:
+      - "desktop-rune-v*"
+  workflow_dispatch:
+    inputs:
+      publish_unsigned:
+        description: "Publish an unsigned build as a prerelease (needs a tag run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-rune-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS dmg and zip
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write # to publish the release on a tag
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop-rune
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      - name: Restore cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/desktop-rune/target
+          key: cargo-desktop-rune-release-${{ runner.os }}-${{ hashFiles('apps/desktop-rune/Cargo.lock', 'apps/desktop-rune/rust-toolchain.toml') }}
+          restore-keys: cargo-desktop-rune-release-${{ runner.os }}-
+
+      # A tag names the release: it must be the version the build will carry.
+      - name: Tag matches the version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          if [ "${GITHUB_REF_NAME}" != "desktop-rune-v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} is not desktop-rune-v${version} (Cargo.toml's version)"
+            exit 1
+          fi
+
+      # Whether every piece of signing material is there. Secrets are not readable in `if:`, and
+      # are never printed.
+      - name: Signing material
+        id: signing
+        env:
+          P12: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          API_KEY: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ -n "$P12" ] && [ -n "$P12_PASSWORD" ] && [ -n "$IDENTITY" ] && [ -n "$API_KEY" ] && [ -n "$API_KEY_ID" ] && [ -n "$API_ISSUER" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No (or incomplete) Apple signing secrets: this build is ad-hoc signed and Gatekeeper will reject it on other Macs."
+          fi
+
+      - name: Import the Developer ID certificate
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          P12: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          keychain_password="$(uuidgen)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "RELEASE_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      - name: Package
+        run: cargo xtask package-macos
+
+      - name: Notarize
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          API_KEY: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$API_KEY" | base64 --decode > "$key"
+          export APPLE_API_KEY_PATH="$key"
+          cargo xtask notarize-macos target/package/*.dmg target/package/*.zip
+          rm -f "$key"
+
+      # What a user's Mac will decide about it.
+      - name: Gatekeeper accepts it
+        if: steps.signing.outputs.signed == 'true'
+        run: |
+          dmg="$(ls target/package/*.dmg)"
+          xcrun stapler validate "$dmg"
+          mount="$(mktemp -d)"
+          hdiutil attach "$dmg" -mountpoint "$mount" -nobrowse -readonly -quiet
+          spctl -a -vv -t exec "$mount/Hermes Rune.app"
+          hdiutil detach "$mount" -quiet
+
+      - name: Keep the artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hermes-rune-macos${{ steps.signing.outputs.signed == 'true' && '' || '-UNSIGNED' }}
+          path: |
+            apps/desktop-rune/target/package/*.dmg
+            apps/desktop-rune/target/package/*.zip
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/') && (steps.signing.outputs.signed == 'true' || inputs.publish_unsigned)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          flags=()
+          notes="Hermes Rune ${GITHUB_REF_NAME#desktop-rune-v} for macOS (Apple silicon)."
+          if [ "$SIGNED" != "true" ]; then
+            flags+=(--prerelease)
+            notes="$notes UNSIGNED build: macOS Gatekeeper blocks it on other Macs until it is signed and notarized."
+          fi
+          gh release create "$GITHUB_REF_NAME" target/package/*.dmg target/package/*.zip \
+            --repo "$GITHUB_REPOSITORY" --title "Hermes Rune ${GITHUB_REF_NAME#desktop-rune-v}" --notes "$notes" "${flags[@]}"
+
+      - name: Remove the signing keychain
+        if: always() && steps.signing.outputs.signed == 'true'
+        run: security delete-keychain "$RELEASE_KEYCHAIN" || true
