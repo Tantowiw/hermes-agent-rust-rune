@@ -1,11 +1,15 @@
 //! Executes core effects with tokio and reports inputs.
 //!
 //! Logging: tungstenite logs the raw upgrade request at `trace` level (target
-//! `tungstenite::handshake::client`), and that request carries the ticket subprotocol. Any log
-//! subscriber an app installs must keep that target below `trace` (the contract: "a client must
-//! not log them", `gateway-ssh-clients.md`).
+//! `tungstenite::handshake::client`), and that request carries the ticket subprotocol (or a remote
+//! gateway's `?token=` / `?ticket=` and its secret headers). Any log subscriber an app installs
+//! must keep that target below `trace` (the contract: "a client must not log them",
+//! `gateway-ssh-clients.md`).
+//!
+//! WebSockets verify TLS against the system trust store, like HTTP ([`crate::http`]).
 
 use crate::attach::{ATTACH_TIMEOUT, Attach, AttachError, HermesCommand, attach_within};
+use crate::browser::{BrowserOpener, system_browser};
 use crate::clock::Clock;
 use crate::resolve::{LocalFacts, resolve_hermes};
 use crate::tickets::TicketServer;
@@ -27,6 +31,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::{WebSocketStream, tungstenite};
 
 /// How long a WebSocket may take to open (the Node client's ready timer is 15 s).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -118,6 +123,13 @@ pub struct Driver {
     newest_discover: Arc<AtomicU64>,
     /// The HTTP client, built on the first [`Effect::Http`] (loading the system trust store).
     http: Option<Result<reqwest::Client, String>>,
+    /// OAuth redirect listeners by sign-in.
+    loopbacks: HashMap<OpId, AbortHandle>,
+    browser: BrowserOpener,
+    /// The shared stores behind [`Effect::ReadSignIn`] / [`Effect::WriteSignIn`].
+    stores: Option<crate::store::Stores>,
+    /// The worker running those effects one at a time, in order (started on first use).
+    store_jobs: Option<mpsc::UnboundedSender<Effect>>,
 }
 
 impl Driver {
@@ -131,7 +143,62 @@ impl Driver {
             local: None,
             newest_discover: Arc::new(AtomicU64::new(0)),
             http: None,
+            loopbacks: HashMap::new(),
+            browser: system_browser(),
+            stores: None,
+            store_jobs: None,
         }
+    }
+
+    /// Serve [`Effect::ReadSignIn`] / [`Effect::WriteSignIn`] from these shared stores (the root
+    /// Hermes home's: `Stores::for_hermes_home`).
+    pub fn with_stores(mut self, stores: crate::store::Stores) -> Driver {
+        self.stores = Some(stores);
+        self
+    }
+
+    /// Hand a sign-in store effect to the worker, which runs them in order: a rotation must not
+    /// land before the sign-in it rotates.
+    fn store_effect(&mut self, effect: Effect) {
+        let Some(stores) = self.stores.clone() else {
+            let input = match effect {
+                Effect::ReadSignIn { op, .. } => Input::SignInRead { op, result: Err(NO_STORES.into()) },
+                Effect::WriteSignIn { op, .. } => Input::SignInWritten { op, result: Err(NO_STORES.into()) },
+                _ => return,
+            };
+            let _ = self.inputs.send(input);
+            return;
+        };
+        let jobs = self.store_jobs.get_or_insert_with(|| {
+            let (tx, mut rx) = mpsc::unbounded_channel::<Effect>();
+            let inputs = self.inputs.clone();
+            tokio::spawn(async move {
+                while let Some(effect) = rx.recv().await {
+                    let stores = stores.clone();
+                    let done = tokio::task::spawn_blocking(move || crate::remote::run_store_effect(&stores, effect));
+                    if let Ok(Some(input)) = done.await {
+                        let _ = inputs.send(input);
+                    }
+                }
+            });
+            tx
+        });
+        let _ = jobs.send(effect);
+    }
+
+    /// Open [`Effect::OpenBrowser`] URLs with `opener` instead of the system browser.
+    pub fn with_browser(mut self, opener: BrowserOpener) -> Driver {
+        self.browser = opener;
+        self
+    }
+
+    /// The Unix time now, with the driver's clock reading it belongs to (for
+    /// `hermes_gateway::WallClock`).
+    pub fn wall_clock(&self) -> (Millis, u64) {
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        (self.clock.now(), unix_ms)
     }
 
     /// Mint tickets for [`Effect::MintTicket`] over this channel.
@@ -171,9 +238,32 @@ impl Driver {
         // Forget sockets whose task has ended (closed by the peer, failed, finished).
         self.sockets.retain(|_, tx| !tx.is_closed());
         self.timers.retain(|_, task| !task.is_finished());
+        self.loopbacks.retain(|_, task| !task.is_finished());
         match effect {
-            Effect::WsOpen { conn, url, subprotocols, secret_subprotocols } => {
-                self.open(conn, url, subprotocols, secret_subprotocols);
+            Effect::WsOpen { conn, url, subprotocols, secret_subprotocols, secret_query, secret_headers } => {
+                let dial = Dial { url, subprotocols, secret_subprotocols, secret_query, secret_headers };
+                self.open(conn, dial);
+            }
+            Effect::LoopbackListen { op } => {
+                let task = crate::loopback::listen(op, self.inputs.clone());
+                if let Some(old) = self.loopbacks.insert(op, task) {
+                    old.abort();
+                }
+            }
+            Effect::LoopbackClose { op } => {
+                if let Some(task) = self.loopbacks.remove(&op) {
+                    task.abort();
+                }
+            }
+            effect @ (Effect::ReadSignIn { .. } | Effect::WriteSignIn { .. }) => self.store_effect(effect),
+            Effect::OpenBrowser { op, url } => {
+                let opened = (self.browser)(url.0);
+                let inputs = self.inputs.clone();
+                tokio::spawn(async move {
+                    if let Err(message) = opened.await {
+                        let _ = inputs.send(Input::BrowserFailed { op, message });
+                    }
+                });
             }
             Effect::WsSendText { conn, text } => {
                 if let Some(tx) = self.sockets.get(&conn) {
@@ -270,11 +360,123 @@ impl Driver {
         });
     }
 
-    fn open(&mut self, conn: ConnId, url: String, subprotocols: Vec<String>, secret: Vec<Sensitive<String>>) {
+    fn open(&mut self, conn: ConnId, dial: Dial) {
         let (tx, rx) = mpsc::unbounded_channel::<Outgoing>();
         self.sockets.insert(conn, tx);
-        tokio::spawn(run_socket(conn, url, subprotocols, secret, rx, self.inputs.clone()));
+        tokio::spawn(run_socket(conn, dial, rx, self.inputs.clone()));
     }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        // A sign-in listener must not outlive the app that would read its redirect.
+        for task in self.loopbacks.values() {
+            task.abort();
+        }
+    }
+}
+
+/// What [`Effect::WsOpen`] asked for.
+struct Dial {
+    url: String,
+    subprotocols: Vec<String>,
+    secret_subprotocols: Vec<Sensitive<String>>,
+    secret_query: Vec<(String, Sensitive<String>)>,
+    secret_headers: Vec<(String, Sensitive<String>)>,
+}
+
+/// The upgrade's transport: plain TCP for `ws://`, TLS (system trust store) for `wss://`.
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+
+type Socket = WebSocketStream<Box<dyn Io>>;
+
+/// How long one address may take to accept, so a black-holed address (a dead IPv6 route) cannot
+/// eat the whole [`CONNECT_TIMEOUT`] while another would answer.
+const PER_ADDRESS_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Connect to the first address that answers, alternating address families (RFC 8305's order,
+/// tried one at a time).
+async fn tcp_connect(host: &url::Host<String>, port: u16) -> std::io::Result<tokio::net::TcpStream> {
+    let addrs: Vec<std::net::SocketAddr> = match host {
+        url::Host::Domain(domain) => tokio::net::lookup_host((domain.as_str(), port)).await?.collect(),
+        url::Host::Ipv4(ip) => vec![(*ip, port).into()],
+        url::Host::Ipv6(ip) => vec![(*ip, port).into()],
+    };
+    let (v6, v4): (Vec<_>, Vec<_>) = addrs.into_iter().partition(std::net::SocketAddr::is_ipv6);
+    let (mut v6, mut v4) = (v6.into_iter(), v4.into_iter());
+    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "the host has no address");
+    loop {
+        let (a, b) = (v6.next(), v4.next());
+        if a.is_none() && b.is_none() {
+            return Err(last);
+        }
+        for addr in a.into_iter().chain(b) {
+            match tokio::time::timeout(PER_ADDRESS_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => return Ok(tcp),
+                Ok(Err(e)) => last = e,
+                Err(_) => last = std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{addr} did not answer")),
+            }
+        }
+    }
+}
+
+/// Connect and upgrade. Errors never echo the URL (its query may carry a credential).
+async fn connect(dial: Dial) -> Result<(Socket, tungstenite::handshake::client::Response), String> {
+    let mut url = url::Url::parse(&dial.url).map_err(|e| format!("bad url: {e}"))?;
+    if !dial.secret_query.is_empty() {
+        let mut query = url.query_pairs_mut();
+        for (name, value) in &dial.secret_query {
+            query.append_pair(name, &value.0);
+        }
+    }
+    let tls = match url.scheme() {
+        "ws" => false,
+        "wss" => true,
+        other => return Err(format!("unsupported WebSocket scheme {other:?}")),
+    };
+    let port = url.port_or_known_default().ok_or("the URL has no port")?;
+    let host = url.host().ok_or("the URL has no host")?.to_owned();
+    let mut request = url.as_str().into_client_request().map_err(|_| "invalid WebSocket URL".to_owned())?;
+    let protocols: Vec<&str> = dial
+        .subprotocols
+        .iter()
+        .map(String::as_str)
+        .chain(dial.secret_subprotocols.iter().map(|s| s.0.as_str()))
+        .collect();
+    if !protocols.is_empty() {
+        let value = HeaderValue::from_str(&protocols.join(", ")).map_err(|_| "invalid subprotocol".to_owned())?;
+        request.headers_mut().insert("Sec-WebSocket-Protocol", value);
+    }
+    for (name, value) in &dial.secret_headers {
+        let name = tungstenite::http::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| format!("invalid header name {name:?}"))?;
+        let mut value = HeaderValue::from_str(&value.0).map_err(|_| format!("invalid value for header {name}"))?;
+        value.set_sensitive(true);
+        request.headers_mut().append(name, value);
+    }
+    let tcp = tcp_connect(&host, port).await.map_err(|e| e.to_string())?;
+    // The stream is many small frames.
+    let _ = tcp.set_nodelay(true);
+    let stream: Box<dyn Io> = if tls {
+        let config = crate::http::tls_config()?;
+        let name = match &host {
+            url::Host::Domain(domain) => rustls::pki_types::ServerName::try_from(domain.clone())
+                .map_err(|_| format!("invalid TLS server name {domain:?}"))?,
+            url::Host::Ipv4(ip) => rustls::pki_types::ServerName::IpAddress(std::net::IpAddr::V4(*ip).into()),
+            url::Host::Ipv6(ip) => rustls::pki_types::ServerName::IpAddress(std::net::IpAddr::V6(*ip).into()),
+        };
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        Box::new(connector.connect(name, tcp).await.map_err(|e| format!("TLS: {e}"))?)
+    } else {
+        Box::new(tcp)
+    };
+    tokio_tungstenite::client_async_with_config(request, stream, None).await.map_err(|e| match e {
+        // A gateway refusing the upgrade (bad credential, Origin, not ready) answers with an HTTP
+        // status before accepting.
+        WsError::Http(resp) => format!("upgrade refused: HTTP {}", resp.status()),
+        other => other.to_string(),
+    })
 }
 
 struct Discover<'a> {
@@ -284,6 +486,8 @@ struct Discover<'a> {
     newest: &'a AtomicU64,
     local: &'a Arc<Local>,
 }
+
+const NO_STORES: &str = "no shared store configured (Driver::with_stores)";
 
 /// The wait text while the CLI's own fence holds (the boot screen's wording in `electron/main.ts`).
 const UPDATE_FINISHING: &str = "An update is finishing; Hermes will start automatically when it completes.";
@@ -532,42 +736,23 @@ const fn discover_failure(permanent: bool) -> DiscoverFailure {
 
 async fn run_socket(
     conn: ConnId,
-    url: String,
-    subprotocols: Vec<String>,
-    secret: Vec<Sensitive<String>>,
+    dial: Dial,
     mut rx: mpsc::UnboundedReceiver<Outgoing>,
     inputs: mpsc::UnboundedSender<Input>,
 ) {
     let fail = |message: String| {
         let _ = inputs.send(Input::WsFailed { conn, message });
     };
-    let mut request = match url.as_str().into_client_request() {
-        Ok(r) => r,
-        Err(e) => return fail(format!("bad url: {e}")),
-    };
-    let protocols: Vec<String> = subprotocols.into_iter().chain(secret.into_iter().map(|s| s.0)).collect();
-    if !protocols.is_empty() {
-        match HeaderValue::from_str(&protocols.join(", ")) {
-            Ok(v) => {
-                request.headers_mut().insert("Sec-WebSocket-Protocol", v);
-            }
-            Err(_) => return fail("invalid subprotocol".into()),
-        }
-    }
-    // No Origin header: the gateway refuses browser-shaped dials on this socket. Nagle off: the
-    // stream is many small frames.
-    let connect = tokio_tungstenite::connect_async_with_config(request, None, true);
+    // No Origin header: the gateway refuses browser-shaped dials on the local socket, and a
+    // remote one admits a missing Origin.
     let opened = tokio::select! {
-        r = tokio::time::timeout(CONNECT_TIMEOUT, connect) => r,
+        r = tokio::time::timeout(CONNECT_TIMEOUT, connect(dial)) => r,
         // A WsClose (or the driver dropping this socket) while still connecting cancels it.
         _ = rx.recv() => return,
     };
     let (stream, response) = match opened {
         Err(_) => return fail(format!("no WebSocket after {} s", CONNECT_TIMEOUT.as_secs())),
-        // A gateway refusing the upgrade (bad ticket, Origin, not ready) answers with an HTTP
-        // status before accepting.
-        Ok(Err(WsError::Http(resp))) => return fail(format!("upgrade refused: HTTP {}", resp.status())),
-        Ok(Err(e)) => return fail(e.to_string()),
+        Ok(Err(e)) => return fail(e),
         Ok(Ok(ok)) => ok,
     };
     let protocol = response.headers().get("Sec-WebSocket-Protocol").and_then(|v| v.to_str().ok()).map(str::to_owned);

@@ -29,6 +29,12 @@
 //! - **REST**: [`Gateway::request`] calls the discovered gateway's HTTP API with a fresh one-use
 //!   ticket per attempt and the Electron transport's retry rule ([`rest`]). It works whenever a
 //!   gateway was discovered, including while the socket reconnects.
+//! - **Remote**: [`Gateway::remote`] reaches a saved remote gateway by URL instead ([`remote`]):
+//!   no discovery and no ticket channel; the socket carries the session token, or a ticket minted
+//!   over HTTP with the OAuth sign-in's access token ([`oauth`]). A sign-in the gateway refuses
+//!   stops in [`Status::SignInRequired`] until [`Gateway::sign_in`] completes or a sign-in turns
+//!   up in the machine's shared token store, which the gateway reads and writes through the driver
+//!   ([`Effect::ReadSignIn`], [`Effect::WriteSignIn`]).
 //!
 //! The gateway expects the canonical session authority (`attach` checks `session-authority-v1`):
 //! frames without `replay_epoch` are deduplicated by `seq` only. Like the channel, it never
@@ -40,13 +46,18 @@ use hermes_platform::{
 };
 use hermes_proto::{Channel, ChannelConfig, Event, FailCause, GATEWAY_SUBPROTOCOL, RpcError, Timeout};
 use hermes_wire::EventFrame;
-use rest::{Rest, RestOutput};
+use oauth::session::{Auth, AuthOutput, Grant, Waiter};
+use rest::{Rest, RestAuth, RestOutput};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 
+pub mod oauth;
+pub mod remote;
 pub mod rest;
 pub mod update_marker;
 
+pub use oauth::{LoginSeed, SignInEvent, TokenSet, WallClock};
+pub use remote::{RemoteAuth, RemoteTarget};
 pub use rest::{RestError, RestId, RestRequest, RestResult};
 
 /// Tunables.
@@ -105,6 +116,9 @@ pub enum Status {
     /// An update owns the Hermes install: nothing is started until it finishes, and discovery
     /// looks again every [`GatewayConfig::update_poll_ms`]. `reason` is the text to show.
     WaitingForUpdate { reason: String },
+    /// A remote OAuth gateway with no sign-in it accepts: nothing is retried until a sign-in
+    /// completes ([`Gateway::sign_in`], [`Gateway::set_tokens`]) or [`Gateway::start`] is called.
+    SignInRequired { reason: String },
     /// Gave up: retrying cannot help until something changes (see the reason).
     Failed { reason: String },
 }
@@ -180,6 +194,8 @@ pub enum GatewayEvent {
         id: RestId,
         result: RestResult,
     },
+    /// How a [`Gateway::sign_in`] goes.
+    SignIn(SignInEvent),
 }
 
 /// Effects to execute plus events to deliver, in order.
@@ -193,11 +209,6 @@ pub struct Output {
 impl Output {
     fn absorb(&mut self, effects: Vec<Effect>) {
         self.effects.extend(effects);
-    }
-
-    fn absorb_rest(&mut self, rest: RestOutput) {
-        self.effects.extend(rest.effects);
-        self.events.extend(rest.done.into_iter().map(|(id, result)| GatewayEvent::Rest { id, result }));
     }
 }
 
@@ -250,6 +261,37 @@ enum Purpose {
     Resume { session_id: String },
 }
 
+/// The ticket mint of a remote OAuth gateway, before each dial.
+#[derive(Debug)]
+struct Mint {
+    /// Grants for older mints are ignored.
+    generation: u64,
+    /// 1-based, up to [`remote::MINT_ATTEMPTS`].
+    attempt: u32,
+    /// The access token the gateway answered 401 to in this attempt (its one rotation is used).
+    rejected: Option<Sensitive<String>>,
+    step: MintStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum MintStep {
+    /// Waiting for the access token.
+    Access,
+    /// `POST /api/auth/ws-ticket` in flight with this bearer.
+    Posting { op: OpId, bearer: Sensitive<String> },
+    /// Waiting to try again.
+    Retry(TimerId),
+}
+
+/// A remote gateway's address and static credentials.
+#[derive(Debug)]
+struct Remote {
+    base_url: String,
+    headers: Vec<(String, Sensitive<String>)>,
+    /// Token mode's session token; `None` in OAuth mode.
+    token: Option<Sensitive<String>>,
+}
+
 #[derive(Debug)]
 enum Phase {
     Idle,
@@ -277,6 +319,10 @@ enum Phase {
     UpdateWait {
         timer: TimerId,
     },
+    /// A remote OAuth gateway: getting the socket's ticket.
+    Authorizing(Mint),
+    /// A remote OAuth gateway refused the sign-in (or there is none).
+    SignInRequired,
     Failed,
 }
 
@@ -299,6 +345,11 @@ pub struct Gateway {
     /// Sessions whose replay is in flight, with the live frames parked meanwhile.
     parked: BTreeMap<String, Vec<EventFrame>>,
     rest: Rest,
+    /// Set for a remote gateway ([`Gateway::remote`]).
+    remote: Option<Remote>,
+    /// A remote OAuth gateway's sign-in.
+    auth: Option<Auth>,
+    mint_generation: u64,
 }
 
 fn is_not_found(e: &RpcError) -> bool {
@@ -320,7 +371,31 @@ impl Gateway {
             watched: BTreeMap::new(),
             parked: BTreeMap::new(),
             rest: Rest::default(),
+            remote: None,
+            auth: None,
+            mint_generation: 0,
         }
+    }
+
+    /// A client for a saved remote gateway. `wall` maps the driver's clock to Unix time, for the
+    /// OAuth tokens' expiry.
+    pub fn remote(config: GatewayConfig, target: RemoteTarget, wall: WallClock) -> Gateway {
+        let mut gateway = Gateway::new(config);
+        let (base_url, headers, auth) = target.into_parts();
+        let token = match auth {
+            RemoteAuth::Token(token) => {
+                gateway.rest.auth = RestAuth::Static(remote::token_headers(&headers, &token));
+                Some(token)
+            }
+            RemoteAuth::OAuth { connection, tokens } => {
+                gateway.rest.auth = RestAuth::Bearer(headers.clone());
+                gateway.auth = Some(Auth::new(base_url.clone(), headers.clone(), connection, tokens, wall));
+                None
+            }
+        };
+        gateway.rest.origin = Some(base_url.clone());
+        gateway.remote = Some(Remote { base_url, headers, token });
+        gateway
     }
 
     pub fn status(&self) -> &Status {
@@ -337,7 +412,7 @@ impl Gateway {
     pub fn start(&mut self, now: Millis) -> Output {
         let mut out = Output::default();
         match &self.phase {
-            Phase::Idle | Phase::Failed => {
+            Phase::Idle | Phase::Failed | Phase::SignInRequired => {
                 self.attempt = 0;
                 self.discover(now, &mut out);
             }
@@ -353,29 +428,247 @@ impl Gateway {
     /// Disconnect and stay disconnected. Pending calls fail with [`CallFailure::Disconnected`].
     pub fn stop(&mut self, now: Millis) -> Output {
         let mut out = Output::default();
+        self.halt(now, "client stopped", &mut out);
+        // A sign-in must not outlive the client that would use it (its listener, its deadline).
+        if let Some(auth) = &mut self.auth {
+            let mut a = AuthOutput::default();
+            auth.cancel_sign_in(&mut a);
+            self.auth_output(now, a, &mut out);
+        }
+        let mut rest = RestOutput::default();
+        self.rest.stop(&mut rest);
+        self.rest_output(now, rest, &mut out);
+        self.set_status(Status::Idle, &mut out);
+        out
+    }
+
+    /// Leave the current phase for `Idle` without reconnecting: close the socket, disarm timers,
+    /// fail pending calls.
+    fn halt(&mut self, now: Millis, reason: &str, out: &mut Output) {
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Connecting { mut channel, ready_timer } => {
                 out.effects.push(Effect::TimerCancel { timer: ready_timer });
-                let closed = channel.close("client stopped");
-                self.channel_output(now, closed, &mut out);
+                let closed = channel.close(reason);
+                self.channel_output(now, closed, out);
             }
             Phase::Ready { mut channel, .. } => {
-                let closed = channel.close("client stopped");
-                self.channel_output(now, closed, &mut out);
+                let closed = channel.close(reason);
+                self.channel_output(now, closed, out);
             }
             Phase::Backoff { timer } | Phase::UpdateWait { timer } => {
+                out.effects.push(Effect::TimerCancel { timer });
+            }
+            Phase::Authorizing(Mint { step: MintStep::Retry(timer), .. }) => {
                 out.effects.push(Effect::TimerCancel { timer });
             }
             _ => {}
         }
         self.phase = Phase::Idle;
-        let mut rest = RestOutput::default();
-        self.rest.stop(&mut rest);
-        out.absorb_rest(rest);
-        self.fail_requests(&mut out);
+        self.fail_requests(out);
         self.parked.clear();
-        self.set_status(Status::Idle, &mut out);
+    }
+
+    // ── remote OAuth sign-in ────────────────────────────────────────────────
+
+    /// Sign in to this remote OAuth gateway in the system browser (one already running is
+    /// abandoned). `seed`: fresh randomness from the platform. Progress arrives as
+    /// [`GatewayEvent::SignIn`], the tokens to store as [`GatewayEvent::Auth`]; a connection
+    /// waiting for a sign-in then connects. Not an OAuth gateway: `false`, nothing happens.
+    pub fn sign_in(&mut self, now: Millis, seed: &LoginSeed, provider: Option<&str>) -> (bool, Output) {
+        let mut out = Output::default();
+        let Some(auth) = &mut self.auth else { return (false, out) };
+        let mut a = AuthOutput::default();
+        auth.sign_in(&mut self.ids, seed, provider.map(str::to_owned), &mut a);
+        self.auth_output(now, a, &mut out);
+        (true, out)
+    }
+
+    /// Abandon a sign-in in progress (one whose tokens are already being stored still lands).
+    pub fn cancel_sign_in(&mut self, now: Millis) -> Output {
+        let mut out = Output::default();
+        if let Some(auth) = &mut self.auth {
+            let mut a = AuthOutput::default();
+            auth.cancel_sign_in(&mut a);
+            self.auth_output(now, a, &mut out);
+        }
         out
+    }
+
+    /// Whether a sign-in is in progress.
+    pub fn signing_in(&self) -> bool {
+        self.auth.as_ref().is_some_and(Auth::signing_in)
+    }
+
+    /// Whether this is a remote OAuth gateway holding a sign-in.
+    pub fn signed_in(&self) -> bool {
+        self.auth.as_ref().is_some_and(Auth::signed_in)
+    }
+
+    /// Forget the sign-in (here and in the shared store) and disconnect. A stopped client stays
+    /// stopped.
+    pub fn sign_out(&mut self, now: Millis) -> Output {
+        let mut out = Output::default();
+        if self.auth.is_none() {
+            return out;
+        }
+        let active = !matches!(self.phase, Phase::Idle);
+        self.halt(now, "signed out", &mut out);
+        if let Some(auth) = &mut self.auth {
+            let mut a = AuthOutput::default();
+            auth.sign_out(&mut self.ids, &mut a);
+            self.auth_output(now, a, &mut out);
+        }
+        if active {
+            self.sign_in_required("Signed out of this gateway: sign in to connect.".into(), &mut out);
+        }
+        out
+    }
+
+    /// Adopt the sign-in the shared store holds now, as the caller read it (`None`: it is gone),
+    /// for a caller that watches the store. The set already held changes nothing. A connection
+    /// waiting for a sign-in connects when one arrives.
+    pub fn set_tokens(&mut self, now: Millis, tokens: Option<TokenSet>) -> Output {
+        let mut out = Output::default();
+        let Some(auth) = &mut self.auth else { return out };
+        let mut a = AuthOutput::default();
+        auth.set_tokens(tokens, &mut a);
+        self.auth_output(now, a, &mut out);
+        out
+    }
+
+    /// Re-anchor the Unix time of the driver's clock (token expiries are Unix times).
+    pub fn set_wall_clock(&mut self, now: Millis, unix_ms: u64) {
+        if let Some(auth) = &mut self.auth {
+            auth.set_wall_clock(WallClock { at: now, unix_ms });
+        }
+    }
+
+    fn resume_after_sign_in(&mut self, now: Millis, out: &mut Output) {
+        if matches!(self.phase, Phase::SignInRequired) {
+            self.attempt = 0;
+            self.discover(now, out);
+        }
+    }
+
+    /// Route what the sign-in produced: effects, progress, and the access tokens (or refusals) it
+    /// hands out.
+    fn auth_output(&mut self, now: Millis, a: AuthOutput, out: &mut Output) {
+        out.effects.extend(a.effects);
+        out.events.extend(a.sign_in.into_iter().map(GatewayEvent::SignIn));
+        let signed_in = a.signed_in;
+        for (waiter, grant) in a.grants {
+            match waiter {
+                Waiter::Connect(generation) => self.mint_granted(now, generation, grant, out),
+                Waiter::Rest(id) => {
+                    let mut rest = RestOutput::default();
+                    self.rest.granted(id, grant, &mut self.ids, &mut rest);
+                    self.rest_output(now, rest, out);
+                }
+            }
+        }
+        if signed_in {
+            self.resume_after_sign_in(now, out);
+        }
+    }
+
+    /// Route what the REST calls produced, handing their access requests to the sign-in.
+    fn rest_output(&mut self, now: Millis, rest: RestOutput, out: &mut Output) {
+        out.effects.extend(rest.effects);
+        out.events.extend(rest.done.into_iter().map(|(id, result)| GatewayEvent::Rest { id, result }));
+        for (id, rejected) in rest.access {
+            self.request_access(now, Waiter::Rest(id), rejected, out);
+        }
+    }
+
+    fn request_access(&mut self, now: Millis, waiter: Waiter, rejected: Option<Sensitive<String>>, out: &mut Output) {
+        let Some(auth) = &mut self.auth else { return };
+        let mut a = AuthOutput::default();
+        auth.access(now, &mut self.ids, waiter, rejected.as_ref(), &mut a);
+        self.auth_output(now, a, out);
+    }
+
+    fn sign_in_required(&mut self, reason: String, out: &mut Output) {
+        self.phase = Phase::SignInRequired;
+        self.set_status(Status::SignInRequired { reason }, out);
+    }
+
+    /// Start minting the socket's ticket (remote OAuth).
+    fn begin_mint(&mut self, now: Millis, out: &mut Output) {
+        self.mint_generation += 1;
+        let generation = self.mint_generation;
+        self.phase = Phase::Authorizing(Mint { generation, attempt: 1, rejected: None, step: MintStep::Access });
+        self.set_status(Status::Minting, out);
+        self.request_access(now, Waiter::Connect(generation), None, out);
+    }
+
+    /// The sign-in answered the mint's request for an access token.
+    fn mint_granted(&mut self, now: Millis, generation: u64, grant: Grant, out: &mut Output) {
+        let Phase::Authorizing(mint) = &mut self.phase else { return };
+        if mint.generation != generation || mint.step != MintStep::Access {
+            return;
+        }
+        match grant {
+            Grant::Access(bearer) => {
+                // The rotation a 401 asked for handed back the token that was refused.
+                if mint.rejected.as_ref() == Some(&bearer) {
+                    return self.sign_in_required(remote::rejected_message(401, true), out);
+                }
+                let Some(remote) = &self.remote else { return };
+                let op = self.ids.op();
+                out.effects.push(remote::mint_effect(op, &remote.base_url, &remote.headers, &bearer));
+                mint.step = MintStep::Posting { op, bearer };
+            }
+            Grant::SignedOut(reason) => self.sign_in_required(reason, out),
+            Grant::Failed(reason) => self.mint_transient(now, reason, out),
+        }
+    }
+
+    /// `POST /api/auth/ws-ticket` answered (or failed).
+    fn mint_answered(&mut self, now: Millis, input: Input, out: &mut Output) {
+        let Phase::Authorizing(mint) = &mut self.phase else { return };
+        let MintStep::Posting { bearer, .. } = &mint.step else { return };
+        let bearer = bearer.clone();
+        let response = match input {
+            Input::HttpDone { response, .. } => response,
+            Input::HttpFailed { message, .. } => {
+                return self.mint_transient(now, format!("ws-ticket: {message}"), out);
+            }
+            _ => return,
+        };
+        match rest::read_response(&response) {
+            Ok(body) => match body.0.get("ticket").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                Some(ticket) => {
+                    let ticket = Sensitive(ticket.to_owned());
+                    self.dial_remote(now, ("ticket", ticket), out);
+                }
+                None => self.mint_transient(now, "Gateway did not return a WS ticket.".into(), out),
+            },
+            Err(RestError::Status { status: 401, .. }) if mint.rejected.is_none() => {
+                // The gate never rotates a bearer itself: rotate once, then mint again.
+                mint.rejected = Some(bearer.clone());
+                mint.step = MintStep::Access;
+                let generation = mint.generation;
+                self.request_access(now, Waiter::Connect(generation), Some(bearer), out);
+            }
+            Err(RestError::Status { status: status @ (401 | 403), .. }) => {
+                let rotated = mint.rejected.is_some();
+                self.sign_in_required(remote::rejected_message(status, rotated), out);
+            }
+            Err(e) => self.mint_transient(now, format!("ws-ticket: {}", rest::brief(&e)), out),
+        }
+    }
+
+    /// A mint failure that may pass: try again shortly, at most [`remote::MINT_ATTEMPTS`] times,
+    /// then back off like any failed connection.
+    fn mint_transient(&mut self, now: Millis, reason: String, out: &mut Output) {
+        let Phase::Authorizing(mint) = &mut self.phase else { return };
+        if mint.attempt >= remote::MINT_ATTEMPTS {
+            return self.back_off(now, reason, out);
+        }
+        let timer = self.ids.timer();
+        out.effects.push(Effect::TimerSet { timer, at: now.plus(remote::mint_retry_delay_ms(mint.attempt)) });
+        mint.attempt += 1;
+        mint.step = MintStep::Retry(timer);
     }
 
     /// Track a session living in `profile` (`None`: the launch profile): replay what it misses
@@ -432,11 +725,11 @@ impl Gateway {
 
     /// Call the gateway's HTTP API. The answer arrives as [`GatewayEvent::Rest`] (immediately,
     /// with [`RestError::NotReady`], when no gateway was discovered yet).
-    pub fn request(&mut self, request: RestRequest) -> (RestId, Output) {
+    pub fn request(&mut self, now: Millis, request: RestRequest) -> (RestId, Output) {
         let mut rest = RestOutput::default();
         let id = self.rest.request(&mut self.ids, request, &mut rest);
         let mut out = Output::default();
-        out.absorb_rest(rest);
+        self.rest_output(now, rest, &mut out);
         (id, out)
     }
 
@@ -464,6 +757,20 @@ impl Gateway {
     /// Feed one driver input.
     pub fn handle(&mut self, now: Millis, input: Input) -> Output {
         let mut out = Output::default();
+        if let Some(auth) = self.auth.as_mut().filter(|a| a.owns(&input)) {
+            let mut a = AuthOutput::default();
+            auth.handle(now, &mut self.ids, input, &mut a);
+            self.auth_output(now, a, &mut out);
+            return out;
+        }
+        if self.mint_waits_for(&input) {
+            if let Input::TimerFired { .. } = input {
+                self.mint_retry(now, &mut out);
+            } else {
+                self.mint_answered(now, input, &mut out);
+            }
+            return out;
+        }
         let connection_discovery = match self.phase {
             Phase::Discovering { op, .. } => Some(op),
             _ => None,
@@ -483,9 +790,28 @@ impl Gateway {
         if let Some(rest_input) = rest_input {
             let mut rest = RestOutput::default();
             self.rest.handle(now, &mut self.ids, rest_input, connection_discovery, &mut rest);
-            out.absorb_rest(rest);
+            self.rest_output(now, rest, &mut out);
         }
         out
+    }
+
+    /// Whether the remote ticket mint waits for this input (its HTTP answer or retry timer).
+    fn mint_waits_for(&self, input: &Input) -> bool {
+        let Phase::Authorizing(mint) = &self.phase else { return false };
+        match (&mint.step, input) {
+            (MintStep::Posting { op, .. }, Input::HttpDone { op: o, .. } | Input::HttpFailed { op: o, .. }) => op == o,
+            (MintStep::Retry(timer), Input::TimerFired { timer: t }) => timer == t,
+            _ => false,
+        }
+    }
+
+    /// The mint's retry delay passed: a fresh attempt, with its own rotation allowance.
+    fn mint_retry(&mut self, now: Millis, out: &mut Output) {
+        let Phase::Authorizing(mint) = &mut self.phase else { return };
+        mint.rejected = None;
+        mint.step = MintStep::Access;
+        let generation = mint.generation;
+        self.request_access(now, Waiter::Connect(generation), None, out);
     }
 
     /// An input for the connection itself.
@@ -595,13 +921,24 @@ impl Gateway {
         self.phase = Phase::Failed;
         let mut rest = RestOutput::default();
         self.rest.stop(&mut rest);
-        out.absorb_rest(rest);
+        // Nothing waits on the sign-in once every call ended.
+        out.effects.extend(rest.effects);
+        out.events.extend(rest.done.into_iter().map(|(id, result)| GatewayEvent::Rest { id, result }));
         self.set_status(Status::Failed { reason }, out);
     }
 
     fn discover(&mut self, now: Millis, out: &mut Output) {
-        self.look(now, out);
-        self.set_status(Status::Discovering, out);
+        let Some(remote) = &self.remote else {
+            self.look(now, out);
+            self.set_status(Status::Discovering, out);
+            return;
+        };
+        // A remote gateway is not discovered: its address is saved.
+        self.rest.origin = Some(remote.base_url.clone());
+        match remote.token.clone() {
+            Some(token) => self.dial_remote(now, ("token", token), out),
+            None => self.begin_mint(now, out),
+        }
     }
 
     /// Issue a discovery without changing the status.
@@ -619,18 +956,44 @@ impl Gateway {
         self.phase = Phase::Discovering { op, start };
     }
 
-    fn dial(&mut self, now: Millis, url: String, ticket: Sensitive<String>, out: &mut Output) {
+    fn next_conn(&mut self) -> ConnId {
         let conn = ConnId(self.next_conn);
         self.next_conn = self.next_conn.wrapping_add(1).max(1);
+        conn
+    }
+
+    /// Open a local gateway's socket with its ticket subprotocol.
+    fn dial(&mut self, now: Millis, url: String, ticket: Sensitive<String>, out: &mut Output) {
+        let conn = self.next_conn();
         out.effects.push(Effect::WsOpen {
             conn,
             url,
             subprotocols: vec![GATEWAY_SUBPROTOCOL.to_owned()],
             secret_subprotocols: vec![Sensitive(format!("hermes-gateway-ticket.{}", ticket.0))],
+            secret_query: Vec::new(),
+            secret_headers: Vec::new(),
         });
+        self.connecting(now, conn, self.config.channel.clone(), out);
+    }
+
+    /// Open a remote gateway's socket with `credential` (`token` or `ticket`) in its query. The
+    /// server selects no subprotocol for it, so none is required.
+    fn dial_remote(&mut self, now: Millis, credential: (&str, Sensitive<String>), out: &mut Output) {
+        if self.remote.is_none() {
+            return;
+        }
+        let conn = self.next_conn();
+        let Some(remote) = &self.remote else { return };
+        out.effects.push(remote::open_effect(conn, &remote.base_url, &remote.headers, credential));
+        let mut channel = self.config.channel.clone();
+        channel.required_subprotocol = None;
+        self.connecting(now, conn, channel, out);
+    }
+
+    fn connecting(&mut self, now: Millis, conn: ConnId, config: ChannelConfig, out: &mut Output) {
         let ready_timer = self.ids.timer();
         out.effects.push(Effect::TimerSet { timer: ready_timer, at: now.plus(self.config.ready_timeout_ms) });
-        let channel = Box::new(Channel::new(conn, self.config.channel.clone()));
+        let channel = Box::new(Channel::new(conn, config));
         self.phase = Phase::Connecting { channel, ready_timer };
         self.set_status(Status::Connecting, out);
     }

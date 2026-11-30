@@ -1,5 +1,21 @@
-//! REST against the local gateway's HTTP API (`hermes_cli/web_routers`), authenticated with a
-//! one-use ticket per attempt.
+//! REST against the gateway's HTTP API (`hermes_cli/web_routers`).
+//!
+//! How a request is authenticated depends on the gateway ([`RestAuth`]): a local one (or one
+//! reached over SSH) takes a one-use ticket per attempt; a remote one in token mode its session
+//! token (`X-Hermes-Session-Token`); a remote one in OAuth mode the sign-in's access token
+//! (`Authorization: Bearer`, see [`crate::oauth`]). Remote requests also carry the connection's
+//! extra headers. Everything below about tickets applies to local gateways only.
+//!
+//! A bearer the auth gate refuses (its structured `{error: unauthenticated | session_expired,
+//! reason}` 401, emitted before any route runs) is rotated once: the gate never rotates one
+//! itself. The request is sent again with the new token only when that is provably safe, as
+//! Electron's `shouldReplayAfterCookie401` decides: the refusal is the gate's and the request is a
+//! `GET` or `HEAD`. Otherwise the 401 is the answer, and the next call uses the rotated token. A
+//! route's own 401 (a gateway connection that is not signed in, a peer refusing) is just the
+//! answer: it says nothing about this app's sign-in.
+//!
+//! A remote path may not leave the saved URL's path prefix (`/hermes/../other` on the same host is
+//! another application).
 //!
 //! Every attempt mints its own ticket ([`Effect::MintTicket`], purpose and profile from
 //! [`grant`]) and sends it once, in `X-Hermes-Gateway-Ticket`: a ticket authenticates exactly one
@@ -34,6 +50,7 @@
 pub(crate) mod grant;
 
 use crate::Ids;
+use crate::oauth::session::Grant;
 use hermes_platform::{
     Effect, HttpFailure, HttpMethod, HttpRequest, HttpResponse, Input, Millis, OpId, Sensitive, TicketFailure,
     TicketRequest, TimerId,
@@ -118,6 +135,11 @@ pub enum RestError {
     /// No ticket could be minted (after one fresh discovery when the channel had failed);
     /// nothing was sent.
     Ticket(String),
+    /// An OAuth gateway with no usable sign-in: sign in. Nothing was sent.
+    SignInRequired(String),
+    /// The sign-in could not be renewed just now (unreachable, a server error); it is kept.
+    /// Nothing was sent.
+    SignInUnavailable(String),
     /// The gateway answered with an error status. `401`: the ticket was refused (or the gateway
     /// drains); `403` with `profile_scope_mismatch`: the request selects another profile than its
     /// ticket's. `body` is the response text.
@@ -138,6 +160,7 @@ impl fmt::Display for RestError {
             RestError::NotReady => f.write_str("no gateway discovered"),
             RestError::InvalidRequest(why) => write!(f, "invalid request: {why}"),
             RestError::Ticket(why) => write!(f, "no ticket: {why}"),
+            RestError::SignInRequired(why) | RestError::SignInUnavailable(why) => f.write_str(why),
             RestError::Status { status, body } => write!(f, "{status}: {body}"),
             RestError::Redirected { status, location } => {
                 write!(f, "redirected (status {status})")?;
@@ -160,6 +183,8 @@ impl fmt::Debug for RestError {
             RestError::NotReady => f.write_str("NotReady"),
             RestError::InvalidRequest(why) => f.debug_tuple("InvalidRequest").field(why).finish(),
             RestError::Ticket(why) => f.debug_tuple("Ticket").field(why).finish(),
+            RestError::SignInRequired(why) => f.debug_tuple("SignInRequired").field(why).finish(),
+            RestError::SignInUnavailable(why) => f.debug_tuple("SignInUnavailable").field(why).finish(),
             RestError::Status { status, body } => {
                 f.debug_struct("Status").field("status", status).field("body", &Len(body.len())).finish()
             }
@@ -200,6 +225,8 @@ enum Step {
         origin: String,
     },
     Sending(OpId),
+    /// Waiting for the sign-in's access token.
+    Authorizing,
     /// Waiting for a discovery (REST's own, or the connection's).
     Rediscovering(OpId),
     Waiting(TimerId),
@@ -209,7 +236,7 @@ impl Step {
     fn op(&self) -> Option<OpId> {
         match self {
             Step::Minting { op, .. } | Step::Sending(op) | Step::Rediscovering(op) => Some(*op),
-            Step::Waiting(_) => None,
+            Step::Waiting(_) | Step::Authorizing => None,
         }
     }
 }
@@ -217,11 +244,31 @@ impl Step {
 #[derive(Debug)]
 struct Call {
     request: RestRequest,
-    ticket: TicketRequest,
+    /// The ticket a local gateway wants (`None` for a remote one).
+    ticket: Option<TicketRequest>,
     /// Retries used.
     retries: u32,
     rediscovered: bool,
+    /// The bearer the attempt in flight carries (OAuth only).
+    bearer: Option<Sensitive<String>>,
+    /// A 401 already earned this call its one rotation.
+    rotated: bool,
+    /// While that rotation is pending: the bearer refused, and the 401 that stands if the rotation
+    /// hands it back.
+    refused: Option<(Sensitive<String>, RestError)>,
     step: Step,
+}
+
+/// How requests are authenticated.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum RestAuth {
+    /// A one-use ticket per attempt (a local gateway, or one over SSH).
+    #[default]
+    Ticket,
+    /// These headers on every attempt (a remote gateway in token mode).
+    Static(Vec<(String, Sensitive<String>)>),
+    /// The sign-in's access token, plus these headers (a remote gateway in OAuth mode).
+    Bearer(Vec<(String, Sensitive<String>)>),
 }
 
 /// What the REST calls produced.
@@ -229,13 +276,16 @@ struct Call {
 pub(crate) struct RestOutput {
     pub effects: Vec<Effect>,
     pub done: Vec<(RestId, RestResult)>,
+    /// Calls asking for the access token (and the one the gateway rejected, if any).
+    pub access: Vec<(RestId, Option<Sensitive<String>>)>,
 }
 
 /// The REST calls in flight.
 #[derive(Debug, Default)]
 pub(crate) struct Rest {
-    /// The HTTP API of the gateway last discovered.
+    /// The HTTP API of the gateway last discovered (a remote gateway's base URL).
     pub origin: Option<String>,
+    pub auth: RestAuth,
     next_id: u64,
     calls: BTreeMap<RestId, Call>,
     /// REST's own discovery in flight, shared by every call waiting for one.
@@ -247,16 +297,27 @@ impl Rest {
     pub fn request(&mut self, ids: &mut Ids, request: RestRequest, out: &mut RestOutput) -> RestId {
         self.next_id += 1;
         let id = RestId(self.next_id);
-        let ticket = match self.url(&request.path) {
-            Ok(url) => {
-                grant::ticket_for(request.method, &url, request.body.as_ref()).map_err(RestError::InvalidRequest)
-            }
-            Err(e) => Err(e),
+        let ticket = match (self.url(&request.path), &self.auth) {
+            (Ok(url), RestAuth::Ticket) => grant::ticket_for(request.method, &url, request.body.as_ref())
+                .map(Some)
+                .map_err(RestError::InvalidRequest),
+            (Ok(_), RestAuth::Static(_) | RestAuth::Bearer(_)) => Ok(None),
+            (Err(e), _) => Err(e),
         };
         match ticket {
             Ok(ticket) => {
                 let step = Step::Waiting(TimerId(0));
-                self.calls.insert(id, Call { request, ticket, retries: 0, rediscovered: false, step });
+                let call = Call {
+                    request,
+                    ticket,
+                    retries: 0,
+                    rediscovered: false,
+                    bearer: None,
+                    rotated: false,
+                    refused: None,
+                    step,
+                };
+                self.calls.insert(id, call);
                 self.mint(id, ids, out);
             }
             Err(e) => out.done.push((id, Err(e))),
@@ -310,8 +371,7 @@ impl Rest {
             }
             Input::HttpDone { op, response } => {
                 if let Some(id) = self.find(|s| *s == Step::Sending(op)) {
-                    self.calls.remove(&id);
-                    out.done.push((id, read_response(&response)));
+                    self.answered(id, &response, out);
                 }
             }
             Input::HttpFailed { op, failure, message } => {
@@ -379,6 +439,10 @@ impl Rest {
         if !matches!(joined.scheme(), "http" | "https") || joined.origin() != base.origin() {
             return Err(invalid("the path leaves the gateway's origin"));
         }
+        let prefix = base.path().trim_end_matches('/');
+        if !joined.path().starts_with(&format!("{prefix}/")) {
+            return Err(invalid("the path leaves the gateway's path prefix"));
+        }
         Ok(joined)
     }
 
@@ -386,7 +450,8 @@ impl Rest {
         Rest::url_on(self.origin.as_deref().ok_or(RestError::NotReady)?, path)
     }
 
-    /// Ask for a ticket for the current origin.
+    /// Get the attempt's credential: a ticket for the current origin, the session token at once,
+    /// or the sign-in's access token.
     fn mint(&mut self, id: RestId, ids: &mut Ids, out: &mut RestOutput) {
         let Some(origin) = self.origin.clone() else {
             self.calls.remove(&id);
@@ -394,9 +459,63 @@ impl Rest {
             return;
         };
         let Some(call) = self.calls.get_mut(&id) else { return };
-        let op = ids.op();
-        call.step = Step::Minting { op, origin };
-        out.effects.push(Effect::MintTicket { op, ticket: call.ticket.clone() });
+        match (&self.auth, &call.ticket) {
+            (RestAuth::Ticket, Some(ticket)) => {
+                let op = ids.op();
+                out.effects.push(Effect::MintTicket { op, ticket: ticket.clone() });
+                call.step = Step::Minting { op, origin };
+            }
+            (RestAuth::Static(headers), _) => {
+                let headers = headers.clone();
+                self.dispatch(id, ids, &origin, headers, out);
+            }
+            (RestAuth::Bearer(_), _) => {
+                call.step = Step::Authorizing;
+                out.access.push((id, None));
+            }
+            // A call made for another kind of gateway than the current one: it cannot be sent.
+            (RestAuth::Ticket, None) => {
+                self.calls.remove(&id);
+                out.done.push((id, Err(RestError::NotReady)));
+            }
+        }
+    }
+
+    /// The sign-in answered call `id`'s request for its access token.
+    pub fn granted(&mut self, id: RestId, grant: Grant, ids: &mut Ids, out: &mut RestOutput) {
+        let Some(call) = self.calls.get_mut(&id) else { return };
+        if call.step != Step::Authorizing {
+            return;
+        }
+        let (RestAuth::Bearer(headers), Some(origin)) = (&self.auth, self.origin.clone()) else {
+            self.calls.remove(&id);
+            out.done.push((id, Err(RestError::NotReady)));
+            return;
+        };
+        match grant {
+            Grant::Access(token) => {
+                // The rotation a 401 asked for handed back the refused token: that 401 stands.
+                if let Some((refused, error)) = call.refused.take()
+                    && refused == token
+                {
+                    self.calls.remove(&id);
+                    out.done.push((id, Err(error)));
+                    return;
+                }
+                let mut secret = headers.clone();
+                secret.push(("Authorization".into(), Sensitive(format!("Bearer {}", token.0))));
+                call.bearer = Some(token);
+                self.dispatch(id, ids, &origin, secret, out);
+            }
+            Grant::SignedOut(why) => {
+                self.calls.remove(&id);
+                out.done.push((id, Err(RestError::SignInRequired(why))));
+            }
+            Grant::Failed(why) => {
+                self.calls.remove(&id);
+                out.done.push((id, Err(RestError::SignInUnavailable(why))));
+            }
+        }
     }
 
     /// Spend `ticket` on one attempt. It moves into the effect: the core keeps no copy. A ticket
@@ -408,7 +527,21 @@ impl Rest {
             drop(ticket);
             return self.mint(id, ids, out);
         }
-        let url = match Rest::url_on(minted_on, &call.request.path) {
+        let minted_on = minted_on.clone();
+        self.dispatch(id, ids, &minted_on, vec![(TICKET_HEADER.into(), ticket)], out);
+    }
+
+    /// Send one attempt of call `id` to `origin` with these credentials.
+    fn dispatch(
+        &mut self,
+        id: RestId,
+        ids: &mut Ids,
+        origin: &str,
+        secret_headers: Vec<(String, Sensitive<String>)>,
+        out: &mut RestOutput,
+    ) {
+        let Some(call) = self.calls.get(&id) else { return };
+        let url = match Rest::url_on(origin, &call.request.path) {
             Ok(url) => url,
             Err(e) => {
                 self.calls.remove(&id);
@@ -426,11 +559,34 @@ impl Rest {
             // Electron sends this on every request, body or not; the gateway reads a JSON body's
             // `profile` to check the ticket's scope.
             headers: vec![("Content-Type".into(), "application/json".into())],
-            secret_headers: vec![(TICKET_HEADER.into(), ticket)],
+            secret_headers,
             body: request.body.as_ref().map(|b| b.to_string().into_bytes()),
             timeout_ms: request.timeout_ms.filter(|t| *t > 0).unwrap_or(DEFAULT_TIMEOUT_MS),
         };
         out.effects.push(Effect::Http { op, request });
+    }
+
+    /// A response arrived for call `id`. A bearer's first 401 asks for a rotation, and the call
+    /// waits for it when it may be sent again; otherwise the response is the answer.
+    fn answered(&mut self, id: RestId, response: &HttpResponse, out: &mut RestOutput) {
+        let Some(call) = self.calls.get_mut(&id) else { return };
+        let result = read_response(response);
+        if let (Err(error @ RestError::Status { status: 401, .. }), Some(bearer)) = (&result, &call.bearer)
+            && !call.rotated
+            && gate_refusal(&response.body)
+        {
+            call.rotated = true;
+            out.access.push((id, Some(bearer.clone())));
+            if matches!(call.request.method, HttpMethod::Get | HttpMethod::Head) {
+                call.refused = Some((bearer.clone(), error.clone()));
+                call.step = Step::Authorizing;
+                return;
+            }
+            // Not safe to send again: the rotation serves the next call (this one's grant finds no
+            // call and is dropped).
+        }
+        self.calls.remove(&id);
+        out.done.push((id, result));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -500,8 +656,30 @@ impl Rest {
     }
 }
 
+/// The auth gate's own structured 401 (`shouldReplayAfterCookie401`'s pre-effect evidence: the
+/// gate runs before any route handler).
+fn gate_refusal(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|b| {
+        matches!(b.get("error").and_then(Value::as_str), Some("unauthenticated" | "session_expired"))
+            && b.get("reason").and_then(Value::as_str).is_some_and(|r| !r.is_empty())
+    })
+}
+
+/// A failed answer, said without its body (an error page may echo what was sent, credentials
+/// included): for messages built from auth endpoints' answers.
+pub(crate) fn brief(error: &RestError) -> String {
+    match error {
+        RestError::Status { status, .. } => format!("HTTP {status}"),
+        RestError::Redirected { status, .. } => format!("a redirect (HTTP {status})"),
+        RestError::Html { status } => format!("an HTML page (HTTP {status})"),
+        RestError::InvalidJson { status, .. } => format!("a body that is not JSON (HTTP {status})"),
+        RestError::Transport { failure, message } => format!("{failure:?}: {message}"),
+        other => other.to_string(),
+    }
+}
+
 /// `fetchJson`'s reading of a response.
-fn read_response(response: &HttpResponse) -> RestResult {
+pub(crate) fn read_response(response: &HttpResponse) -> RestResult {
     let status = response.status;
     let text = String::from_utf8_lossy(&response.body);
     if status >= 400 {

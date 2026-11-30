@@ -142,6 +142,8 @@ async fn connect(url: &str, ticket: Sensitive<String>, conn: ConnId) -> R<(Conn,
         url: url.to_owned(),
         subprotocols: vec![GATEWAY_SUBPROTOCOL.into()],
         secret_subprotocols: vec![Sensitive(format!("hermes-gateway-ticket.{}", ticket.0))],
+        secret_query: Vec::new(),
+        secret_headers: Vec::new(),
     });
     let deadline = Instant::now() + Duration::from_secs(20);
     while !c.frames.iter().any(|f| f.kind == "gateway.ready") {

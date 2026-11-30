@@ -25,6 +25,8 @@ fn open(conn: ConnId, url: String) -> Effect {
         url,
         subprotocols: vec!["hermes-gateway-v1".into()],
         secret_subprotocols: vec![Sensitive("hermes-gateway-ticket.t".into())],
+        secret_query: Vec::new(),
+        secret_headers: Vec::new(),
     }
 }
 
@@ -112,4 +114,129 @@ async fn timers_fire_and_cancelled_timers_do_not() {
     assert_eq!(next(&mut rx).await, Input::TimerFired { timer: a });
     let quiet = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
     assert!(quiet.is_err(), "the cancelled timer stayed silent");
+}
+
+/// A TLS server on `127.0.0.1` presenting a self-signed certificate for `localhost`, which no
+/// system trust store knows. It accepts one connection and tries the handshake.
+async fn untrusted_tls_server() -> std::net::SocketAddr {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("certificate");
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key)
+        .expect("server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let _ = acceptor.accept(tcp).await;
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn wss_and_https_verify_against_the_system_trust_store() {
+    let addr = untrusted_tls_server().await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut driver = Driver::new(tx);
+    let conn = ConnId(3);
+    driver.execute(Effect::WsOpen {
+        conn,
+        url: format!("wss://localhost:{}/api/ws", addr.port()),
+        subprotocols: Vec::new(),
+        secret_subprotocols: Vec::new(),
+        secret_query: vec![("token".into(), Sensitive("tls-secret".into()))],
+        secret_headers: Vec::new(),
+    });
+    match next(&mut rx).await {
+        Input::WsFailed { conn: c, message } => {
+            assert_eq!(c, conn);
+            assert!(message.starts_with("TLS:"), "{message}");
+            assert!(!message.contains("tls-secret"), "{message}");
+        }
+        other => panic!("an untrusted certificate must not open: {other:?}"),
+    }
+    let op = hermes_platform::OpId(1);
+    driver.execute(Effect::Http {
+        op,
+        request: hermes_platform::HttpRequest {
+            method: hermes_platform::HttpMethod::Get,
+            url: format!("https://localhost:{}/api/status", addr.port()),
+            headers: Vec::new(),
+            secret_headers: Vec::new(),
+            body: None,
+            timeout_ms: 5_000,
+        },
+    });
+    assert!(
+        matches!(next(&mut rx).await, Input::HttpFailed { op: o, failure: hermes_platform::HttpFailure::Other, .. } if o == op),
+        "a TLS failure is not retried"
+    );
+}
+
+#[tokio::test]
+async fn the_query_credential_and_secret_headers_reach_the_upgrade_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut seen = (String::new(), None, None, None);
+        let ws = tokio_tungstenite::accept_hdr_async(tcp, |req: &Request, resp: Response| {
+            let header = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
+            seen = (req.uri().to_string(), header("x-test-header"), header("sec-websocket-protocol"), header("origin"));
+            Ok(resp)
+        })
+        .await
+        .expect("handshake");
+        drop(ws);
+        seen
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut driver = Driver::new(tx);
+    let conn = ConnId(4);
+    driver.execute(Effect::WsOpen {
+        conn,
+        url: format!("ws://{addr}/gw/api/ws"),
+        subprotocols: Vec::new(),
+        secret_subprotocols: Vec::new(),
+        secret_query: vec![("token".into(), Sensitive("a b&c".into()))],
+        secret_headers: vec![("X-Test-Header".into(), Sensitive("hv".into()))],
+    });
+    assert_eq!(next(&mut rx).await, Input::WsOpened { conn, protocol: None });
+    let (target, header, protocol, origin) = server.await.expect("server");
+    assert_eq!(target, "/gw/api/ws?token=a+b%26c");
+    assert_eq!(header.as_deref(), Some("hv"));
+    assert_eq!((protocol, origin), (None, None));
+}
+
+#[tokio::test]
+async fn the_sign_in_listener_answers_on_loopback_only_and_closes_when_told() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut driver = Driver::new(tx);
+    let op = hermes_platform::OpId(9);
+    driver.execute(Effect::LoopbackListen { op });
+    let Input::LoopbackListening { op: o, port } = next(&mut rx).await else { panic!("not listening") };
+    assert_eq!(o, op);
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tcp.write_all(b"GET /callback?code=c&state=s HTTP/1.1\r\nHost: x\r\n\r\n").await.expect("send");
+    let mut page = String::new();
+    tcp.read_to_string(&mut page).await.expect("page");
+    assert!(page.starts_with("HTTP/1.1 200") && page.contains("no-store") && !page.contains("code=c"), "{page}");
+    assert_eq!(
+        next(&mut rx).await,
+        Input::LoopbackRequest { op, target: Sensitive("/callback?code=c&state=s".into()) }
+    );
+
+    driver.execute(Effect::LoopbackClose { op });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+        assert!(tokio::time::Instant::now() < deadline, "the listener outlived its close");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

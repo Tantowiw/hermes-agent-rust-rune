@@ -10,8 +10,9 @@
 //! `web_sys`, and makes every protocol rule testable with plain values and a fake clock.
 //!
 //! Fase 0 defined the WebSocket, timer and ticket effects the gateway channel needs; Fase 1 adds
-//! HTTP ([`http`]). Shared stores, secrets, audio and PTY effects join as their phases start
-//! (plan §2.4).
+//! HTTP ([`http`]) and what an OAuth sign-in needs from the platform: a loopback listener for the
+//! redirect and the system browser (RFC 8252). Shared stores, secrets, audio and PTY effects join
+//! as their phases start (plan §2.4).
 //!
 //! # Ids
 //!
@@ -156,9 +157,19 @@ pub struct TicketRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// Open a WebSocket offering `subprotocols` followed by `secret_subprotocols` (such as
-    /// `hermes-gateway-ticket.<ticket>`). Answer with [`Input::WsOpened`], or with
+    /// `hermes-gateway-ticket.<ticket>`), with `secret_query` appended to `url`'s query
+    /// (form-encoded, such as a remote gateway's `?token=` / `?ticket=`) and `secret_headers` on
+    /// the upgrade request (a saved connection's extra headers). `url` itself never carries a
+    /// credential. No `Origin` header. Answer with [`Input::WsOpened`], or with
     /// [`Input::WsFailed`] / [`Input::WsClosed`] if it never opens.
-    WsOpen { conn: ConnId, url: String, subprotocols: Vec<String>, secret_subprotocols: Vec<Sensitive<String>> },
+    WsOpen {
+        conn: ConnId,
+        url: String,
+        subprotocols: Vec<String>,
+        secret_subprotocols: Vec<Sensitive<String>>,
+        secret_query: Vec<(String, Sensitive<String>)>,
+        secret_headers: Vec<(String, Sensitive<String>)>,
+    },
     /// Send one text frame on an open socket.
     WsSendText { conn: ConnId, text: String },
     /// Close a socket. No further input is expected for this connection; any that arrives is
@@ -178,6 +189,47 @@ pub enum Effect {
     /// Send one HTTP request (see [`http`]). Answer with [`Input::HttpDone`] or
     /// [`Input::HttpFailed`].
     Http { op: OpId, request: HttpRequest },
+    /// Listen on an ephemeral port of `127.0.0.1` for an OAuth redirect (RFC 8252 §7.3). Answer
+    /// with [`Input::LoopbackListening`] (or [`Input::LoopbackFailed`]), then one
+    /// [`Input::LoopbackRequest`] per request the browser sends, each answered with a page that
+    /// only says the sign-in may continue in the app, until [`Effect::LoopbackClose`].
+    LoopbackListen { op: OpId },
+    /// Stop listening. No further input arrives for this listener.
+    LoopbackClose { op: OpId },
+    /// Open `url` in the system browser (a sign-in page; it carries the sign-in's `state`).
+    /// Answer only on failure, with [`Input::BrowserFailed`].
+    OpenBrowser { op: OpId, url: Sensitive<String> },
+    /// Read saved connection `connection`'s OAuth sign-in from the machine's shared token store,
+    /// only as issued by the URL the connection names now. Answer with [`Input::SignInRead`].
+    ReadSignIn { op: OpId, connection: String },
+    /// Change saved connection `connection`'s sign-in in the shared store. Answer with
+    /// [`Input::SignInWritten`]. Writes of one connection land in the order they were asked for.
+    WriteSignIn { op: OpId, connection: String, write: SignInWrite },
+}
+
+/// A change to a saved connection's OAuth sign-in. Sets are the store's JSON text (camelCase
+/// `NativeTokenSet`); `issued_by` is the gateway URL they came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignInWrite {
+    /// A completed sign-in: refused when the connection names another URL now.
+    SignedIn { tokens: Sensitive<String>, issued_by: String },
+    /// A rotation of the set whose access token is `replaces`: lands only while the store holds
+    /// that one (other apps write the same store).
+    Rotated { tokens: Sensitive<String>, replaces: Sensitive<String>, issued_by: String },
+    /// The gateway ended the sign-in whose access token is `rejected`: forgotten only while the
+    /// store holds that one.
+    Dropped { rejected: Sensitive<String> },
+    /// The user signed out.
+    SignedOut,
+}
+
+/// What a [`SignInWrite`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignInStored {
+    Landed,
+    /// The store holds another set (or none) than the write expected: nothing was written. The
+    /// store's set, as JSON text.
+    Superseded(Sensitive<Option<String>>),
 }
 
 /// Why discovery failed, as far as retrying is concerned.
@@ -238,6 +290,21 @@ pub enum Input {
     HttpDone { op: OpId, response: HttpResponse },
     /// An HTTP request got no response.
     HttpFailed { op: OpId, failure: HttpFailure, message: String },
+    /// The loopback listener is up on `127.0.0.1:<port>`.
+    LoopbackListening { op: OpId, port: u16 },
+    /// A request reached the loopback listener: its request target (path and query), which may
+    /// carry an authorization code.
+    LoopbackRequest { op: OpId, target: Sensitive<String> },
+    /// The loopback listener could not start, or stopped by itself.
+    LoopbackFailed { op: OpId, message: String },
+    /// The system browser could not be opened.
+    BrowserFailed { op: OpId, message: String },
+    /// The stored sign-in (JSON text; `None`: none for the URL the connection names), or why it
+    /// could not be read.
+    SignInRead { op: OpId, result: Result<Sensitive<Option<String>>, String> },
+    /// What a [`Effect::WriteSignIn`] found, or why nothing was written (the message is for the
+    /// user: a re-pointed connection, a busy store).
+    SignInWritten { op: OpId, result: Result<SignInStored, String> },
 }
 
 #[cfg(test)]
@@ -278,8 +345,11 @@ mod tests {
             url: "ws://127.0.0.1/api/ws".into(),
             subprotocols: vec!["hermes-gateway-v1".into()],
             secret_subprotocols: vec![Sensitive("hermes-gateway-ticket.t0p-secret".into())],
+            secret_query: vec![("token".into(), Sensitive("t0p-secret".into()))],
+            secret_headers: vec![("CF-Access-Client-Secret".into(), Sensitive("t0p-secret".into()))],
         };
-        for text in [format!("{input:?}"), format!("{effect:?}")] {
+        let callback = Input::LoopbackRequest { op: OpId(2), target: Sensitive("/callback?code=t0p-secret".into()) };
+        for text in [format!("{input:?}"), format!("{effect:?}"), format!("{callback:?}")] {
             assert!(!text.contains("t0p-secret"), "{text}");
             assert!(text.contains("<redacted>"));
         }

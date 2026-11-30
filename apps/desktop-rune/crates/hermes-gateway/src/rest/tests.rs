@@ -57,7 +57,7 @@ impl H {
     }
 
     fn request(&mut self, request: RestRequest) -> RestId {
-        let (id, out) = self.gw.request(request);
+        let (id, out) = self.gw.request(Millis(self.now), request);
         self.take(out);
         id
     }
@@ -373,7 +373,7 @@ fn a_refusal_naming_the_request_is_final_and_a_failed_rediscovery_too() {
 #[test]
 fn nothing_is_minted_before_discovery_or_for_a_path_off_the_origin() {
     let mut gw = Gateway::new(GatewayConfig::new(ChannelConfig::new(None)));
-    let (id, out) = gw.request(RestRequest::get("/api/status"));
+    let (id, out) = gw.request(Millis(0), RestRequest::get("/api/status"));
     assert!(out.effects.is_empty());
     assert_eq!(out.events, [GatewayEvent::Rest { id, result: Err(RestError::NotReady) }]);
 
@@ -422,7 +422,7 @@ fn stopping_ends_every_call_not_on_the_wire_and_sends_no_more() {
     h.feed(Input::Discovered { op: rest_discovery, url, api_origin: ORIGIN.into(), instance_id: "i".into() });
     assert!(h.effects.is_empty(), "{:?}", h.effects);
     assert_eq!(h.gw.api_origin(), None);
-    let (id, out) = h.gw.request(RestRequest::get("/api/status"));
+    let (id, out) = h.gw.request(Millis(0), RestRequest::get("/api/status"));
     assert_eq!(out.events, [GatewayEvent::Rest { id, result: Err(RestError::NotReady) }]);
 
     // The call on the wire still ends, and is not retried.
@@ -442,7 +442,7 @@ fn rest_and_the_socket_share_one_id_space() {
     let mut out = gw
         .handle(Millis(0), Input::Discovered { op, url: "ws://x/api/ws".into(), api_origin, instance_id: "i".into() });
     let Some(Effect::MintTicket { op: socket_op, .. }) = out.effects.pop() else { panic!("no socket mint") };
-    let (_, mut out2) = gw.request(RestRequest::get("/api/status"));
+    let (_, mut out2) = gw.request(Millis(0), RestRequest::get("/api/status"));
     let Some(Effect::MintTicket { op: rest_op, .. }) = out2.effects.pop() else { panic!("no REST mint") };
     assert_ne!(rest_op, socket_op);
     // Each answer feeds only its owner.

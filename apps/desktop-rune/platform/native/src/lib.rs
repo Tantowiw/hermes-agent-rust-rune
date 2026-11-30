@@ -14,21 +14,28 @@
 //!   `hermes` to run, the way Electron does; [`update_gate`] keeps discovery from starting
 //!   anything while an update owns the install.
 //! - [`Clock`] supplies `Millis` that keep counting while the machine sleeps.
+//! - [`remote`] turns a saved remote connection into a `hermes_gateway::RemoteTarget`; the driver
+//!   reads and writes its OAuth sign-in in the shared token store ([`Driver::with_stores`]), serves
+//!   the sign-in's loopback redirect listener and opens the system browser ([`system_browser`]).
 //!
 //! The same commands run unchanged over SSH for a VPS (`website/docs/developer-guide/
 //! gateway-ssh-clients.md`); only how the process is spawned differs. That comes in Fase 1.
 
 mod attach;
+mod browser;
 mod clock;
 mod driver;
 mod home;
 mod http;
+mod loopback;
+pub mod remote;
 mod resolve;
 pub mod store;
 mod tickets;
 pub mod update_gate;
 
 pub use attach::{ATTACH_TIMEOUT, Attach, AttachError, Endpoint, HermesCommand, attach, attach_within};
+pub use browser::{BrowserOpener, system_browser};
 pub use clock::Clock;
 pub use driver::{CONNECT_TIMEOUT, Driver};
 pub use home::resolve_hermes_home;

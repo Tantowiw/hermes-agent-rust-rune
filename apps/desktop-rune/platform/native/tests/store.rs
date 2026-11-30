@@ -311,3 +311,39 @@ fn secrets_never_reach_debug_output() {
     let text = format!("{:?}", stores.dial_snapshot("s").expect("dial"));
     assert!(!text.contains("t0p-secret") && !text.contains("hdr-secret"), "{text}");
 }
+
+#[test]
+fn a_rotation_or_a_drop_lands_only_while_the_store_still_holds_the_set_it_replaces() {
+    use hermes_native::store::Conditional as SignInWrite;
+    let tmp = temp_root();
+    let stores = Stores::at(tmp.path());
+    let url = "https://gw.example";
+    stores
+        .save_connection(&obj(json!({"kind": "remote", "label": "GW", "url": url, "authMode": "oauth"})))
+        .expect("save");
+    stores.sign_in("gw", &json!({"accessToken": "at-1", "refreshToken": "rt-1"}), url).expect("sign in");
+
+    // Our refresh of at-1 lands.
+    let rotated = json!({"accessToken": "at-2", "refreshToken": "rt-2"});
+    assert_eq!(stores.rotate_sign_in("gw", &rotated, url, "at-1").expect("rotate"), SignInWrite::Landed);
+    // A late rotation of at-1 (another writer already replaced it) does not land: the store's wins.
+    let late = json!({"accessToken": "at-x", "refreshToken": "rt-x"});
+    match stores.rotate_sign_in("gw", &late, url, "at-1").expect("rotate") {
+        SignInWrite::Superseded(current) => {
+            assert!(!format!("{current:?}").contains("at-2"), "the set prints redacted");
+            assert_eq!(current.0.expect("a sign-in")["accessToken"], "at-2");
+        }
+        SignInWrite::Landed => panic!("a stale rotation landed"),
+    }
+    // A dead refresh token of at-1 does not drop at-2.
+    assert!(matches!(stores.drop_sign_in("gw", "at-1").expect("drop"), SignInWrite::Superseded(_)));
+    assert_eq!(stores.dial_snapshot("gw").expect("dial").tokens.0.expect("kept")["accessToken"], "at-2");
+    // Its own does.
+    assert_eq!(stores.drop_sign_in("gw", "at-2").expect("drop"), SignInWrite::Landed);
+    assert_eq!(stores.dial_snapshot("gw").expect("dial").tokens.0, None);
+    // A rotation for a sign-in that is gone does not bring it back.
+    assert_eq!(
+        stores.rotate_sign_in("gw", &rotated, url, "at-2").expect("rotate"),
+        SignInWrite::Superseded(hermes_platform::Sensitive(None))
+    );
+}

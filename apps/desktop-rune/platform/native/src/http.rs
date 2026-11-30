@@ -22,8 +22,9 @@ pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an idle pooled connection is kept.
 const POOL_IDLE: Duration = Duration::from_secs(4);
 
-/// The client every request shares (its connection pool and TLS configuration).
-pub(crate) fn client() -> Result<reqwest::Client, String> {
+/// TLS for HTTP/1.1 (REST and WebSocket upgrades alike) that verifies against the operating
+/// system's trust store.
+pub(crate) fn tls_config() -> Result<rustls::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = rustls_platform_verifier::Verifier::new(provider.clone())
         .map_err(|e| format!("system certificate verifier: {e}"))?;
@@ -34,6 +35,12 @@ pub(crate) fn client() -> Result<reqwest::Client, String> {
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tls)
+}
+
+/// The client every request shares (its connection pool and TLS configuration).
+pub(crate) fn client() -> Result<reqwest::Client, String> {
+    let tls = tls_config()?;
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .no_proxy()
@@ -140,9 +147,12 @@ fn is_tls(e: &reqwest::Error) -> bool {
 }
 
 /// The error and its causes on one line (reqwest's own `Display` stops at "error sending
-/// request"). reqwest strips nothing from URLs, and ours carry no credentials.
+/// request"), without the URL: the caller knows where it sent the request.
 fn describe(e: &reqwest::Error) -> String {
     let mut text = e.to_string();
+    if let Some(url) = e.url() {
+        text = text.replace(&format!(" for url ({url})"), "");
+    }
     let mut source = e.source();
     while let Some(err) = source {
         text.push_str(": ");

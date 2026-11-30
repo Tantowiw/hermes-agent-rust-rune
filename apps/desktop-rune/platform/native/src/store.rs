@@ -211,6 +211,48 @@ impl Stores {
         })
     }
 
+    /// Store the set a refresh rotated from the sign-in whose access token was `replaces`, only
+    /// while that is still the stored one: another writer (Electron, the Webapp) may have rotated
+    /// or replaced it meanwhile, and then its set wins and is returned instead.
+    pub fn rotate_sign_in(
+        &self,
+        id: &str,
+        set: &Value,
+        issued_by: &str,
+        replaces: &str,
+    ) -> Result<Conditional, StoreError> {
+        let mut found = Conditional::Landed;
+        self.with_tokens(|reg, doc| {
+            let entry = registry::find(reg, id).ok_or_else(|| StoreError::NoSuchConnection(id.to_owned()))?;
+            let current = doc.tokens_of(entry);
+            if access_of(current.as_ref()) != Some(replaces) {
+                found = Conditional::Superseded(Sensitive(current));
+                return Ok(false);
+            }
+            let url = tokens::check_sign_in(entry, set, issued_by)?;
+            doc.sign_in(id, &url, set);
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+
+    /// Forget the sign-in whose access token was `rejected` (the gateway refused its refresh
+    /// token), only while it is still the stored one; otherwise return what is stored.
+    pub fn drop_sign_in(&self, id: &str, rejected: &str) -> Result<Conditional, StoreError> {
+        let mut found = Conditional::Landed;
+        self.with_tokens(|reg, doc| {
+            let entry = registry::find(reg, id).ok_or_else(|| StoreError::NoSuchConnection(id.to_owned()))?;
+            let current = doc.tokens_of(entry);
+            if access_of(current.as_ref()) != Some(rejected) {
+                found = Conditional::Superseded(Sensitive(current));
+                return Ok(false);
+            }
+            doc.sign_out(id, tokens::entry_url(entry).as_deref());
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+
     /// Forget `id`'s sign-in.
     pub fn sign_out(&self, id: &str) -> Result<(), StoreError> {
         self.with_tokens(|reg, doc| {
@@ -272,6 +314,20 @@ impl Stores {
             }
         })
     }
+}
+
+/// What a conditional sign-in write found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Conditional {
+    /// The write landed.
+    Landed,
+    /// The store holds another sign-in for the entry (or none): nothing was written. Its set
+    /// prints as `<redacted>`.
+    Superseded(Sensitive<Option<Value>>),
+}
+
+fn access_of(set: Option<&Value>) -> Option<&str> {
+    set.and_then(|s| s.get("accessToken")).and_then(Value::as_str)
 }
 
 fn with_revision(mut registry: Value, revision: i64) -> Value {

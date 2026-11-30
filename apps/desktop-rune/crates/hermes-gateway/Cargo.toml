@@ -1,6 +1,6 @@
 [package]
 name = "hermes-gateway"
-description = "Sans-IO Hermes gateway client: discovery, tickets, dial, reconnect with backoff, per-session replay."
+description = "Sans-IO Hermes gateway client: discovery, tickets, remote URL and OAuth sign-in, dial, reconnect with backoff, per-session replay."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,9 @@ hermes-proto.workspace = true
 hermes-wire.workspace = true
 serde_json.workspace = true
 # REST paths: join onto the gateway origin and read profile selectors as a browser URL does.
+base64 = "0.22"
 percent-encoding = "2.3"
+sha2 = { version = "0.10", default-features = false }
 url = "2.5"
 
 [lints]

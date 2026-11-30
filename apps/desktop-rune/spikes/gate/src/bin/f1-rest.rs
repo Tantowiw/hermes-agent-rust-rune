@@ -93,7 +93,7 @@ impl Run {
     }
 
     async fn rest(&mut self, request: RestRequest, secs: u64) -> Result<Value, RestError> {
-        let (id, out) = self.gw.request(request);
+        let (id, out) = self.gw.request(self.driver.now(), request);
         let from = self.events.len();
         self.apply(out);
         let deadline = Instant::now() + Duration::from_secs(secs);
