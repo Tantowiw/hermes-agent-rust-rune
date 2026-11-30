@@ -193,14 +193,15 @@ fn read_capped(path: &str, max_bytes: usize) -> Result<hermes_model::composer::F
     let name =
         std::path::Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
     let too_big = || format!("{name} is over {} MB.", max_bytes / (1024 * 1024));
-    let file = std::fs::File::open(path).map_err(|e| format!("{name} could not be read: {e}"))?;
-    let meta = file.metadata().map_err(|e| format!("{name} could not be read: {e}"))?;
+    // Looked at before it is opened: Windows refuses to open a directory at all, Unix opens it.
+    let meta = std::fs::metadata(path).map_err(|e| format!("{name} could not be read: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{name} is not a file."));
     }
     if usize::try_from(meta.len()).map_or(true, |len| len > max_bytes) {
         return Err(too_big());
     }
+    let file = std::fs::File::open(path).map_err(|e| format!("{name} could not be read: {e}"))?;
     let mut bytes = Vec::new();
     file.take(max_bytes as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{name} could not be read: {e}"))?;
     if bytes.len() > max_bytes {

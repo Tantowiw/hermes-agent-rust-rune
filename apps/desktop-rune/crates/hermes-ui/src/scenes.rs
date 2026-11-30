@@ -371,3 +371,104 @@ pub fn queue(app: &mut App) {
     open(app, messages(4), json!({"running": true, "pending": pending}));
     take(app);
 }
+
+/// A server request of `SESSION` (or of no session when `session` is empty), as the gateway sends it.
+fn server_request(app: &mut App, id: &str, method: &str, params: Value) {
+    let e = epoch(app);
+    let event = GatewayEvent::ServerRequest { id: id.into(), method: method.into(), params, replayed: false };
+    app.dispatch(Event::Gateway { epoch: e, event });
+    take(app);
+}
+
+/// A turn that stops to ask whether a command may run.
+pub fn approval(app: &mut App) {
+    connected(app, 12, false);
+    open(app, messages(4), json!({"running": true, "pending": [{"admission_id": "a1", "status": "started"}]}));
+    frame(app, "message.start", "a1", json!({"turn_id": "t1"}));
+    frame(
+        app,
+        "approval.request",
+        "a1",
+        json!({"kind": "approval", "prompt_id": "ap1", "execution_generation": 8,
+            "command": "rm -rf ./hermes-rune-record-tidak-ada", "description": "recursive delete",
+            "choices": ["once", "session", "always", "deny"], "timeout_s": 300}),
+    );
+}
+
+/// "Always allow…" asking to be confirmed.
+pub fn approval_always(app: &mut App) {
+    approval(app);
+    app.ask_always("ap1");
+}
+
+/// A question with choices (one recommended) and room for another answer.
+pub fn clarify(app: &mut App) {
+    connected(app, 12, false);
+    open(app, messages(4), json!({"running": true, "pending": [{"admission_id": "a1", "status": "started"}]}));
+    frame(app, "message.start", "a1", json!({"turn_id": "t1"}));
+    frame(
+        app,
+        "clarify.request",
+        "a1",
+        json!({"kind": "clarify", "prompt_id": "cl1", "execution_generation": 8,
+            "question": "Pilih warna untuk tema?", "choices": ["biru (Recommended)", "hijau", "oranye"],
+            "multi_select": false, "timeout_s": 90}),
+    );
+    app.pick("cl1", "hijau", false);
+}
+
+/// A multi-select question with two picked.
+pub fn clarify_multi(app: &mut App) {
+    clarify(app);
+    frame(
+        app,
+        "clarify.request",
+        "a1",
+        json!({"kind": "clarify", "prompt_id": "cl1", "execution_generation": 8,
+            "question": "Fitur mana yang dinyalakan?", "choices": ["Voice", "Bot Mode", "Preview (Recommended)"],
+            "multi_select": true}),
+    );
+    app.prompt_ui.picks.clear();
+    app.pick("cl1", "Voice", true);
+    app.pick("cl1", "Preview (Recommended)", true);
+}
+
+/// The agent asks for the sudo password of a command.
+pub fn sudo(app: &mut App) {
+    connected(app, 12, false);
+    open(app, messages(4), json!({"running": true}));
+    server_request(app, "srq-1", "sudo", json!({"session_id": SESSION, "command": "apt install -y ripgrep"}));
+}
+
+/// A secret the agent needs, with a value half typed.
+pub fn secret(app: &mut App) {
+    connected(app, 12, false);
+    open(app, messages(4), json!({"running": true}));
+    server_request(
+        app,
+        "srq-2",
+        "secret",
+        json!({"session_id": SESSION, "env_var": "OPENAI_API_KEY", "prompt": "Paste the key Hermes should use for OpenAI."}),
+    );
+    app.secret_mut("srq-2").replace_text("sk-abcdef0123456789");
+}
+
+/// The Bot Screen install's sudo password: an app-level request, shown in whatever session is open.
+pub fn install_sudo(app: &mut App) {
+    connected(app, 12, false);
+    open(app, messages(4), json!({}));
+    server_request(app, "srq-3", "display.install.sudo", json!({"session_id": "", "profile_key": "default"}));
+}
+
+/// Two things wait: the front one shows, and the session list marks the other session.
+pub fn waiting_elsewhere(app: &mut App) {
+    approval(app);
+    open_other(app, "s-3", messages(2));
+    let e = epoch(app);
+    let frame: EventFrame = serde_json::from_value(json!({"type": "approval.request", "session_id": "s-3",
+        "execution_generation": 1, "payload": {"kind": "approval", "prompt_id": "ap9", "command": "ls", "choices": ["once", "deny"]}}))
+    .expect("an envelope");
+    app.dispatch(Event::Gateway { epoch: e, event: GatewayEvent::Event { frame, replayed: false } });
+    app.open_session(SESSION);
+    take(app);
+}

@@ -1528,3 +1528,109 @@ fn an_input_that_never_reached_the_journal_is_sent_again_with_its_attachments() 
     let out = step(&mut state, Event::RetryInput { input_id: "in-1".into() });
     assert_eq!(submits(&out), first, "the same message, attachments included");
 }
+
+// ── prompts that wait for the user ──────────────────────────────────────────
+
+fn server_request(state: &mut State, id: &str, method: &str, params: Value) {
+    let epoch = state.epoch();
+    let event = GatewayEvent::ServerRequest { id: id.into(), method: method.into(), params, replayed: false };
+    step(state, Event::Gateway { epoch, event });
+}
+
+#[test]
+fn a_sudo_password_is_the_reply_and_a_cancel_is_an_empty_one_never_a_failure() {
+    let mut state = with_open_session();
+    server_request(&mut state, "srq-1", "sudo", json!({"session_id": "s1", "command": "apt install x"}));
+    assert!(state.needs_you("s1"));
+    let out =
+        step(&mut state, Event::AnswerRequest { request_id: "srq-1".into(), value: prompts::reply("hunter2-secret") });
+    assert_eq!(out, [Command::Respond { request_id: "srq-1".into(), result: Ok(json!({"value": "hunter2-secret"})) }]);
+    // Whatever prints the command or the event never prints the password.
+    assert!(!format!("{out:?}").contains("hunter2"), "{out:?}");
+    let event = Event::AnswerRequest { request_id: "srq-1".into(), value: prompts::reply("hunter2-secret") };
+    assert!(!format!("{event:?}").contains("hunter2"));
+    assert!(!state.needs_you("s1"), "answered, the request is gone");
+
+    // Cancelling replies with "": the gateway reads that as declined, and nothing waits.
+    server_request(
+        &mut state,
+        "srq-2",
+        "secret",
+        json!({"session_id": "s1", "env_var": "OPENAI_API_KEY", "prompt": "p"}),
+    );
+    let out = step(&mut state, Event::AnswerRequest { request_id: "srq-2".into(), value: prompts::reply("") });
+    assert_eq!(out, [Command::Respond { request_id: "srq-2".into(), result: Ok(json!({"value": ""})) }]);
+}
+
+#[test]
+fn an_app_level_request_belongs_to_no_session_and_outlives_one_going() {
+    let mut state = with_open_session();
+    server_request(&mut state, "srq-9", "display.install.sudo", json!({"session_id": "", "profile_key": "p"}));
+    assert_eq!(state.app_requests().count(), 1);
+    assert!(!state.needs_you("s1"), "it is not s1's");
+    step(&mut state, gw(GatewayEvent::SessionGone { session_id: "s1".into() }));
+    assert_eq!(state.app_requests().count(), 1, "a session going does not drop an app-level request");
+}
+
+#[test]
+fn a_session_with_a_prompt_waiting_needs_you_until_it_is_answered_or_settled() {
+    let mut state = with_open_session();
+    assert!(!state.needs_you("s1"));
+    step(
+        &mut state,
+        event(
+            "approval.request",
+            "s1",
+            Some("run"),
+            json!({"prompt_id": "p1", "command": "ls", "choices": ["once", "deny"]}),
+        ),
+    );
+    assert!(state.needs_you("s1"));
+    let open = state.session("s1").expect("open");
+    assert_eq!(open.prompts[0].approval().map(|a| a.choices.len()), Some(2));
+    // Answered: Hermes is told, and the card waits for the gateway to settle it.
+    let out = step(
+        &mut state,
+        Event::AnswerApproval { session_id: "s1".into(), prompt_id: "p1".into(), choice: "once".into() },
+    );
+    assert_eq!(
+        call(&out, "approval.respond"),
+        json!({"session_id": "s1", "prompt_id": "p1", "choice": "once", "execution_generation": 3})
+    );
+    assert!(!state.needs_you("s1"));
+    step(&mut state, event("approval.settled", "s1", Some("run"), json!({"prompt_id": "p1"})));
+    assert!(state.session("s1").is_some_and(|o| o.prompts.is_empty()));
+}
+
+#[test]
+fn a_prompt_delivered_again_after_a_reconnect_is_one_card_and_remembers_it_was_answered() {
+    let mut state = with_open_session();
+    let request = json!({"prompt_id": "p1", "command": "ls", "choices": ["once", "deny"], "execution_generation": 3});
+    step(&mut state, event("approval.request", "s1", Some("run"), request.clone()));
+    step(&mut state, Event::AnswerApproval { session_id: "s1".into(), prompt_id: "p1".into(), choice: "once".into() });
+    // The connection dropped and came back: the same prompt arrives again (replay, then the
+    // snapshot's `prompts`). It is still one card, still answered: it is never asked twice.
+    let replayed = Event::Gateway {
+        epoch: state.epoch(),
+        event: GatewayEvent::Event {
+            frame: serde_json::from_value(
+                json!({"type": "approval.request", "session_id": "s1", "admission_id": "run",
+                "execution_generation": 3, "payload": request}),
+            )
+            .expect("an envelope"),
+            replayed: true,
+        },
+    };
+    step(&mut state, replayed);
+    let resumed = json!({"session_id": "s1", "revision": 3, "running": true,
+        "prompts": [{"kind": "approval", "prompt_id": "p1", "command": "ls", "choices": ["once", "deny"], "execution_generation": 3}]});
+    step(&mut state, gw(GatewayEvent::Resumed { session_id: "s1".into(), snapshot: resumed }));
+    let prompts = &state.session("s1").expect("open").prompts;
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].answered, "answered stays answered");
+    let out = step(
+        &mut state,
+        Event::AnswerApproval { session_id: "s1".into(), prompt_id: "p1".into(), choice: "deny".into() },
+    );
+    assert!(out.is_empty(), "a second answer is never sent: {out:?}");
+}

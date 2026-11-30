@@ -10,7 +10,8 @@
 //! environment); nothing of the user's is touched.
 //!
 //! ```text
-//! cargo run -p spike-gate --bin f2-bridge
+//! cargo run -p spike-gate --bin f2-bridge             # sessions, composer, edits
+//! cargo run -p spike-gate --bin f2-bridge -- --prompts  # approvals and questions (scripted mock LLM)
 //! ```
 
 use hermes_gateway::{Gateway, GatewayConfig, GatewayEvent, Status};
@@ -54,15 +55,22 @@ async fn run(iso: &mut Isolation) -> R<()> {
     let (found, facts) = iso.resolve().await?;
     let facts = facts.ok_or("resolve gave no facts")?;
     ok("hermes", found);
-    // Long enough (about 6 s) to send, queue, steer and stop while a turn runs.
-    iso.start_mock(40, 0.15).await?;
+    let prompts = std::env::args().any(|a| a == "--prompts");
+    if prompts {
+        // A marker in a prompt picks the turn: `[bahaya]` asks to approve a command, `[tanya]` asks a
+        // question; approvals are `manual`.
+        iso.start_scripted_mock(0.005).await?;
+    } else {
+        // Long enough (about 6 s) to send, queue, steer and stop while a turn runs.
+        iso.start_mock(40, 0.15).await?;
+    }
     let sid = make_session(iso, &facts).await?;
     ok("a session with a reply", &sid);
     // The rest happens on the bridge's thread; this one only drives the UI loop.
     let hermes = iso.hermes.clone();
     let root = iso.root.clone();
     let home = iso.home();
-    tokio::task::spawn_blocking(move || app(hermes, facts, root, home, sid))
+    tokio::task::spawn_blocking(move || app(hermes, facts, root, home, sid, prompts))
         .await
         .map_err(|e| format!("the app loop panicked: {e}"))?
 }
@@ -149,6 +157,7 @@ fn app(
     root: std::path::PathBuf,
     home: std::path::PathBuf,
     sid: String,
+    prompts: bool,
 ) -> R<()> {
     let config = BridgeConfig {
         version: "0.0.0-f2".into(),
@@ -232,7 +241,11 @@ fn app(
         frame(&mut rt, &mut seen);
     }
     ok("recovered by itself", format!("{:.1} s via {:?}", t.elapsed().as_secs_f64(), &seen[from..]));
-    operate(&mut rt, &mut seen, &frame, &sid)?;
+    if prompts {
+        answer_prompts(&mut rt, &mut seen, &frame, &sid)?;
+    } else {
+        operate(&mut rt, &mut seen, &frame, &sid)?;
+    }
     // One wake per batch: far fewer than the frames drawn, never one per event.
     let (wakes, frames) = (woken.load(std::sync::atomic::Ordering::Relaxed), frames.get());
     if wakes == 0 || wakes >= frames {
@@ -555,4 +568,87 @@ fn base64_png() -> Vec<u8> {
         0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc, 0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80,
         0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ]
+}
+
+fn prompt_ids(s: &App) -> Vec<String> {
+    s.active().map(|o| o.prompts.iter().map(|p| p.prompt_id.clone()).collect()).unwrap_or_default()
+}
+
+/// Send `text` as the user would, in the open session.
+fn say(rt: &mut Runtime<App>, text: &str) {
+    type_into(rt, text);
+    rt.update(|s, _| s.send(hermes_model::composer::SendHow::Default));
+}
+
+/// What the gateway asks of a user mid-turn, answered through the app's own calls: a command
+/// to approve (denied, then the turn goes on), a question (answered), and a turn stopped while it
+/// waits. The gateway settles each prompt by its own rules.
+fn answer_prompts(
+    rt: &mut Runtime<App>,
+    seen: &mut Vec<String>,
+    frame: &dyn Fn(&mut Runtime<App>, &mut Vec<String>),
+    sid: &str,
+) -> R<()> {
+    use hermes_model::prompts::Choice;
+    let idle = |s: &App| s.active().is_some_and(|o| !o.running && o.prompts.is_empty());
+    let id = sid.to_owned();
+    rt.update(move |s, _| s.open_session(&id));
+    until(rt, seen, frame, "the session reads", |s| s.active().is_some_and(|o| o.revision.is_some()))?;
+    until(rt, seen, frame, "the busy mode", |s| s.model.busy_modes.contains_key(sid))?;
+
+    // 1. A dangerous command: the turn stops to ask, the card says what it would run.
+    say(rt, "[bahaya] hapus folder");
+    until(rt, seen, frame, "the approval", |s| !prompt_ids(s).is_empty())?;
+    let approval = rt
+        .state
+        .active()
+        .and_then(|o| o.prompts.first().and_then(|p| p.approval()))
+        .ok_or("the prompt is not an approval")?;
+    if !approval.command.contains("rm -rf") {
+        return Err(format!("the approval does not show the command: {:?}", approval.command));
+    }
+    frame(rt, seen);
+    rt.find("approval-deny").ok_or("no Reject button on screen")?;
+    if !rt.state.model.needs_you(sid) {
+        return Err("the session does not say it needs the user".into());
+    }
+    let (s_id, p_id) = (sid.to_owned(), rt.state.active().map(|o| o.prompts[0].prompt_id.clone()).unwrap_or_default());
+    rt.update(move |s, _| s.answer_approval(&s_id, &p_id, Choice::Deny));
+    until(rt, seen, frame, "the approval is settled and the turn ends", |s| idle(s))?;
+    if let Some(why) = control_error(&rt.state) {
+        return Err(format!("approval.respond failed: {why}"));
+    }
+    ok("approval: card, Reject, settled", format!("{:?} choices, turn ended", approval.choices));
+
+    // 2. A question: pick the first choice and send it.
+    say(rt, "[tanya] warna tema");
+    until(rt, seen, frame, "the question", |s| !prompt_ids(s).is_empty())?;
+    let clarify = rt
+        .state
+        .active()
+        .and_then(|o| o.prompts.first().and_then(|p| p.clarify()))
+        .ok_or("the prompt is not a question")?;
+    let choice = clarify.choices.first().cloned().ok_or("the question has no choices")?;
+    let (s_id, p_id) = (sid.to_owned(), rt.state.active().map(|o| o.prompts[0].prompt_id.clone()).unwrap_or_default());
+    let pick = choice.clone();
+    rt.update(move |s, _| {
+        s.pick(&p_id, &pick, false);
+        s.answer_clarify(&s_id, &p_id, false);
+    });
+    until(rt, seen, frame, "the question is settled and the turn ends", |s| idle(s))?;
+    if let Some(why) = control_error(&rt.state) {
+        return Err(format!("clarify.respond failed: {why}"));
+    }
+    ok("question: choice sent, settled", format!("{:?}", hermes_model::prompts::bare_choice(&choice)));
+
+    // 3. Stop the turn while it waits: the card goes with it.
+    say(rt, "[bahaya] sekali lagi");
+    until(rt, seen, frame, "the approval again", |s| !prompt_ids(s).is_empty())?;
+    rt.update(|s, _| s.stop());
+    until(rt, seen, frame, "stopped with the prompt open", |s| idle(s))?;
+    if let Some(why) = control_error(&rt.state) {
+        return Err(format!("session.interrupt failed: {why}"));
+    }
+    ok("stop while an approval waits", "the prompt left with the turn");
+    Ok(())
 }

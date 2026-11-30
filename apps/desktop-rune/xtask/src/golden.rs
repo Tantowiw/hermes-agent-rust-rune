@@ -30,6 +30,11 @@ const NARROW: &[&str] = &[
     "composer-slash",
     "composer-attachments",
     "queue",
+    "approval",
+    "clarify",
+    "clarify-multi",
+    "secret",
+    "waiting-elsewhere",
 ];
 
 pub fn golden(args: &[String]) -> ExitCode {

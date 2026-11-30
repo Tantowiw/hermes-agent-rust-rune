@@ -97,19 +97,27 @@ fn session_row(s: &App, session: &CanonicalSessionListRow) -> El {
     let active = s.model.active_session.as_deref() == Some(session.session_id.as_str());
     let id = session.session_id.clone();
     let title = row_title(session);
+    let needs_you = s.model.needs_you(&session.session_id);
     let mut heading = row().gap(8.0).items_center();
     if session.running {
         heading = heading.child(dot(tok::accent(4, s.dark)));
+    }
+    // Amber: it waits for the user (the row's label says so too). A row keeps its height.
+    if needs_you {
+        heading = heading.child(dot(tok::accent(3, s.dark)));
     }
     heading = heading.child(text(title.clone()).truncate().font(type_::TITLE).color(t.text));
     let mut item = col()
         .key(format!("session-{}", session.session_id))
         .role("button")
-        .label(match (session.running, active) {
-            (true, true) => format!("{title}, running, open"),
-            (true, false) => format!("{title}, running"),
-            (false, true) => format!("{title}, open"),
-            (false, false) => title.clone(),
+        .label({
+            let waiting = if needs_you { ", needs your answer" } else { "" };
+            match (session.running, active) {
+                (true, true) => format!("{title}, running, open{waiting}"),
+                (true, false) => format!("{title}, running{waiting}"),
+                (false, true) => format!("{title}, open{waiting}"),
+                (false, false) => format!("{title}{waiting}"),
+            }
         })
         .focusable(true)
         .w_full()

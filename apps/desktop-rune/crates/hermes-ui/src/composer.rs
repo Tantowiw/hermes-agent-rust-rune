@@ -329,7 +329,7 @@ pub fn primary(s: &App, open: &OpenSession, has_text: bool, has_attachments: boo
     }
 }
 
-fn action(key: &str, label: &str, dark: bool, enabled: bool, press: impl Fn(&mut App) + 'static) -> El {
+pub(crate) fn action(key: &str, label: &str, dark: bool, enabled: bool, press: impl Fn(&mut App) + 'static) -> El {
     let t = tok::theme(dark);
     let mut b = el()
         .key(key.to_owned())
@@ -533,6 +533,10 @@ pub fn view(s: &App, open: &OpenSession, cx: &mut Cx<App>) -> El {
         .on_drop_files(|s: &mut App, paths: &[PathBuf], _| s.attach_paths(paths));
 
     let mut out = col().key("composer-bar").w_full().px(16.0).py(12.0).gap(8.0);
+    // What waits on the user comes first: it blocks the turn.
+    if let Some(card) = crate::prompts::view(s, open) {
+        out = out.child(card);
+    }
     if let Some(why) = &open.control_error {
         out = out.child(
             row()
@@ -556,6 +560,9 @@ pub fn view(s: &App, open: &OpenSession, cx: &mut Cx<App>) -> El {
     let hint = match hold {
         Some(Held::Attachments) => "Waiting for the attachments to finish.".to_owned(),
         Some(Held::BusyMode) => "Checking how Hermes takes messages while it works…".to_owned(),
+        None if s.model.needs_you(&open.session_id) => {
+            "Hermes is waiting for your answer above. A message sent now is queued.".to_owned()
+        }
         None if open.running => "Enter sends · ⌘Enter queues · Esc stops".to_owned(),
         None => "Enter sends · Shift+Enter for a new line · @ for files · / for commands".to_owned(),
     };

@@ -21,6 +21,7 @@ pub mod chat;
 pub mod composer;
 pub mod connection;
 pub mod model_menu;
+pub mod prompts;
 pub mod scenes;
 pub mod sidebar;
 pub mod transcript;
@@ -88,6 +89,8 @@ pub struct App {
     pub pick: usize,
     /// The user moved the highlight (Enter then takes it).
     pub moved: bool,
+    /// What the prompt cards hold: picks, typed answers, hidden fields.
+    pub prompt_ui: prompts::PromptUi,
     markdown: [MarkdownStyle; 2],
     outbox: Vec<Command>,
     port: Option<Box<dyn Port>>,
@@ -110,6 +113,7 @@ impl Default for App {
             trigger: None,
             pick: 0,
             moved: false,
+            prompt_ui: prompts::PromptUi::default(),
             markdown: [MarkdownStyle::neutral(false), MarkdownStyle::neutral(true)],
             outbox: Vec::new(),
             port: None,
@@ -126,6 +130,7 @@ impl App {
     pub fn dispatch(&mut self, event: Event) {
         let commands = step(&mut self.model, event);
         self.outbox.extend(commands);
+        self.prune_prompt_ui();
     }
 
     /// Commands not handed to the port yet (tests read them).

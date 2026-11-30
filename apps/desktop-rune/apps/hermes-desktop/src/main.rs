@@ -195,6 +195,14 @@ const SCENES: &[Scene] = &[
     ("composer-path", scenes::composer_path),
     ("composer-attachments", scenes::composer_attachments),
     ("queue", scenes::queue),
+    ("approval", scenes::approval),
+    ("approval-always", scenes::approval_always),
+    ("clarify", scenes::clarify),
+    ("clarify-multi", scenes::clarify_multi),
+    ("sudo", scenes::sudo),
+    ("secret", scenes::secret),
+    ("install-sudo", scenes::install_sudo),
+    ("waiting-elsewhere", scenes::waiting_elsewhere),
     ("streaming-dark", |s| {
         s.dark = true;
         scenes::streaming(s);

@@ -1,0 +1,464 @@
+//! The cards for what waits on the user: an approval to run a command, a question (clarify), a
+//! sudo password, a secret. One card shows at a time (the first waiting), above the composer, with
+//! a note of how many more wait. What each answer says is `hermes_model::prompts`'s.
+//!
+//! - **Approval**: the command and what it does; only the choices the gateway lists: Run, Allow
+//!   this session, Always allow… (which asks again before it is sent), Reject.
+//! - **Clarify**: the question; its choices (one, or several when it is multi-select) and a free
+//!   "Other" answer; Send answer, or Skip (an empty answer, recorded by the gateway as skipped).
+//! - **Sudo / secret / install**: the value goes into a hidden field and nowhere else (a Rune
+//!   `secure` field: masked, no undo, no copy, wiped when dropped); Cancel and Esc reply with an
+//!   empty value, never with nothing.
+//!
+//! Everything is reachable with the keyboard: the controls are focusable in order, Enter presses
+//! the focused one, and the card takes the focus when it appears unless the user is typing a
+//! message (Enter in a message field must never approve a command).
+
+use crate::App;
+use crate::composer::action;
+use crate::widgets::{dot, muted};
+use hermes_model::prompts::{self, Approval, Choice, Clarify, RequestKind, bare_choice, recommended};
+use hermes_model::{Event, OpenSession, Prompt, Request};
+use rune::tok::{self, type_};
+use rune::{El, Key, KeyEvent, TextEdit, col, row, text, text_input};
+use std::collections::BTreeMap;
+
+/// The longest command shown whole; a longer one is cut with a note (the user can still see all of
+/// it in the transcript's tool row).
+const COMMAND_CHARS: usize = 1_200;
+
+/// What the cards hold between frames: the open confirmation, what is picked or typed in a
+/// question, the hidden fields. Entries leave with the prompt (a hidden field is wiped on drop).
+#[derive(Default)]
+pub struct PromptUi {
+    /// The approval whose "Always allow…" awaits its confirmation.
+    pub confirm_always: Option<String>,
+    /// Clarify picks by prompt id.
+    pub picks: BTreeMap<String, Vec<String>>,
+    /// Clarify "Other" answers by prompt id.
+    pub other: BTreeMap<String, TextEdit>,
+    /// Sudo and secret fields by request id.
+    pub secrets: BTreeMap<String, TextEdit>,
+}
+
+impl PromptUi {
+    /// Keep only what a prompt or request still waiting owns.
+    pub(crate) fn retain(&mut self, prompts: &[&str], requests: &[&str]) {
+        if self.confirm_always.as_deref().is_some_and(|p| !prompts.contains(&p)) {
+            self.confirm_always = None;
+        }
+        self.picks.retain(|id, _| prompts.contains(&id.as_str()));
+        self.other.retain(|id, _| prompts.contains(&id.as_str()));
+        self.secrets.retain(|id, _| requests.contains(&id.as_str()));
+    }
+}
+
+impl App {
+    /// The prompts and requests that wait, for the housekeeping of [`PromptUi`].
+    pub(crate) fn prune_prompt_ui(&mut self) {
+        let prompts: Vec<&str> =
+            self.model.open.values().flat_map(|o| o.prompts.iter().map(|p| p.prompt_id.as_str())).collect();
+        let requests: Vec<&str> = self.model.requests.iter().map(|r| r.id.as_str()).collect();
+        self.prompt_ui.retain(&prompts, &requests);
+        // A hidden field exists, with the focus, from the moment its request waits.
+        let typed: Vec<String> =
+            self.model.requests.iter().filter(|r| r.kind().is_some()).map(|r| r.id.clone()).collect();
+        for id in typed {
+            self.secret_mut(&id);
+        }
+    }
+
+    pub fn answer_approval(&mut self, session_id: &str, prompt_id: &str, choice: Choice) {
+        self.prompt_ui.confirm_always = None;
+        self.dispatch(Event::AnswerApproval {
+            session_id: session_id.to_owned(),
+            prompt_id: prompt_id.to_owned(),
+            choice: choice.wire().to_owned(),
+        });
+    }
+
+    pub fn ask_always(&mut self, prompt_id: &str) {
+        self.prompt_ui.confirm_always = Some(prompt_id.to_owned());
+    }
+
+    pub fn cancel_always(&mut self) {
+        self.prompt_ui.confirm_always = None;
+    }
+
+    /// Pick (or unpick, in a multi-select) a choice of a question.
+    pub fn pick(&mut self, prompt_id: &str, choice: &str, multi: bool) {
+        let picks = self.prompt_ui.picks.entry(prompt_id.to_owned()).or_default();
+        match (picks.iter().position(|c| c == choice), multi) {
+            (Some(i), true) => {
+                picks.remove(i);
+            }
+            (None, true) => picks.push(choice.to_owned()),
+            (_, false) => *picks = vec![choice.to_owned()],
+        }
+    }
+
+    pub(crate) fn other_mut(&mut self, prompt_id: &str) -> &mut TextEdit {
+        self.prompt_ui.other.entry(prompt_id.to_owned()).or_default()
+    }
+
+    /// Answer the question (`skip`: with nothing, which the gateway records as skipped).
+    pub fn answer_clarify(&mut self, session_id: &str, prompt_id: &str, skip: bool) {
+        let Some(clarify) = self
+            .model
+            .session(session_id)
+            .and_then(|o| o.prompts.iter().find(|p| p.prompt_id == prompt_id))
+            .and_then(Prompt::clarify)
+        else {
+            return;
+        };
+        let answer = if skip {
+            String::new()
+        } else {
+            let picks = self.prompt_ui.picks.get(prompt_id).cloned().unwrap_or_default();
+            let other = self.prompt_ui.other.get(prompt_id).map(|e| e.text.clone()).unwrap_or_default();
+            prompts::clarify_answer(&clarify, &picks, &other)
+        };
+        self.dispatch(Event::AnswerClarify {
+            session_id: session_id.to_owned(),
+            prompt_id: prompt_id.to_owned(),
+            answer,
+        });
+    }
+
+    pub(crate) fn secret_mut(&mut self, request_id: &str) -> &mut TextEdit {
+        self.prompt_ui.secrets.entry(request_id.to_owned()).or_insert_with(|| {
+            let mut edit = TextEdit::default().secure();
+            // The user is asked to type it: the field has the focus.
+            edit.focused = true;
+            edit
+        })
+    }
+
+    /// Send the typed value, or (`cancel`) an empty one. The value is wiped from the field.
+    pub fn submit_secret(&mut self, request_id: &str, cancel: bool) {
+        let value = match self.prompt_ui.secrets.get_mut(request_id) {
+            Some(edit) if !cancel => {
+                let value = edit.text.clone();
+                edit.replace_text("");
+                value
+            }
+            Some(edit) => {
+                edit.replace_text("");
+                String::new()
+            }
+            None => String::new(),
+        };
+        if cancel || !value.is_empty() {
+            self.prompt_ui.secrets.remove(request_id);
+            self.dispatch(Event::AnswerRequest { request_id: request_id.to_owned(), value: prompts::reply(&value) });
+        }
+    }
+}
+
+/// What waits at the front: a prompt of the open session's turn, else a request it or the app owns.
+enum Front<'a> {
+    Prompt(&'a Prompt),
+    Request(&'a Request, RequestKind),
+}
+
+fn waiting<'a>(s: &'a App, open: &'a OpenSession) -> (Option<Front<'a>>, usize, bool) {
+    let prompts = open.prompts.iter().filter(|p| !p.answered);
+    let requests = s
+        .model
+        .requests
+        .iter()
+        .filter(|r| r.session_id.as_deref() == Some(open.session_id.as_str()) || r.session_id.is_none());
+    let requests: Vec<(&Request, RequestKind)> = requests.filter_map(|r| Some((r, r.kind()?))).collect();
+    let total = prompts.clone().count() + requests.len();
+    let front = prompts
+        .clone()
+        .next()
+        .map(Front::Prompt)
+        .or_else(|| requests.into_iter().next().map(|(r, k)| Front::Request(r, k)));
+    let sent = open.prompts.iter().any(|p| p.answered);
+    (front, total, sent)
+}
+
+/// The card for what waits on the user in the open session, if anything does.
+pub fn view(s: &App, open: &OpenSession) -> Option<El> {
+    let (front, total, sent) = waiting(s, open);
+    let more = total.saturating_sub(1);
+    // Do not take the focus from a message being typed.
+    let steal = !s.drafts.get(&open.session_id).is_some_and(|d| d.edit.focused);
+    match front {
+        Some(Front::Prompt(p)) => match (p.approval(), p.clarify()) {
+            (Some(a), _) => Some(approval_card(s, open, p, &a, more, steal)),
+            (None, Some(c)) => Some(clarify_card(s, open, p, &c, more)),
+            (None, None) => None,
+        },
+        Some(Front::Request(r, kind)) => Some(secret_card(s, r, &kind, more)),
+        None if sent => Some(
+            row()
+                .key("prompt-sent")
+                .role("status")
+                .label("Answer sent, waiting for Hermes")
+                .gap(8.0)
+                .items_center()
+                .child(dot(tok::accent(4, s.dark)))
+                .child(muted("Answer sent. Waiting for Hermes…", s.dark)),
+        ),
+        None => None,
+    }
+}
+
+fn card(s: &App, key: &str, label: &str, title: &str, more: usize) -> El {
+    let t = tok::theme(s.dark);
+    let mut head = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(dot(tok::accent(3, s.dark)))
+        .child(text(title.to_owned()).font(type_::TITLE).color(t.text).grow(1.0));
+    if more > 0 {
+        head = head.child(muted(format!("+{more} more waiting"), s.dark));
+    }
+    col()
+        .key(key.to_owned())
+        .role("group")
+        .label(label.to_owned())
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(t.card)
+        .child(head)
+}
+
+fn clip(text: &str) -> String {
+    if text.chars().count() <= COMMAND_CHARS {
+        return text.to_owned();
+    }
+    format!("{}…", text.chars().take(COMMAND_CHARS).collect::<String>())
+}
+
+fn command_block(s: &App, command: &str) -> El {
+    let t = tok::theme(s.dark);
+    col()
+        .key("prompt-command")
+        .role("group")
+        .label("Command")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(t.control_off)
+        .child(text(clip(command)).wrap().font(type_::MONO_CAPTION.mono()).color(t.text))
+}
+
+fn timeout_note(s: &App, seconds: Option<u64>) -> Option<El> {
+    let seconds = seconds?;
+    let wait = if seconds >= 120 { format!("{} min", seconds.div_ceil(60)) } else { format!("{seconds} s") };
+    Some(muted(format!("Hermes stops waiting for an answer after {wait}."), s.dark))
+}
+
+fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: usize, steal: bool) -> El {
+    let t = tok::theme(s.dark);
+    let mut out = card(s, "approval", "Approval needed", "Approval needed", more);
+    if !a.command.is_empty() {
+        out = out.child(command_block(s, &a.command));
+    }
+    out = out.child(text(a.description.clone()).wrap().font(type_::LABEL).color(t.text_secondary));
+    if let Some(note) = timeout_note(s, a.timeout_s) {
+        out = out.child(note);
+    }
+    let (session, prompt) = (open.session_id.clone(), p.prompt_id.clone());
+    if s.prompt_ui.confirm_always.as_deref() == Some(prompt.as_str()) {
+        let (yes_session, yes_prompt) = (session.clone(), prompt.clone());
+        return out
+            .child(text("Always allow this command?").font(type_::TITLE).color(t.text))
+            .child(muted("Hermes will run it without asking again.", s.dark))
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(action("approval-always-confirm", "Always allow", s.dark, true, move |s| {
+                        s.answer_approval(&yes_session, &yes_prompt, Choice::Always);
+                    }))
+                    .child(action("approval-always-cancel", "Cancel", s.dark, true, |s| s.cancel_always())),
+            );
+    }
+    let mut buttons = row().gap(8.0).flex_wrap();
+    for choice in &a.choices {
+        let (session, prompt) = (session.clone(), prompt.clone());
+        buttons = buttons.child(match choice {
+            Choice::Once => {
+                let b = action("approval-once", "Run", s.dark, true, move |s| {
+                    s.answer_approval(&session, &prompt, Choice::Once)
+                });
+                if steal { b.autofocus() } else { b }
+            }
+            Choice::Session => action("approval-session", "Allow this session", s.dark, true, move |s| {
+                s.answer_approval(&session, &prompt, Choice::Session);
+            }),
+            Choice::Always => {
+                action("approval-always", "Always allow…", s.dark, true, move |s| s.ask_always(&prompt))
+            }
+            Choice::Deny => action("approval-deny", "Reject", s.dark, true, move |s| {
+                s.answer_approval(&session, &prompt, Choice::Deny);
+            }),
+        });
+    }
+    out.child(buttons)
+}
+
+fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usize) -> El {
+    let t = tok::theme(s.dark);
+    let mut out = card(s, "clarify", "Hermes has a question", "Hermes has a question", more);
+    out = out.child(text(c.question.clone()).wrap().color(t.text));
+    let prompt = p.prompt_id.clone();
+    let picked = s.prompt_ui.picks.get(&prompt).cloned().unwrap_or_default();
+    if c.multi_select {
+        out = out.child(muted("Choose any that apply.", s.dark));
+    }
+    let mut list = col().key("clarify-choices").role("group").label("Choices").w_full().gap(4.0);
+    for (i, choice) in c.choices.iter().enumerate() {
+        let on = picked.contains(choice);
+        let (prompt, name, multi) = (prompt.clone(), choice.clone(), c.multi_select);
+        let mark = match (c.multi_select, on) {
+            (true, true) => "☑",
+            (true, false) => "☐",
+            (false, true) => "◉",
+            (false, false) => "○",
+        };
+        let mut line = row()
+            .key(format!("clarify-choice-{i}"))
+            .role(if c.multi_select { "checkbox" } else { "radio" })
+            .label(bare_choice(choice).to_owned())
+            .checked(on)
+            .focusable(true)
+            .w_full()
+            .px(10.0)
+            .h(32.0)
+            .radius(8.0)
+            .gap(8.0)
+            .items_center()
+            .hover_fill(t.hover)
+            .on_press(move |s: &mut App| s.pick(&prompt, &name, multi))
+            .child(text(mark).color(t.text))
+            .child(text(bare_choice(choice).to_owned()).wrap().color(t.text).grow(1.0));
+        if on {
+            line = line.fill(t.control_off);
+        }
+        if recommended(choice) {
+            line = line.child(muted("Recommended", s.dark));
+        }
+        list = list.child(line);
+    }
+    if !c.choices.is_empty() {
+        out = out.child(list);
+    }
+    let empty = TextEdit::default();
+    let other = s.prompt_ui.other.get(&prompt).unwrap_or(&empty);
+    let placeholder = if c.choices.is_empty() { "Type your answer…" } else { "Other (type your answer)" };
+    let lens_prompt = prompt.clone();
+    let submit_prompt = prompt.clone();
+    let submit_session = open.session_id.clone();
+    out = out.child(
+        text_input(other, type_::BODY)
+            .key("clarify-other")
+            .label(placeholder)
+            .placeholder(placeholder, t.text_secondary)
+            .w_full()
+            .min_h(36.0)
+            .max_h(120.0)
+            .padding(8.0)
+            .radius(8.0)
+            .fill(t.control_off)
+            .color(t.text)
+            .on_edit(move |s: &mut App| s.other_mut(&lens_prompt))
+            .on_submit(move |s: &mut App, _| s.answer_clarify(&submit_session, &submit_prompt, false)),
+    );
+    let can_send = !picked.is_empty() || !other.text.trim().is_empty();
+    let (send_session, send_prompt) = (open.session_id.clone(), prompt.clone());
+    let (skip_session, skip_prompt) = (open.session_id.clone(), prompt);
+    out = out.child(
+        row()
+            .gap(8.0)
+            .child(action("clarify-send", "Send answer", s.dark, can_send, move |s| {
+                s.answer_clarify(&send_session, &send_prompt, false);
+            }))
+            .child(action("clarify-skip", "Skip", s.dark, true, move |s| {
+                s.answer_clarify(&skip_session, &skip_prompt, true)
+            })),
+    );
+    if let Some(note) = timeout_note(s, c.timeout_s) {
+        out = out.child(note);
+    }
+    out
+}
+
+fn secret_card(s: &App, r: &Request, kind: &RequestKind, more: usize) -> El {
+    let t = tok::theme(s.dark);
+    let (title, detail) = match kind {
+        RequestKind::Sudo { .. } => ("Hermes needs your sudo password".to_owned(), None),
+        RequestKind::Secret { env_var, prompt } => (env_var.clone(), Some(prompt.clone())),
+        RequestKind::InstallSudo => (
+            "Hermes needs your sudo password".to_owned(),
+            Some("To install the Bot Screen packages. It is sent only to that host.".to_owned()),
+        ),
+    };
+    let label = if matches!(kind, RequestKind::Secret { .. }) { "Secret value" } else { "Sudo password" };
+    let mut out = card(s, "secret", label, &title, more);
+    if let RequestKind::Sudo { command } = kind {
+        if command.is_empty() {
+            out = out.child(
+                row()
+                    .key("sudo-no-command")
+                    .role("alert")
+                    .label("Hermes did not say which command")
+                    .gap(8.0)
+                    .items_center()
+                    .child(dot(tok::accent(2, s.dark)))
+                    .child(
+                        text("This agent did not provide the command. Cancel if you cannot verify it in the conversation.")
+                            .wrap()
+                            .font(type_::LABEL)
+                            .color(t.text)
+                            .grow(1.0),
+                    ),
+            );
+        } else {
+            out = out.child(command_block(s, command));
+        }
+    }
+    if let Some(detail) = detail.filter(|d| !d.is_empty()) {
+        out = out.child(text(detail).wrap().font(type_::LABEL).color(t.text_secondary));
+    }
+    let empty = TextEdit::default().secure();
+    let edit = s.prompt_ui.secrets.get(&r.id).unwrap_or(&empty);
+    let (lens, submit, escape, send, cancel) = (r.id.clone(), r.id.clone(), r.id.clone(), r.id.clone(), r.id.clone());
+    out = out.child(
+        text_input(edit, type_::BODY)
+            .key("secret-input")
+            .label(label)
+            .placeholder(label, t.text_secondary)
+            .secure()
+            .single_line()
+            .w_full()
+            .min_h(36.0)
+            .padding(8.0)
+            .radius(8.0)
+            .fill(t.control_off)
+            .color(t.text)
+            .on_edit(move |s: &mut App| s.secret_mut(&lens))
+            .on_submit(move |s: &mut App, _| s.submit_secret(&submit, false))
+            // Esc cancels with an empty reply, as the Cancel button does.
+            .on_input_key(move |s: &mut App, ev: &KeyEvent, _| {
+                if ev.key == Key::Escape {
+                    s.submit_secret(&escape, true);
+                    return true;
+                }
+                false
+            }),
+    );
+    out.child(
+        row()
+            .gap(8.0)
+            .child(action("secret-send", "Send", s.dark, !edit.text.is_empty(), move |s| s.submit_secret(&send, false)))
+            .child(action("secret-cancel", "Cancel", s.dark, true, move |s| s.submit_secret(&cancel, true))),
+    )
+}

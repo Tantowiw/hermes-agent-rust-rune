@@ -37,8 +37,8 @@ pub fn item_count(s: &App) -> usize {
 pub fn status_line(s: &App) -> Option<String> {
     let open = s.active()?;
     let t = &open.transcript;
-    if !open.prompts.is_empty() {
-        return Some("Waiting for your answer. Answer it in the Hermes app for now.".to_owned());
+    if s.model.needs_you(&open.session_id) {
+        return Some("Waiting for your answer.".to_owned());
     }
     if let Some(tool) = t.live.as_ref().and_then(|l| l.generating.as_deref()) {
         return Some(format!("Preparing {tool}…"));

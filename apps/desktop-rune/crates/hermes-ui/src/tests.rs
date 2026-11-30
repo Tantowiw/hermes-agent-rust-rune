@@ -938,3 +938,186 @@ fn a_failed_stop_says_why() {
     assert!(rt.find("control-error").is_some());
     let _ = (SendHow::Default, CompletionKind::Slash);
 }
+
+// ── prompt cards ────────────────────────────────────────────────────────────
+
+use hermes_model::prompts::Choice;
+
+fn responds(commands: &[Command]) -> Vec<(String, Result<serde_json::Value, String>)> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            Command::Respond { request_id, result } => Some((request_id.clone(), result.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_approval_offers_only_what_the_gateway_lists_and_always_asks_twice() {
+    let (mut rt, fake) = scene(scenes::approval);
+    rt.frame(0.0);
+    for key in ["approval-once", "approval-session", "approval-always", "approval-deny"] {
+        assert!(rt.find(key).is_some(), "{key} is offered");
+    }
+    // "Run" answers once, fenced by the generation the prompt carried.
+    press(&mut rt, "approval-once");
+    let out = sent(&mut rt, &fake);
+    assert_eq!(
+        call_of(&out, "approval.respond"),
+        Some(json!({"session_id": scenes::SESSION, "prompt_id": "ap1", "choice": "once", "execution_generation": 8}))
+    );
+    // Sent: the buttons go, the card says it waits.
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("approval-once").is_none() && rt.find("prompt-sent").is_some());
+
+    // "Always allow…" sends nothing until it is confirmed.
+    let (mut rt, fake) = scene(scenes::approval);
+    press(&mut rt, "approval-always");
+    assert!(sent(&mut rt, &fake).is_empty());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("approval-always-confirm").is_some() && rt.find("approval-once").is_none());
+    // The confirmation fades in: let it finish before pressing it.
+    rt.frame(0.5);
+    press(&mut rt, "approval-always-cancel");
+    assert!(sent(&mut rt, &fake).is_empty());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("approval-once").is_some(), "cancelled: the choices are back");
+    press(&mut rt, "approval-always");
+    rt.frame(0.5);
+    press(&mut rt, "approval-always-confirm");
+    let out = sent(&mut rt, &fake);
+    assert_eq!(call_of(&out, "approval.respond").map(|p| p["choice"].clone()), Some(json!("always")));
+
+    let (mut rt, fake) = scene(scenes::approval);
+    press(&mut rt, "approval-deny");
+    assert_eq!(call_of(&sent(&mut rt, &fake), "approval.respond").map(|p| p["choice"].clone()), Some(json!("deny")));
+
+    // A gateway that lists fewer choices gets fewer buttons.
+    let (mut rt, _fake) = scene(|app| {
+        scenes::connected(app, 4, false);
+        scenes::open(app, scenes::messages(2), json!({"running": true}));
+        scenes::frame(
+            app,
+            "approval.request",
+            "a1",
+            json!({"kind": "approval", "prompt_id": "p", "command": "ls", "choices": ["once", "deny"]}),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("approval-session").is_none() && rt.find("approval-always").is_none());
+    let _ = Choice::Once;
+}
+
+#[test]
+fn a_question_takes_a_pick_or_typed_text_and_skipping_sends_nothing() {
+    let (mut rt, fake) = scene(scenes::clarify);
+    rt.frame(0.0);
+    // `hijau` is picked already; choosing another replaces it.
+    press(&mut rt, "clarify-choice-0");
+    press(&mut rt, "clarify-send");
+    let out = sent(&mut rt, &fake);
+    // The recommendation's suffix is for show: the answer is the bare choice.
+    assert_eq!(
+        call_of(&out, "clarify.respond"),
+        Some(json!({"session_id": scenes::SESSION, "prompt_id": "cl1", "answer": "biru", "execution_generation": 8}))
+    );
+
+    let (mut rt, fake) = scene(scenes::clarify);
+    press(&mut rt, "clarify-skip");
+    assert_eq!(call_of(&sent(&mut rt, &fake), "clarify.respond").map(|p| p["answer"].clone()), Some(json!("")));
+
+    // Typed text replaces the pick, and Enter in the field sends it.
+    let (mut rt, fake) = scene(scenes::clarify);
+    press(&mut rt, "clarify-other");
+    typed(&mut rt, "ungu tua");
+    key(&mut rt, Key::Enter);
+    assert_eq!(call_of(&sent(&mut rt, &fake), "clarify.respond").map(|p| p["answer"].clone()), Some(json!("ungu tua")));
+
+    // Several picks go as one JSON list, in the choices' order.
+    let (mut rt, fake) = scene(scenes::clarify_multi);
+    rt.frame(0.0);
+    press(&mut rt, "clarify-choice-1");
+    press(&mut rt, "clarify-send");
+    let answer = call_of(&sent(&mut rt, &fake), "clarify.respond").map(|p| p["answer"].clone());
+    assert_eq!(answer, Some(json!(r#"["Voice","Bot Mode","Preview"]"#)));
+}
+
+#[test]
+fn a_password_goes_to_the_gateway_only_and_cancelling_sends_an_empty_value() {
+    let (mut rt, fake) = scene(scenes::sudo);
+    rt.frame(0.0);
+    assert!(rt.find("secret-input").is_some() && rt.find("prompt-command").is_some());
+    // Nothing typed: Enter sends nothing (an empty value would read as a cancel).
+    key(&mut rt, Key::Enter);
+    assert!(responds(&sent(&mut rt, &fake)).is_empty());
+    typed(&mut rt, "hunter2");
+    assert!(rt.state.prompt_ui.secrets["srq-1"].is_secure(), "the field is a hidden one");
+    key(&mut rt, Key::Enter);
+    let out = sent(&mut rt, &fake);
+    assert_eq!(responds(&out), [("srq-1".to_owned(), Ok(json!({"value": "hunter2"})))]);
+    // The state keeps nothing of it, and nothing prints it.
+    assert!(rt.state.prompt_ui.secrets.is_empty());
+    assert!(!format!("{out:?}").contains("hunter2"));
+    assert!(!format!("{:?}", rt.state.model).contains("hunter2"));
+
+    // Cancel (and Esc) reply with an empty value: a decision, never silence.
+    let (mut rt, fake) = scene(scenes::sudo);
+    press(&mut rt, "secret-cancel");
+    assert_eq!(responds(&sent(&mut rt, &fake)), [("srq-1".to_owned(), Ok(json!({"value": ""})))]);
+    let (mut rt, fake) = scene(scenes::secret);
+    rt.frame(0.0);
+    key(&mut rt, Key::Escape);
+    assert_eq!(responds(&sent(&mut rt, &fake)), [("srq-2".to_owned(), Ok(json!({"value": ""})))]);
+}
+
+#[test]
+fn an_app_level_request_shows_in_whatever_session_is_open_and_a_missing_command_is_warned() {
+    let (mut rt, fake) = scene(scenes::install_sudo);
+    rt.frame(0.0);
+    assert!(rt.find("secret-input").is_some());
+    typed(&mut rt, "pw");
+    key(&mut rt, Key::Enter);
+    assert_eq!(responds(&sent(&mut rt, &fake)), [("srq-3".to_owned(), Ok(json!({"value": "pw"})))]);
+
+    let (mut rt, _fake) = scene(|app| {
+        scenes::connected(app, 4, false);
+        scenes::open(app, scenes::messages(2), json!({"running": true}));
+        let e = app.model.epoch();
+        let event = GatewayEvent::ServerRequest {
+            id: "srq-5".into(),
+            method: "sudo".into(),
+            params: json!({"session_id": scenes::SESSION, "command": ""}),
+            replayed: false,
+        };
+        app.dispatch(Event::Gateway { epoch: e, event });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("sudo-no-command").is_some(), "no command: the card warns, it does not guess");
+}
+
+#[test]
+fn a_session_waiting_on_you_is_marked_in_the_list_and_the_card_follows_the_session() {
+    let (mut rt, _fake) = scene(scenes::waiting_elsewhere);
+    rt.frame(0.0);
+    assert!(rt.state.model.needs_you("s-3") && rt.state.model.needs_you(scenes::SESSION));
+    assert!(rt.find("approval").is_some());
+    // The other session's own card shows when it is opened.
+    rt.update(|s, _| s.open_session("s-3"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("approval-once").is_some());
+    assert!(rt.find("approval-session").is_none(), "its prompt lists once and deny only");
+}
+
+#[test]
+fn a_card_does_not_take_the_focus_from_a_message_being_typed() {
+    let (mut rt, _fake) = composing(scenes::approval);
+    typed(&mut rt, "separuh");
+    rt.frame(1.0 / 60.0);
+    // Enter sends the message (queued behind the blocked turn); it never answers the approval.
+    key(&mut rt, Key::Enter);
+    let out = sent(&mut rt, &_fake);
+    assert!(call_of(&out, "approval.respond").is_none(), "{out:?}");
+    assert_eq!(submits_of(&out).len(), 1);
+    assert_eq!(submits_of(&out)[0]["queued"], json!(true));
+}

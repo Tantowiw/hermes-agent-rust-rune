@@ -32,6 +32,7 @@
 
 pub mod composer;
 pub mod edits;
+pub mod prompts;
 pub mod sessions;
 pub mod transcript;
 
@@ -501,6 +502,18 @@ pub struct State {
 }
 
 impl State {
+    /// Something in this session waits for the user's answer: a prompt of its turn, or a request
+    /// naming it. The session list marks it, so a session the user is not looking at is not missed.
+    pub fn needs_you(&self, session_id: &str) -> bool {
+        self.open.get(session_id).is_some_and(|o| o.prompts.iter().any(|p| !p.answered))
+            || self.requests.iter().any(|r| r.session_id.as_deref() == Some(session_id))
+    }
+
+    /// Requests of no session (an app-level `display.install.sudo`): shown wherever the user is.
+    pub fn app_requests(&self) -> impl Iterator<Item = &Request> {
+        self.requests.iter().filter(|r| r.session_id.is_none())
+    }
+
     pub fn session(&self, session_id: &str) -> Option<&OpenSession> {
         self.open.get(session_id)
     }
@@ -945,7 +958,9 @@ fn gateway(state: &mut State, event: GatewayEvent, out: &mut Vec<Command>) {
         }
         GatewayEvent::ServerRequest { id, method, params, .. } => {
             if !state.requests.iter().any(|r| r.id == id) {
-                let session_id = params.get("session_id").and_then(Value::as_str).map(str::to_owned);
+                // `display.install.sudo` is app-level: its empty `session_id` names no session.
+                let session_id =
+                    params.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
                 state.requests.push(Request { id, method, params, session_id });
             }
         }
