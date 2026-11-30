@@ -11,6 +11,7 @@ publish.workspace = true
 rune = { workspace = true, default-features = true }
 rune-kit = { workspace = true, features = ["markdown"] }
 tokio = { version = "1", features = ["rt", "time", "macros", "process", "io-util", "sync", "signal"] }
+hermes-gateway.workspace = true
 hermes-native.workspace = true
 hermes-platform.workspace = true
 hermes-proto.workspace = true

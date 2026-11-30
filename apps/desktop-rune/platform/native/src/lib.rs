@@ -17,7 +17,7 @@ mod attach;
 mod driver;
 mod tickets;
 
-pub use attach::{ATTACH_TIMEOUT, Attach, Endpoint, HermesCommand, attach, attach_within};
+pub use attach::{ATTACH_TIMEOUT, Attach, AttachError, Endpoint, HermesCommand, attach, attach_within};
 pub use driver::{CONNECT_TIMEOUT, Driver};
 pub use tickets::{HELLO_TIMEOUT, MINT_TIMEOUT, Probe, TicketError, TicketServer};
 

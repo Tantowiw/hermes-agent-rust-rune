@@ -5,11 +5,15 @@
 //! subscriber an app installs must keep that target below `trace` (the contract: "a client must
 //! not log them", `gateway-ssh-clients.md`).
 
+use crate::attach::{ATTACH_TIMEOUT, HermesCommand, attach_within};
 use crate::tickets::TicketServer;
 use futures_util::{SinkExt, StreamExt};
-use hermes_platform::{ConnId, Effect, Input, Millis, Sensitive, TicketPurpose, TicketScope, TimerId};
+use hermes_platform::{
+    ConnId, DiscoverFailure, Effect, Input, Millis, OpId, Sensitive, TicketPurpose, TicketScope, TimerId,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::AbortHandle;
@@ -36,17 +40,37 @@ pub struct Driver {
     inputs: mpsc::UnboundedSender<Input>,
     sockets: HashMap<ConnId, mpsc::UnboundedSender<Outgoing>>,
     timers: HashMap<TimerId, AbortHandle>,
-    tickets: Option<Arc<Mutex<TicketServer>>>,
+    /// The ticket channel of the instance last discovered (or given with [`Driver::with_tickets`]).
+    tickets: Arc<Mutex<Option<TicketServer>>>,
+    /// How to run `hermes` for [`Effect::Discover`].
+    discovery: Option<HermesCommand>,
+    /// The newest [`Effect::Discover`]; only its ticket channel may be installed, so a slow,
+    /// older discovery cannot replace the channel of a newer one.
+    newest_discover: Arc<AtomicU64>,
 }
 
 impl Driver {
     pub fn new(inputs: mpsc::UnboundedSender<Input>) -> Driver {
-        Driver { started: Instant::now(), inputs, sockets: HashMap::new(), timers: HashMap::new(), tickets: None }
+        Driver {
+            started: Instant::now(),
+            inputs,
+            sockets: HashMap::new(),
+            timers: HashMap::new(),
+            tickets: Arc::new(Mutex::new(None)),
+            discovery: None,
+            newest_discover: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Mint tickets for [`Effect::MintTicket`] over this channel.
     pub fn with_tickets(mut self, tickets: TicketServer) -> Driver {
-        self.tickets = Some(Arc::new(Mutex::new(tickets)));
+        self.tickets = Arc::new(Mutex::new(Some(tickets)));
+        self
+    }
+
+    /// Answer [`Effect::Discover`] by running this `hermes` (`attach`, then `tickets --serve`).
+    pub fn with_discovery(mut self, hermes: HermesCommand) -> Driver {
+        self.discovery = Some(hermes);
         self
     }
 
@@ -90,6 +114,7 @@ impl Driver {
                     old.abort();
                 }
             }
+            Effect::Discover { op, start } => self.discover(op, start),
             Effect::MintTicket { op, ticket } => {
                 let inputs = self.inputs.clone();
                 let profile = match &ticket.scope {
@@ -101,20 +126,38 @@ impl Driver {
                     let _ = inputs.send(Input::TicketFailed { op, reason });
                     return;
                 }
-                let Some(server) = self.tickets.clone() else {
-                    let _ = inputs.send(Input::TicketFailed { op, reason: "no ticket channel".into() });
-                    return;
-                };
+                let server = self.tickets.clone();
                 // `mint` bounds its own wait, so the lock is never held forever.
                 tokio::spawn(async move {
-                    let minted = server.lock().await.mint(ticket.purpose, profile.as_deref()).await;
+                    let mut slot = server.lock().await;
+                    let minted = match slot.as_mut() {
+                        Some(server) => {
+                            server.mint(ticket.purpose, profile.as_deref()).await.map_err(|e| e.to_string())
+                        }
+                        None => Err("no ticket channel: discover the gateway first".to_owned()),
+                    };
                     let _ = inputs.send(match minted {
                         Ok(t) => Input::TicketMinted { op, ticket: t },
-                        Err(e) => Input::TicketFailed { op, reason: e.to_string() },
+                        Err(reason) => Input::TicketFailed { op, reason },
                     });
                 });
             }
         }
+    }
+
+    fn discover(&mut self, op: OpId, start: bool) {
+        let inputs = self.inputs.clone();
+        let Some(hermes) = self.discovery.clone() else {
+            let reason = "no discovery configured (Driver::with_discovery)".to_owned();
+            let _ = inputs.send(Input::DiscoverFailed { op, reason, failure: DiscoverFailure::Permanent });
+            return;
+        };
+        self.newest_discover.fetch_max(op.0, Ordering::SeqCst);
+        let slot = self.tickets.clone();
+        let newest = self.newest_discover.clone();
+        tokio::spawn(async move {
+            let _ = inputs.send(discover(&hermes, start, &slot, &newest, op).await);
+        });
     }
 
     fn open(&mut self, conn: ConnId, url: String, subprotocols: Vec<String>, secret: Vec<Sensitive<String>>) {
@@ -122,6 +165,52 @@ impl Driver {
         self.sockets.insert(conn, tx);
         tokio::spawn(run_socket(conn, url, subprotocols, secret, rx, self.inputs.clone()));
     }
+}
+
+/// `attach`, then the ticket channel of the same instance: the current one when it still serves
+/// that instance, else a fresh `tickets --serve` (replacing the previous one).
+async fn discover(
+    hermes: &HermesCommand,
+    start: bool,
+    slot: &Mutex<Option<TicketServer>>,
+    newest: &AtomicU64,
+    op: OpId,
+) -> Input {
+    let failed = |reason: String, failure| Input::DiscoverFailed { op, reason, failure };
+    let attached = match attach_within(hermes, start, ATTACH_TIMEOUT).await {
+        Ok(a) => a,
+        Err(e) => return failed(e.to_string(), discover_failure(e.is_permanent())),
+    };
+    let (Some(url), Some(endpoint)) = (attached.ws_url(), attached.endpoint.clone()) else {
+        return failed("attach returned no endpoint".into(), DiscoverFailure::Retryable);
+    };
+    let reusable = |current: &Option<TicketServer>| {
+        current.as_ref().is_some_and(|s| !s.is_poisoned() && s.endpoint.instance_id == endpoint.instance_id)
+    };
+    if reusable(&*slot.lock().await) {
+        return Input::Discovered { op, url, instance_id: endpoint.instance_id };
+    }
+    let server = match TicketServer::start(hermes).await {
+        Ok(server) => server,
+        Err(e) => return failed(format!("tickets --serve: {e}"), discover_failure(e.code == "unsupported")),
+    };
+    if server.endpoint.instance_id != endpoint.instance_id {
+        server.shutdown().await;
+        return failed("the gateway was replaced while attaching".into(), DiscoverFailure::Retryable);
+    }
+    let mut current = slot.lock().await;
+    // A newer discovery owns the slot now; the core ignores this op's answer anyway.
+    if newest.load(Ordering::SeqCst) != op.0 || reusable(&current) {
+        drop(current);
+        server.shutdown().await;
+    } else if let Some(previous) = current.replace(server) {
+        tokio::spawn(previous.shutdown());
+    }
+    Input::Discovered { op, url, instance_id: endpoint.instance_id }
+}
+
+const fn discover_failure(permanent: bool) -> DiscoverFailure {
+    if permanent { DiscoverFailure::Permanent } else { DiscoverFailure::Retryable }
 }
 
 async fn run_socket(

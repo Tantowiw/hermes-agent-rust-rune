@@ -161,6 +161,21 @@ pub enum Effect {
     TimerCancel { timer: TimerId },
     /// Mint a gateway ticket. Answer with [`Input::TicketMinted`] or [`Input::TicketFailed`].
     MintTicket { op: OpId, ticket: TicketRequest },
+    /// Find the gateway to dial (natively `hermes gateway attach --json`, locally or over SSH;
+    /// in a browser, the page's own origin). `start`: start one when none is running. Answer with
+    /// [`Input::Discovered`] or [`Input::DiscoverFailed`]; drivers also open their ticket channel
+    /// here, since a ticket must come from the instance that was discovered.
+    Discover { op: OpId, start: bool },
+}
+
+/// Why discovery failed, as far as retrying is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoverFailure {
+    /// Worth trying again later (gateway starting, draining, timed out, briefly unreachable).
+    Retryable,
+    /// Retrying will not help until something changes (no `hermes` CLI, an install too old for
+    /// the protocol, a conflicting supervisor): tell the user.
+    Permanent,
 }
 
 /// Something that happened, reported by the driver.
@@ -183,6 +198,10 @@ pub enum Input {
     TicketMinted { op: OpId, ticket: Sensitive<String> },
     /// A ticket could not be minted.
     TicketFailed { op: OpId, reason: String },
+    /// The gateway was found: its WebSocket URL and the identity of the instance behind it.
+    Discovered { op: OpId, url: String, instance_id: String },
+    /// No gateway could be found (or started).
+    DiscoverFailed { op: OpId, reason: String, failure: DiscoverFailure },
 }
 
 #[cfg(test)]

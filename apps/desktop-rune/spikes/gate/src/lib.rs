@@ -8,6 +8,8 @@
 //! cargo run --release -p spike-gate --bin s1-stream
 //! ```
 
+pub mod isolation;
+
 use rune::{Cx, El, ScrollSpec, col};
 use rune_kit::{Markdown, MarkdownStyle};
 use std::collections::VecDeque;

@@ -755,6 +755,15 @@ app (diganti browser sistem), plugin JS format lama (tidak akan didukung), dan s
 Crate lain di tata letak §2.1 (`hermes-wire`, `hermes-gateway`, `hermes-model`, dan seterusnya) dibuat saat
 langkah yang membutuhkannya dimulai, supaya tidak ada crate kosong.
 
+### Log kemajuan Fase 1
+
+| Tanggal | Langkah | Status | Catatan |
+|---|---|---|---|
+| 2026-11-30 | `hermes-gateway` (manajer koneksi sans-IO) | ✅ | Siklus `Discover` → tiket `interactive` scope host → socket → `gateway.ready` (deadline 15 s) → `Ready`; backoff 0,5→30 s yang hanya direset setelah koneksi stabil ≥ 5 s; `--start` dibatasi 3 kali per menit; gagal permanen (CLI tidak ada/terlalu lama, tujuan tiket tidak didukung) berhenti dan menunggu `start`. Sesi yang di-*watch* (dengan profil): replay `session.events.since` per sesi, frame live diparkir selama replay, dedupe per seq/epoch, lalu `session.resume` (`omit_messages` bila sudah tersusul). Replay timeout/error tetap melepas frame dan resume; epoch baru, `snapshot_required`, `truncated`, `session.replay_gap` dari server, atau resume yang melompat → `ReplayGap`; `not_found` → `SessionGone`; resume gagal → `ResumeFailed` dan dicoba lagi di reconnect berikutnya. 31 test unit |
+| 2026-11-30 | Driver native: discovery | ✅ | `Effect::Discover` menjalankan `attach`, lalu memakai ulang kanal `tickets --serve` bila masih melayani instance yang sama (selain itu membuka yang baru); hanya discovery terbaru yang boleh memasang kanal. Error `attach` bertipe (`AttachError::is_permanent`) |
+| 2026-11-30 | Review Fable 5.2 high + F1 | ✅ PASS | Temuan M1–M5 (resume setelah replay timeout, jawaban resume, profil, badai reset backoff, deadline ready) dan minor diperbaiki. Smoke test `f1-gateway` terhadap gateway sungguhan terisolasi: start 34 s; putaran 200 delta; socket diputus di tengah putaran, reconnect otomatis 1,3 s; seq 1..=421 tepat sekali; 39 delta di-replay, 154 live setelah resume; tanpa celah; tidak ada perubahan di `~/.hermes`, job launchd, proses, atau direktori sementara tersisa |
+| | SSH, Remote URL, REST, store bersama, journal input, log | belum | |
+
 ---
 
 ## Lampiran: riwayat revisi

@@ -1264,6 +1264,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermes-gateway"
+version = "0.0.0"
+dependencies = [
+ "hermes-platform",
+ "hermes-proto",
+ "hermes-wire",
+ "serde_json",
+]
+
+[[package]]
 name = "hermes-native"
 version = "0.0.0"
 dependencies = [
@@ -3438,6 +3448,7 @@ dependencies = [
 name = "spike-gate"
 version = "0.0.0"
 dependencies = [
+ "hermes-gateway",
  "hermes-native",
  "hermes-platform",
  "hermes-proto",

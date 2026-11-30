@@ -1,0 +1,742 @@
+use super::*;
+use hermes_platform::{ConnId, DiscoverFailure, Effect, Input, Millis, OpId, Sensitive};
+use hermes_proto::{ChannelConfig, Timeout};
+use serde_json::{Value, json};
+
+struct Harness {
+    gw: Gateway,
+    now: u64,
+    events: Vec<GatewayEvent>,
+    effects: Vec<Effect>,
+}
+
+impl Harness {
+    fn new() -> Harness {
+        Harness {
+            gw: Gateway::new(GatewayConfig::new(ChannelConfig::new(None))),
+            now: 0,
+            events: vec![],
+            effects: vec![],
+        }
+    }
+
+    fn take(&mut self, out: Output) {
+        self.effects.extend(out.effects);
+        self.events.extend(out.events);
+    }
+
+    fn feed(&mut self, input: Input) {
+        let out = self.gw.handle(Millis(self.now), input);
+        self.take(out);
+    }
+
+    fn drain_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    fn drain_events(&mut self) -> Vec<GatewayEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn start(&mut self) {
+        let out = self.gw.start(Millis(self.now));
+        self.take(out);
+    }
+
+    fn discover_op(&self) -> (OpId, bool) {
+        self.effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Effect::Discover { op, start } => Some((*op, *start)),
+                _ => None,
+            })
+            .expect("a Discover effect")
+    }
+
+    fn mint_op(&self) -> OpId {
+        self.effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Effect::MintTicket { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("a MintTicket effect")
+    }
+
+    fn conn(&self) -> ConnId {
+        self.effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Effect::WsOpen { conn, .. } => Some(*conn),
+                _ => None,
+            })
+            .expect("a socket")
+    }
+
+    /// The backoff timer armed for the current `Reconnecting` status.
+    fn backoff_timer(&self) -> (TimerId, Millis) {
+        let Status::Reconnecting { retry_at, .. } = self.gw.status().clone() else {
+            panic!("not reconnecting: {:?}", self.gw.status())
+        };
+        let timer = self
+            .effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Effect::TimerSet { timer, at } if *at == retry_at && timer.scope() == 0 => Some(*timer),
+                _ => None,
+            })
+            .expect("a backoff timer");
+        (timer, retry_at)
+    }
+
+    /// Advance to the backoff deadline and fire it.
+    fn fire_backoff(&mut self) {
+        let (timer, at) = self.backoff_timer();
+        self.now = at.0;
+        self.drain_effects();
+        self.feed(Input::TimerFired { timer });
+    }
+
+    fn sent(&self) -> Vec<Value> {
+        self.effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::WsSendText { text, .. } => serde_json::from_str(text).ok(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn sent_method(&self, method: &str) -> Option<Value> {
+        self.sent().into_iter().rev().find(|f| f["method"] == method)
+    }
+
+    fn frame(&mut self, conn: ConnId, v: Value) {
+        self.feed(Input::WsText { conn, text: v.to_string() });
+    }
+
+    fn open_socket(&mut self) -> ConnId {
+        let (op, _) = self.discover_op();
+        self.feed(Input::Discovered { op, url: "ws://127.0.0.1:1/api/ws".into(), instance_id: "i".into() });
+        let op = self.mint_op();
+        self.feed(Input::TicketMinted { op, ticket: Sensitive("tk".into()) });
+        let conn = self.conn();
+        self.feed(Input::WsOpened { conn, protocol: Some("hermes-gateway-v1".into()) });
+        conn
+    }
+
+    /// Discover -> ticket -> socket -> gateway.ready; returns the connection.
+    fn connect(&mut self) -> ConnId {
+        if !self.effects.iter().any(|e| matches!(e, Effect::Discover { .. })) {
+            self.start();
+        }
+        let conn = self.open_socket();
+        self.frame(
+            conn,
+            json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "gateway.ready", "payload": {}}}),
+        );
+        conn
+    }
+
+    /// Drop the socket and come back (backoff fired, new connection ready).
+    fn reconnect(&mut self, conn: ConnId) -> ConnId {
+        self.feed(Input::WsClosed { conn, code: None, reason: "blip".into() });
+        self.fire_backoff();
+        self.connect()
+    }
+
+    fn event(&mut self, conn: ConnId, session: &str, seq: u64, epoch: &str) {
+        self.frame(
+            conn,
+            json!({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.delta", "session_id": session, "seq": seq, "replay_epoch": epoch, "payload": {}
+            }}),
+        );
+    }
+
+    fn answer(&mut self, conn: ConnId, request: &Value, result: Value) {
+        self.frame(conn, json!({"jsonrpc": "2.0", "id": request["id"], "result": result}));
+    }
+
+    fn delivered(&self, session: &str) -> Vec<(u64, bool)> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                GatewayEvent::Event { frame, replayed } if frame.session_id.as_deref() == Some(session) => {
+                    Some((frame.seq?, *replayed))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn statuses(&self) -> Vec<Status> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                GatewayEvent::Status(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn gaps(&self) -> usize {
+        self.events.iter().filter(|e| matches!(e, GatewayEvent::ReplayGap { .. })).count()
+    }
+}
+
+fn replay_answer(events: Vec<Value>, epoch: &str) -> Value {
+    json!({"events": events, "replay_epoch": epoch, "snapshot_required": false, "truncated": false})
+}
+
+fn delta(session: &str, seq: u64, epoch: &str) -> Value {
+    json!({"type": "message.delta", "session_id": session, "seq": seq, "replay_epoch": epoch, "payload": {}})
+}
+
+fn ready_deadline(h: &Harness, at: u64) -> TimerId {
+    h.effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TimerSet { timer, at: Millis(a) } if *a == at && timer.scope() == 0 => Some(*timer),
+            _ => None,
+        })
+        .expect("a ready deadline")
+}
+
+// ---------------------------------------------------------------- connecting
+
+#[test]
+fn connects_through_discover_ticket_socket_and_ready() {
+    let mut h = Harness::new();
+    h.start();
+    assert!(matches!(h.effects[..], [Effect::Discover { start: true, .. }]));
+    h.connect();
+    let open = h
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::WsOpen { subprotocols, secret_subprotocols, .. } => {
+                Some((subprotocols.clone(), secret_subprotocols.clone()))
+            }
+            _ => None,
+        })
+        .expect("WsOpen");
+    assert_eq!(open.0, ["hermes-gateway-v1"]);
+    assert_eq!(open.1[0].0, "hermes-gateway-ticket.tk");
+    assert!(h.effects.iter().any(|e| matches!(e, Effect::MintTicket { ticket, .. }
+        if ticket.purpose == TicketPurpose::Interactive && ticket.scope == TicketScope::Host)));
+    assert_eq!(h.statuses(), [Status::Discovering, Status::Minting, Status::Connecting, Status::Ready]);
+}
+
+#[test]
+fn a_socket_that_never_says_ready_times_out_and_backs_off() {
+    let mut h = Harness::new();
+    h.start();
+    h.open_socket();
+    let timer = ready_deadline(&h, 15_000);
+    h.now = 15_000;
+    h.feed(Input::TimerFired { timer });
+    assert!(h.effects.iter().any(|e| matches!(e, Effect::WsClose { .. })));
+    assert!(matches!(h.gw.status(), Status::Reconnecting { last_error, .. } if last_error.contains("gateway.ready")));
+}
+
+#[test]
+fn the_ready_deadline_is_cancelled_once_ready() {
+    let mut h = Harness::new();
+    h.start();
+    h.open_socket();
+    let timer = ready_deadline(&h, 15_000);
+    let conn = h.conn();
+    h.frame(conn, json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "gateway.ready", "payload": {}}}));
+    assert!(h.effects.contains(&Effect::TimerCancel { timer }));
+    // A stale fire of it changes nothing.
+    h.now = 15_000;
+    h.feed(Input::TimerFired { timer });
+    assert_eq!(*h.gw.status(), Status::Ready);
+}
+
+#[test]
+fn a_socket_refused_before_opening_backs_off() {
+    let mut h = Harness::new();
+    h.start();
+    let (op, _) = h.discover_op();
+    h.feed(Input::Discovered { op, url: "ws://x".into(), instance_id: "i".into() });
+    let op = h.mint_op();
+    h.feed(Input::TicketMinted { op, ticket: Sensitive("tk".into()) });
+    let conn = h.conn();
+    h.feed(Input::WsFailed { conn, message: "upgrade refused: HTTP 403".into() });
+    assert!(matches!(h.gw.status(), Status::Reconnecting { attempt: 1, last_error, .. } if last_error.contains("403")));
+}
+
+#[test]
+fn calls_fail_fast_when_not_ready_and_route_answers_when_ready() {
+    let mut h = Harness::new();
+    let (id, out) = h.gw.call(Millis(0), "session.list", json!({}), Timeout::Default);
+    assert!(
+        matches!(&out.events[..], [GatewayEvent::Failed { id: i, failure: CallFailure::NotReady, .. }] if *i == id)
+    );
+    assert!(out.effects.is_empty());
+
+    let conn = h.connect();
+    h.drain_effects();
+    let (id, out) = h.gw.call(Millis(1), "session.list", json!({}), Timeout::Default);
+    h.take(out);
+    let req = h.sent_method("session.list").expect("sent");
+    h.drain_events();
+    h.answer(conn, &req, json!({"sessions": []}));
+    assert!(matches!(&h.events[..], [GatewayEvent::Response { id: i, result: Ok(_), .. }] if *i == id));
+}
+
+#[test]
+fn stale_inputs_from_an_old_discovery_or_ticket_are_ignored() {
+    let mut h = Harness::new();
+    h.start();
+    h.feed(Input::Discovered { op: OpId(999), url: "ws://x".into(), instance_id: "old".into() });
+    assert_eq!(*h.gw.status(), Status::Discovering);
+    let (op, _) = h.discover_op();
+    h.feed(Input::Discovered { op, url: "ws://x".into(), instance_id: "i".into() });
+    assert_eq!(*h.gw.status(), Status::Minting);
+    // A ticket from an older mint, while minting.
+    h.feed(Input::TicketMinted { op: OpId(998), ticket: Sensitive("old".into()) });
+    assert!(!h.effects.iter().any(|e| matches!(e, Effect::WsOpen { .. })));
+    assert_eq!(*h.gw.status(), Status::Minting);
+}
+
+// ---------------------------------------------------------------- reconnecting
+
+#[test]
+fn a_dropped_socket_fails_calls_backs_off_and_reconnects() {
+    let mut h = Harness::new();
+    let conn = h.connect();
+    let (id, out) = h.gw.call(Millis(0), "prompt.submit", json!({}), Timeout::Default);
+    h.take(out);
+    h.drain_events();
+    h.feed(Input::WsClosed { conn, code: Some(1006), reason: "gone".into() });
+    assert!(
+        h.events
+            .iter()
+            .any(|e| matches!(e, GatewayEvent::Failed { id: i, failure: CallFailure::Disconnected, .. } if *i == id))
+    );
+    assert!(matches!(h.gw.status(), Status::Reconnecting { attempt: 1, retry_at: Millis(500), .. }));
+    h.fire_backoff();
+    assert!(h.effects.iter().any(|e| matches!(e, Effect::Discover { .. })));
+    let conn2 = h.connect();
+    assert_ne!(conn, conn2, "a reconnect uses a new connection id");
+    assert_eq!(*h.gw.status(), Status::Ready);
+}
+
+#[test]
+fn backoff_doubles_to_its_cap() {
+    let mut h = Harness::new();
+    h.start();
+    let mut delays = Vec::new();
+    for _ in 0..9 {
+        let (op, _) = h.discover_op();
+        h.drain_effects();
+        h.feed(Input::DiscoverFailed { op, reason: "starting".into(), failure: DiscoverFailure::Retryable });
+        let (_, at) = h.backoff_timer();
+        delays.push(at.0 - h.now);
+        h.fire_backoff();
+    }
+    assert_eq!(delays, [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+}
+
+#[test]
+fn a_gateway_that_drops_right_after_ready_does_not_reset_the_backoff() {
+    let mut h = Harness::new();
+    let mut conn = h.connect();
+    let mut attempts = Vec::new();
+    for _ in 0..4 {
+        h.now += 100; // ready for only 100 ms
+        h.feed(Input::WsClosed { conn, code: None, reason: "dropped".into() });
+        let Status::Reconnecting { attempt, .. } = h.gw.status().clone() else { panic!() };
+        attempts.push(attempt);
+        h.fire_backoff();
+        conn = h.connect();
+    }
+    assert_eq!(attempts, [1, 2, 3, 4], "the ladder keeps climbing");
+
+    // Ready for longer than stable_open_ms: the next drop starts over.
+    h.now += 6_000;
+    h.feed(Input::WsClosed { conn, code: None, reason: "dropped".into() });
+    assert!(matches!(h.gw.status(), Status::Reconnecting { attempt: 1, .. }));
+}
+
+#[test]
+fn only_a_few_discoveries_a_minute_may_start_a_gateway() {
+    let mut h = Harness::new();
+    h.start();
+    let mut starts = Vec::new();
+    for _ in 0..6 {
+        let (op, start) = h.discover_op();
+        starts.push(start);
+        h.drain_effects();
+        h.feed(Input::DiscoverFailed { op, reason: "absent".into(), failure: DiscoverFailure::Retryable });
+        h.fire_backoff();
+    }
+    assert_eq!(starts, [true, true, true, false, false, false]);
+    // A minute later it may start one again.
+    h.now += 60_000;
+    let (op, _) = h.discover_op();
+    h.drain_effects();
+    h.feed(Input::DiscoverFailed { op, reason: "absent".into(), failure: DiscoverFailure::Retryable });
+    h.fire_backoff();
+    assert!(h.discover_op().1);
+}
+
+#[test]
+fn a_permanent_discovery_failure_stops_retrying_and_start_tries_again() {
+    let mut h = Harness::new();
+    h.start();
+    let (op, _) = h.discover_op();
+    h.drain_effects();
+    h.feed(Input::DiscoverFailed { op, reason: "no hermes CLI".into(), failure: DiscoverFailure::Permanent });
+    assert_eq!(*h.gw.status(), Status::Failed { reason: "no hermes CLI".into() });
+    assert!(h.effects.is_empty(), "no retry timer");
+    let out = h.gw.start(Millis(1));
+    assert!(matches!(&out.effects[..], [Effect::Discover { .. }]));
+}
+
+#[test]
+fn a_host_that_cannot_mint_the_socket_ticket_fails_instead_of_looping() {
+    let mut h = Harness::new();
+    h.start();
+    let (op, _) = h.discover_op();
+    h.feed(Input::Discovered { op, url: "ws://x".into(), instance_id: "i".into() });
+    let op = h.mint_op();
+    h.feed(Input::TicketFailed { op, reason: "unsupported_purpose: interactive".into() });
+    assert!(matches!(h.gw.status(), Status::Failed { .. }));
+}
+
+#[test]
+fn start_while_waiting_retries_now() {
+    let mut h = Harness::new();
+    let conn = h.connect();
+    h.feed(Input::WsClosed { conn, code: None, reason: "x".into() });
+    let (timer, _) = h.backoff_timer();
+    h.drain_effects();
+    h.start();
+    assert!(h.effects.contains(&Effect::TimerCancel { timer }));
+    assert!(h.effects.iter().any(|e| matches!(e, Effect::Discover { .. })));
+}
+
+#[test]
+fn stop_closes_the_socket_and_fails_pending_calls_without_reconnecting() {
+    let mut h = Harness::new();
+    h.connect();
+    let (id, out) = h.gw.call(Millis(0), "session.list", json!({}), Timeout::Default);
+    h.take(out);
+    let out = h.gw.stop(Millis(1));
+    assert!(out.effects.iter().any(|e| matches!(e, Effect::WsClose { .. })));
+    assert!(!out.effects.iter().any(|e| matches!(e, Effect::TimerSet { .. })), "no backoff after stop");
+    assert!(
+        out.events
+            .iter()
+            .any(|e| matches!(e, GatewayEvent::Failed { id: i, failure: CallFailure::Disconnected, .. } if *i == id))
+    );
+    assert_eq!(*h.gw.status(), Status::Idle);
+}
+
+// ---------------------------------------------------------------- replay
+
+#[test]
+fn live_events_of_a_watched_session_are_delivered_once_in_seq_order() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    h.drain_events();
+    for seq in [1, 2, 2, 3, 1] {
+        h.event(conn, "s", seq, "e1");
+    }
+    assert_eq!(h.delivered("s"), [(1, false), (2, false), (3, false)]);
+}
+
+/// The heart of it: a reconnect replays what a session missed, parks live frames meanwhile,
+/// delivers every seq once, and re-subscribes without re-sending the transcript.
+#[test]
+fn reconnect_replays_the_gap_and_releases_parked_frames_without_duplicates() {
+    let mut h = Harness::new();
+    h.gw.watch("s", Some("work"), None);
+    let conn = h.connect();
+    for seq in 1..=3 {
+        h.event(conn, "s", seq, "e1");
+    }
+    h.drain_effects();
+    let conn2 = h.reconnect(conn);
+
+    let since = h.sent_method("session.events.since").expect("replay request");
+    assert_eq!(since["params"], json!({"session_id": "s", "last_seen": 3, "replay_epoch": "e1", "profile": "work"}));
+
+    // A live frame races the replay answer: parked, not delivered.
+    h.event(conn2, "s", 7, "e1");
+    assert_eq!(h.delivered("s").last(), Some(&(3, false)));
+
+    h.answer(conn2, &since, replay_answer((4..=7).map(|s| delta("s", s, "e1")).collect(), "e1"));
+    assert_eq!(h.delivered("s"), [(1, false), (2, false), (3, false), (4, true), (5, true), (6, true), (7, true)]);
+    h.event(conn2, "s", 8, "e1");
+    assert_eq!(h.delivered("s").last(), Some(&(8, false)));
+
+    let resume = h.sent_method("session.resume").expect("re-subscribed");
+    assert_eq!(resume["params"], json!({"session_id": "s", "profile": "work", "omit_messages": true}));
+    assert_eq!(h.gaps(), 0);
+}
+
+#[test]
+fn two_sessions_replay_independently() {
+    let mut h = Harness::new();
+    h.gw.watch("a", None, None);
+    h.gw.watch("b", None, None);
+    let conn = h.connect();
+    h.event(conn, "a", 1, "ea");
+    h.event(conn, "b", 10, "eb");
+    h.drain_effects();
+    let conn2 = h.reconnect(conn);
+    let sinces: Vec<Value> = h.sent().into_iter().filter(|f| f["method"] == "session.events.since").collect();
+    assert_eq!(sinces.len(), 2);
+    let a = sinces.iter().find(|f| f["params"]["session_id"] == "a").expect("a");
+    let b = sinces.iter().find(|f| f["params"]["session_id"] == "b").expect("b");
+    // b answers first; a's live frame stays parked until a's own answer.
+    h.answer(conn2, b, replay_answer(vec![delta("b", 11, "eb")], "eb"));
+    h.event(conn2, "a", 3, "ea");
+    assert_eq!(h.delivered("a"), [(1, false)]);
+    h.answer(conn2, a, replay_answer(vec![delta("a", 2, "ea")], "ea"));
+    assert_eq!(h.delivered("a"), [(1, false), (2, true), (3, false)]);
+    assert_eq!(h.delivered("b"), [(10, false), (11, true)]);
+}
+
+#[test]
+fn a_replay_that_times_out_still_releases_and_resubscribes() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    h.event(conn, "s", 1, "e1");
+    h.drain_effects();
+    let conn2 = h.reconnect(conn);
+    let deadline = h
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TimerSet { timer, at } if timer.scope() == conn2.0 && at.0 == h.now + 15_000 => Some((*timer, *at)),
+            _ => None,
+        })
+        .expect("the replay deadline");
+    h.event(conn2, "s", 2, "e1");
+    assert_eq!(h.delivered("s"), [(1, false)], "parked during the replay");
+    h.now = deadline.1.0;
+    h.drain_effects();
+    h.feed(Input::TimerFired { timer: deadline.0 });
+    assert_eq!(h.delivered("s"), [(1, false), (2, false)], "released after the timeout");
+    assert!(h.sent_method("session.resume").is_some(), "still re-subscribed");
+}
+
+#[test]
+fn a_replay_error_still_releases_and_resubscribes() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    h.event(conn, "s", 1, "e1");
+    h.drain_effects();
+    let conn2 = h.reconnect(conn);
+    let since = h.sent_method("session.events.since").expect("replay");
+    h.frame(conn2, json!({"jsonrpc": "2.0", "id": since["id"], "error": {"code": 4001, "message": "busy"}}));
+    assert!(h.sent_method("session.resume").is_some());
+}
+
+#[test]
+fn snapshot_required_reports_a_gap_and_resubscribes_with_the_transcript() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    h.event(conn, "s", 1, "e1");
+    h.drain_effects();
+    let conn2 = h.reconnect(conn);
+    let since = h.sent_method("session.events.since").expect("replay");
+    h.drain_events();
+    h.answer(conn2, &since, json!({"snapshot_required": true, "events": []}));
+    assert!(
+        h.events
+            .iter()
+            .any(|e| matches!(e, GatewayEvent::ReplayGap { session_id, truncated: false } if session_id == "s"))
+    );
+    let resume = h.sent_method("session.resume").expect("resume");
+    assert!(resume["params"].get("omit_messages").is_none(), "the caller needs the snapshot after a gap");
+}
+
+#[test]
+fn a_truncated_replay_skips_to_the_head_and_reports_a_gap() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    h.event(conn, "s", 1, "e1");
+    let conn2 = h.reconnect(conn);
+    let since = h.sent_method("session.events.since").expect("replay");
+    h.drain_events();
+    h.answer(conn2, &since, json!({"truncated": true, "latest_seq": 40, "events": [], "snapshot_required": false}));
+    assert!(h.events.iter().any(|e| matches!(e, GatewayEvent::ReplayGap { truncated: true, .. })));
+    h.event(conn2, "s", 40, "e1");
+    h.event(conn2, "s", 41, "e1");
+    assert_eq!(h.delivered("s"), [(41, false)]);
+}
+
+#[test]
+fn a_new_replay_epoch_resets_the_cursor_with_a_gap() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    h.event(conn, "s", 9, "e1");
+    h.drain_events();
+    h.event(conn, "s", 1, "e2");
+    assert_eq!(h.gaps(), 1);
+    assert_eq!(h.delivered("s"), [(1, false)], "seq 1 of the new epoch is delivered, not dropped as old");
+    h.event(conn, "s", 2, "e2");
+    assert_eq!(h.delivered("s"), [(1, false), (2, false)]);
+}
+
+#[test]
+fn the_server_dropping_a_subscription_reports_a_gap_and_resubscribes() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    h.event(conn, "s", 5, "e1");
+    h.drain_effects();
+    h.drain_events();
+    h.frame(
+        conn,
+        json!({"jsonrpc": "2.0", "method": "event", "params": {
+        "type": "session.replay_gap", "session_id": "s", "payload": {}}}),
+    );
+    assert_eq!(h.gaps(), 1);
+    assert!(h.sent_method("session.resume").is_some());
+}
+
+// ---------------------------------------------------------------- resume answers
+
+#[test]
+fn a_watched_session_without_a_cursor_is_resumed_on_connect_and_adopts_its_cursor() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    let resume = h.sent_method("session.resume").expect("resume");
+    h.drain_events();
+    h.answer(conn, &resume, json!({"session_id": "s", "last_sequence": 12, "replay_epoch": "e1", "messages": []}));
+    assert!(h.events.iter().any(|e| matches!(e, GatewayEvent::Resumed { session_id, .. } if session_id == "s")));
+    assert_eq!(h.gaps(), 0, "a fresh subscription is no gap");
+    h.event(conn, "s", 12, "e1");
+    h.event(conn, "s", 13, "e1");
+    assert_eq!(h.delivered("s"), [(13, false)]);
+}
+
+#[test]
+fn a_resume_answer_with_a_new_epoch_resets_the_cursor_and_reports_a_gap() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, Some((500, "e1".into())));
+    let conn = h.connect();
+    let since = h.sent_method("session.events.since").expect("replay");
+    h.frame(conn, json!({"jsonrpc": "2.0", "id": since["id"], "error": {"code": 4001, "message": "busy"}}));
+    let resume = h.sent_method("session.resume").expect("resume");
+    h.drain_events();
+    h.answer(conn, &resume, json!({"session_id": "s", "last_sequence": 3, "replay_epoch": "e2"}));
+    assert_eq!(h.gaps(), 1);
+    for seq in 4..=6 {
+        h.event(conn, "s", seq, "e2");
+    }
+    assert_eq!(h.delivered("s"), [(4, false), (5, false), (6, false)], "the new epoch's frames flow");
+}
+
+#[test]
+fn a_resume_answer_ahead_of_the_cursor_reports_a_gap() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, Some((3, "e1".into())));
+    let conn = h.connect();
+    let since = h.sent_method("session.events.since").expect("replay");
+    h.frame(conn, json!({"jsonrpc": "2.0", "id": since["id"], "error": {"code": 4001, "message": "busy"}}));
+    let resume = h.sent_method("session.resume").expect("resume");
+    h.drain_events();
+    h.answer(conn, &resume, json!({"session_id": "s", "last_sequence": 10, "replay_epoch": "e1"}));
+    assert_eq!(h.gaps(), 1, "seq 4..=10 will never come");
+}
+
+#[test]
+fn a_resume_failure_is_reported_and_retried_on_the_next_reconnect() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    let resume = h.sent_method("session.resume").expect("resume");
+    h.drain_events();
+    h.frame(conn, json!({"jsonrpc": "2.0", "id": resume["id"], "error": {"code": 4001, "message": "busy"}}));
+    assert!(h.events.iter().any(|e| matches!(e, GatewayEvent::ResumeFailed { session_id, .. } if session_id == "s")));
+    h.drain_effects();
+    h.reconnect(conn);
+    assert!(h.sent_method("session.resume").is_some(), "still watched, resumed again");
+}
+
+#[test]
+fn a_session_that_is_gone_is_reported_and_forgotten() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    h.event(conn, "s", 1, "e1");
+    h.drain_effects();
+    let conn2 = h.reconnect(conn);
+    let since = h.sent_method("session.events.since").expect("replay");
+    h.drain_effects();
+    h.drain_events();
+    h.frame(
+        conn2,
+        json!({"jsonrpc": "2.0", "id": since["id"],
+        "error": {"code": 4404, "message": "not_found", "data": {"reason": "not_found"}}}),
+    );
+    assert!(h.events.iter().any(|e| matches!(e, GatewayEvent::SessionGone { session_id } if session_id == "s")));
+    assert!(h.sent_method("session.resume").is_none(), "a deleted session is not resumed");
+    h.drain_effects();
+    h.reconnect(conn2);
+    assert!(h.sent_method("session.events.since").is_none(), "nor replayed next time");
+}
+
+// ---------------------------------------------------------------- watch edges
+
+#[test]
+fn unwatching_during_a_replay_ignores_its_answer() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    h.event(conn, "s", 1, "e1");
+    let conn2 = h.reconnect(conn);
+    let since = h.sent_method("session.events.since").expect("replay");
+    let out = h.gw.unwatch("s");
+    h.take(out);
+    h.drain_effects();
+    h.answer(conn2, &since, replay_answer(vec![delta("s", 2, "e1")], "e1"));
+    assert!(h.sent_method("session.resume").is_none());
+    h.drain_effects();
+    h.reconnect(conn2);
+    assert!(h.sent_method("session.events.since").is_none(), "no cursor came back");
+}
+
+#[test]
+fn watch_never_moves_a_cursor_backwards_within_an_epoch() {
+    let mut h = Harness::new();
+    h.gw.watch("s", None, None);
+    let conn = h.connect();
+    h.event(conn, "s", 5, "e1");
+    h.gw.watch("s", None, Some((2, "e1".into())));
+    h.drain_effects();
+    h.reconnect(conn);
+    let since = h.sent_method("session.events.since").expect("replay");
+    assert_eq!(since["params"]["last_seen"], 5);
+}
+
+#[test]
+fn unwatched_sessions_pass_through_without_cursors() {
+    let mut h = Harness::new();
+    let conn = h.connect();
+    h.event(conn, "other", 1, "e1");
+    h.drain_effects();
+    h.reconnect(conn);
+    assert!(h.sent_method("session.events.since").is_none(), "nothing replayed for unwatched sessions");
+    assert_eq!(h.delivered("other"), [(1, false)]);
+}

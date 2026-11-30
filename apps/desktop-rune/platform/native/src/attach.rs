@@ -145,16 +145,86 @@ fn is_loopback(origin: &str) -> bool {
     matches!(host.as_deref(), Some("127.0.0.1" | "[::1]" | "localhost"))
 }
 
+/// Why `hermes gateway attach` gave no usable endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachError {
+    /// The command did not finish in time (a cold first start installs dependencies).
+    TimedOut {
+        secs: u64,
+    },
+    /// The `hermes` program could not be run at all.
+    CannotRun(String),
+    /// It ran but printed no JSON: a Hermes too old to have the command.
+    NoJson {
+        exit: Option<i32>,
+        stderr_tail: String,
+    },
+    /// The JSON line did not parse (`what` names the serde category; the line itself carries the
+    /// ticket and is never echoed).
+    BadJson {
+        what: &'static str,
+        bytes: usize,
+    },
+    /// The gateway is not ready (`starting`, `absent`, `draining`, ...).
+    NotReady {
+        state: String,
+        reason_code: Option<String>,
+        message: String,
+    },
+    NoEndpoint,
+    /// The endpoint is not on this machine: this client only dials loopback.
+    NotLoopback(String),
+    UnsupportedProtocol(Option<i64>),
+    NoSessionAuthority,
+}
+
+impl AttachError {
+    /// Whether retrying can help. A missing or too-old CLI, or an endpoint this client must not
+    /// dial, stays that way until the user changes something.
+    pub fn is_permanent(&self) -> bool {
+        matches!(
+            self,
+            AttachError::CannotRun(_)
+                | AttachError::NoJson { .. }
+                | AttachError::NotLoopback(_)
+                | AttachError::UnsupportedProtocol(_)
+                | AttachError::NoSessionAuthority
+        )
+    }
+}
+
+impl std::fmt::Display for AttachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AttachError::TimedOut { secs } => write!(f, "attach did not answer within {secs} s"),
+            AttachError::CannotRun(e) => write!(f, "cannot run hermes: {e}"),
+            AttachError::NoJson { exit, stderr_tail } => {
+                write!(f, "attach printed no JSON (exit {exit:?}; an older Hermes lacks the command): {stderr_tail}")
+            }
+            AttachError::BadJson { what, bytes } => write!(f, "attach JSON did not parse ({bytes} bytes): {what}"),
+            AttachError::NotReady { state, reason_code, message } => {
+                write!(f, "gateway {state} ({}): {message}", reason_code.as_deref().unwrap_or("-"))
+            }
+            AttachError::NoEndpoint => f.write_str("attach returned no endpoint"),
+            AttachError::NotLoopback(origin) => write!(f, "attach returned a non-loopback endpoint {origin}"),
+            AttachError::UnsupportedProtocol(p) => write!(f, "unsupported runtime_protocol {p:?}"),
+            AttachError::NoSessionAuthority => f.write_str("gateway lacks session-authority-v1"),
+        }
+    }
+}
+
+impl std::error::Error for AttachError {}
+
 /// Run `hermes gateway attach --json` (`--start` starts a gateway when none serves the profile).
 /// Accepts what Electron accepts: `ready`, or `draining` with `restart_wait`, on a loopback
 /// endpoint speaking runtime protocol 1 with the session authority.
-pub async fn attach(hermes: &HermesCommand, start: bool) -> Result<Attach, String> {
+pub async fn attach(hermes: &HermesCommand, start: bool) -> Result<Attach, AttachError> {
     attach_within(hermes, start, ATTACH_TIMEOUT).await
 }
 
 /// [`attach`] with another deadline: a profile that has never run installs its Python
 /// dependencies on its first start, which can take minutes on a cold package cache.
-pub async fn attach_within(hermes: &HermesCommand, start: bool, timeout: Duration) -> Result<Attach, String> {
+pub async fn attach_within(hermes: &HermesCommand, start: bool, timeout: Duration) -> Result<Attach, AttachError> {
     let mut args = vec!["gateway", "attach", "--json"];
     if start {
         args.push("--start");
@@ -162,38 +232,39 @@ pub async fn attach_within(hermes: &HermesCommand, start: bool, timeout: Duratio
     let run = hermes.command(args).stdout(Stdio::piped()).stderr(Stdio::piped()).output();
     let out = tokio::time::timeout(timeout, run)
         .await
-        .map_err(|_| format!("attach did not answer within {} s", timeout.as_secs()))?
-        .map_err(|e| format!("cannot run {}: {e}", hermes.program.display()))?;
+        .map_err(|_| AttachError::TimedOut { secs: timeout.as_secs() })?
+        .map_err(|e| AttachError::CannotRun(format!("{}: {e}", hermes.program.display())))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let Some(line) = stdout.lines().rev().find(|l| l.trim_start().starts_with('{')) else {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "attach printed no JSON (exit {:?}; an older Hermes lacks the command): {}",
-            out.status.code(),
-            stderr.lines().last().unwrap_or("")
-        ));
+        let stderr_tail = stderr.lines().last().unwrap_or("").to_owned();
+        return Err(AttachError::NoJson { exit: out.status.code(), stderr_tail });
     };
     // Never echo the line: it carries the ticket.
-    let attach: Attach = serde_json::from_str(line)
-        .map_err(|e| format!("attach JSON did not parse ({} bytes): {}", line.len(), e.classify_name()))?;
+    let attach: Attach =
+        serde_json::from_str(line).map_err(|e| AttachError::BadJson { what: e.classify_name(), bytes: line.len() })?;
+    validate(attach)
+}
+
+/// The checks on a parsed `attach` answer.
+fn validate(attach: Attach) -> Result<Attach, AttachError> {
     let restart_wait = attach.state == "draining" && attach.reason_code.as_deref() == Some("restart_wait");
     if attach.state != "ready" && !restart_wait {
-        return Err(format!(
-            "gateway {} ({}): {}",
-            attach.state,
-            attach.reason_code.as_deref().unwrap_or("-"),
-            attach.message.as_deref().or(attach.detail.as_deref()).unwrap_or("")
-        ));
+        return Err(AttachError::NotReady {
+            state: attach.state.clone(),
+            reason_code: attach.reason_code.clone(),
+            message: attach.message.as_deref().or(attach.detail.as_deref()).unwrap_or("").to_owned(),
+        });
     }
-    let endpoint = attach.endpoint.as_ref().ok_or("attach returned no endpoint")?;
+    let endpoint = attach.endpoint.as_ref().ok_or(AttachError::NoEndpoint)?;
     if !is_loopback(&endpoint.api_origin) {
-        return Err(format!("attach returned a non-loopback endpoint {}", endpoint.api_origin));
+        return Err(AttachError::NotLoopback(endpoint.api_origin.clone()));
     }
     if endpoint.runtime_protocol != Some(1) {
-        return Err(format!("unsupported runtime_protocol {:?}", endpoint.runtime_protocol));
+        return Err(AttachError::UnsupportedProtocol(endpoint.runtime_protocol));
     }
     if !endpoint.capabilities.iter().any(|c| c == "session-authority-v1") {
-        return Err("gateway lacks session-authority-v1".into());
+        return Err(AttachError::NoSessionAuthority);
     }
     Ok(attach)
 }
@@ -250,6 +321,54 @@ mod tests {
         let b = parse(serde_json::json!({"state": "ready", "client_code_sha": "a",
             "endpoint": {"api_origin": "http://127.0.0.1:1", "instance_id": "i", "code_sha": "a"}}));
         assert!(!b.is_stale());
+    }
+
+    fn ready(endpoint: serde_json::Value) -> Attach {
+        parse(serde_json::json!({"state": "ready", "endpoint": endpoint}))
+    }
+
+    #[test]
+    fn a_healthy_gateway_passes_validation() {
+        let a = ready(serde_json::json!({"api_origin": "http://127.0.0.1:1", "instance_id": "i",
+            "runtime_protocol": 1, "capabilities": ["session-authority-v1"]}));
+        assert!(validate(a).is_ok());
+    }
+
+    #[test]
+    fn a_gateway_that_is_starting_is_worth_retrying() {
+        let a = parse(serde_json::json!({"state": "starting", "reason_code": "boot", "message": "warming"}));
+        let e = validate(a).expect_err("not ready");
+        assert!(matches!(&e, AttachError::NotReady { state, .. } if state == "starting"));
+        assert!(!e.is_permanent());
+        assert!(!AttachError::TimedOut { secs: 75 }.is_permanent());
+        assert!(!AttachError::BadJson { what: "truncated", bytes: 3 }.is_permanent());
+    }
+
+    #[test]
+    fn endpoints_this_client_cannot_use_are_permanent() {
+        let cases = [
+            (
+                serde_json::json!({"api_origin": "http://10.0.0.5:1", "instance_id": "i", "runtime_protocol": 1,
+                "capabilities": ["session-authority-v1"]}),
+                "non-loopback",
+            ),
+            (
+                serde_json::json!({"api_origin": "http://127.0.0.1:1", "instance_id": "i", "runtime_protocol": 2,
+                "capabilities": ["session-authority-v1"]}),
+                "runtime_protocol",
+            ),
+            (
+                serde_json::json!({"api_origin": "http://127.0.0.1:1", "instance_id": "i", "runtime_protocol": 1}),
+                "session-authority",
+            ),
+        ];
+        for (endpoint, says) in cases {
+            let e = validate(ready(endpoint)).expect_err(says);
+            assert!(e.is_permanent(), "{e}");
+            assert!(e.to_string().contains(says), "{e}");
+        }
+        assert!(AttachError::CannotRun("ENOENT".into()).is_permanent());
+        assert!(AttachError::NoJson { exit: Some(2), stderr_tail: String::new() }.is_permanent());
     }
 
     #[test]

@@ -30,12 +30,10 @@ use hermes_proto::{Channel, ChannelConfig, ClientIdentity, Event, GATEWAY_SUBPRO
 use hermes_wire::types::{CanonicalEventsResult, CanonicalListResult, CanonicalSnapshot, CanonicalSubmitResult};
 use hermes_wire::{EventFrame, Method, canonical, events};
 use serde_json::{Value, json};
+use spike_gate::isolation::{Isolation, arg};
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 type R<T> = Result<T, String>;
@@ -159,158 +157,11 @@ fn ok(name: &str, detail: impl std::fmt::Display) {
     println!("  PASS {name:<38} {detail}");
 }
 
-fn arg(name: &str) -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
-}
-
-/// Everything the spike created, removed on drop (panic included) and on Ctrl-C.
-struct Isolation {
-    root: PathBuf,
-    hermes: HermesCommand,
-    mock: Option<std::process::Child>,
-}
-
-impl Isolation {
-    fn home(&self) -> PathBuf {
-        self.root.join("hermes-home")
-    }
-
-    fn cleanup(&mut self) {
-        // 1. Ask the gateway to stop (--yes: it refuses while a session is live otherwise).
-        let stopped = std::process::Command::new(&self.hermes.program)
-            .args(["gateway", "stop", "--yes"])
-            .env_clear()
-            .envs(self.hermes.env.iter().map(|(k, v)| (k, v)))
-            .env("HERMES_HOME", self.home())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        // 2. If it is still up, kill the pid recorded in the temporary home.
-        if !stopped && let Ok(text) = std::fs::read_to_string(self.home().join("gateway.pid")) {
-            let pid: String = text.chars().filter(char::is_ascii_digit).collect();
-            if !pid.is_empty() {
-                let _ = std::process::Command::new("kill").arg(&pid).status();
-            }
-        }
-        // 3. macOS: remove the launchd job whose plist the CLI wrote into this home's logs.
-        if let Ok(entries) = std::fs::read_dir(self.home().join("logs")) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(label) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".plist"))
-                    && label.starts_with("com.nousresearch.hermes.runtime.")
-                {
-                    let _ =
-                        std::process::Command::new("launchctl").args(["remove", label]).stderr(Stdio::null()).status();
-                }
-            }
-        }
-        // 4. macOS: any job left whose HERMES_HOME lies under this run's root (one may register
-        //    after an interrupted attach, so sweep twice).
-        sweep_launchd(&self.root);
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        sweep_launchd(&self.root);
-        if let Some(mut mock) = self.mock.take() {
-            let _ = mock.kill();
-            let _ = mock.wait();
-        }
-        // Hermes' background helpers may still write for a moment after `stop`.
-        for _ in 0..20 {
-            if std::fs::remove_dir_all(&self.root).is_ok() || !self.root.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-    }
-}
-
-/// Remove launchd jobs of the GUI domain whose definition mentions `root` (macOS; a no-op elsewhere).
-fn sweep_launchd(root: &Path) {
-    if !cfg!(target_os = "macos") {
-        return;
-    }
-    let Ok(uid) = std::process::Command::new("id").arg("-u").output() else { return };
-    let uid = String::from_utf8_lossy(&uid.stdout).trim().to_owned();
-    let Ok(domain) = std::process::Command::new("launchctl").args(["print", &format!("gui/{uid}")]).output() else {
-        return;
-    };
-    let text = String::from_utf8_lossy(&domain.stdout);
-    let labels: BTreeSet<&str> =
-        text.split(|c: char| c.is_whitespace()).filter(|w| w.starts_with("com.nousresearch.hermes.runtime.")).collect();
-    let root = root.to_string_lossy();
-    for label in labels {
-        let Ok(job) = std::process::Command::new("launchctl").args(["print", &format!("gui/{uid}/{label}")]).output()
-        else {
-            continue;
-        };
-        // TMPDIR resolves through /private on macOS; match either spelling.
-        let job = String::from_utf8_lossy(&job.stdout);
-        if job.contains(root.as_ref()) || job.contains(&format!("/private{root}")) {
-            let _ = std::process::Command::new("launchctl").args(["remove", label]).stderr(Stdio::null()).status();
-        }
-    }
-}
-
-impl Drop for Isolation {
-    fn drop(&mut self) {
-        self.cleanup();
-    }
-}
-
-fn write_isolated_home(home: &Path, llm: &str) -> R<()> {
-    std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
-    let config = format!(
-        "_config_version: 12\n\
-         model:\n  default: mock-model\n  provider: custom\n  base_url: {llm}/v1\n  context_length: 64000\n\
-         custom_providers:\n- name: Mock\n  base_url: {llm}/v1\n  key_env: OPENAI_API_KEY\n\
-         auxiliary:\n  title_generation:\n    enabled: false\n\
-         approvals:\n  mode: 'off'\nonboarding:\n  run: false\nstt:\n  enabled: false\n"
-    );
-    std::fs::write(home.join("config.yaml"), config).map_err(|e| e.to_string())?;
-    let env = format!("MOCK_API_KEY=s2-mock-key\nOPENAI_BASE_URL={llm}/v1\nOPENAI_API_KEY=s2-mock-key\n");
-    std::fs::write(home.join(".env"), env).map_err(|e| e.to_string())
-}
-
-fn isolated_env(root: &Path) -> Vec<(OsString, OsString)> {
-    // A temporary HOME too, and nothing else from the caller but PATH, TMPDIR and the locale: the
-    // launchd job records no secrets and nothing lands in the real home. Lazy installs stay on: a
-    // fresh HERMES_HOME installs its Python dependencies on first use (that is most of the cold
-    // start), and `HERMES_DISABLE_LAZY_INSTALLS=1` makes it fail instead.
-    let user_home = root.join("user-home");
-    let _ = std::fs::create_dir_all(&user_home);
-    let mut env: Vec<(OsString, OsString)> = vec![
-        ("HOME".into(), user_home.clone().into_os_string()),
-        ("USERPROFILE".into(), user_home.into_os_string()),
-        ("HERMES_GATEWAY_LOCK_DIR".into(), root.join("locks").into_os_string()),
-        // No bytecode next to the user's installed sources.
-        ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
-        // A package cache of the spike's own, kept across runs under target/ (never the user's).
-        (
-            "UV_CACHE_DIR".into(),
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/s2-uv-cache").into_os_string(),
-        ),
-    ];
-    for key in ["PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"] {
-        if let Some(v) = std::env::var_os(key) {
-            env.push((key.into(), v));
-        }
-    }
-    env
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let root = std::env::temp_dir().join(format!("hermes-s2-{}", std::process::id()));
-    println!("S2 gateway (isolated under {})", root.display());
     let program = arg("--hermes").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("hermes"));
-    let env = isolated_env(&root);
-    let mut iso = Isolation {
-        hermes: HermesCommand { program, home: Some(root.join("hermes-home")), env, clear_env: true },
-        root,
-        mock: None,
-    };
+    let mut iso = Isolation::new("hermes-s2", program);
+    println!("S2 gateway (isolated under {})", iso.root.display());
     let outcome = tokio::select! {
         r = run(&mut iso) => r,
         _ = tokio::signal::ctrl_c() => Err("interrupted".into()),
@@ -330,21 +181,8 @@ async fn main() {
 }
 
 async fn run(iso: &mut Isolation) -> R<()> {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     // Mock LLM: 120 words, 30 ms apart (about 3.6 s of streaming per turn).
-    let mut mock = std::process::Command::new("python3")
-        .arg("-I")
-        .arg(manifest.join("tools/mock_llm.py"))
-        .args(["0", "120", "0.03"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start mock LLM: {e}"))?;
-    let stdout = mock.stdout.take().ok_or("mock LLM has no stdout")?;
-    iso.mock = Some(mock);
-    let stdout = tokio::process::ChildStdout::from_std(stdout).map_err(|e| e.to_string())?;
-    let first = BufReader::new(stdout).lines().next_line().await.map_err(|e| e.to_string())?.unwrap_or_default();
-    let port = first.strip_prefix("PORT ").ok_or(format!("mock LLM said {first:?}"))?.to_owned();
-    write_isolated_home(&iso.home(), &format!("http://127.0.0.1:{port}"))?;
+    iso.start_mock(120, 0.03).await?;
     steps(&iso.hermes).await
 }
 
@@ -352,7 +190,7 @@ async fn steps(hermes: &HermesCommand) -> R<()> {
     // 1. attach + tickets.
     let t = Instant::now();
     // Generous: a never-started profile installs its Python dependencies first.
-    let att = attach_within(hermes, true, Duration::from_secs(300)).await?;
+    let att = attach_within(hermes, true, Duration::from_secs(300)).await.map_err(|e| e.to_string())?;
     let endpoint = att.endpoint.clone().ok_or("attach returned no endpoint")?;
     let url = att.ws_url().ok_or("no WebSocket URL")?;
     ok("attach --start", format!("{:.1} s, {url}, stale {}", t.elapsed().as_secs_f64(), att.is_stale()));
