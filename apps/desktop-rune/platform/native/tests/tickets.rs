@@ -62,6 +62,7 @@ fn fake(mode: &str) -> HermesCommand {
             (OsString::from("PATH"), std::env::var_os("PATH").unwrap_or_default()),
         ],
         clear_env: true,
+        ssh: None,
     }
 }
 

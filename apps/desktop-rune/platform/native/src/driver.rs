@@ -12,7 +12,8 @@ use crate::attach::{ATTACH_TIMEOUT, Attach, AttachError, HermesCommand, attach_w
 use crate::browser::{BrowserOpener, system_browser};
 use crate::clock::Clock;
 use crate::resolve::{LocalFacts, resolve_hermes};
-use crate::tickets::TicketServer;
+use crate::ssh::{LocateError, SshEntry, SshLink, free_local_port};
+use crate::tickets::{Probe, TicketServer};
 use crate::update_gate::{HostFacts, read_marker, update_hold};
 use futures_util::{SinkExt, StreamExt};
 use hermes_gateway::update_marker::MarkerFile;
@@ -59,6 +60,8 @@ enum Source {
     Fixed(HermesCommand),
     /// [`resolve_hermes`] with the template's home and environment.
     Resolve { template: HermesCommand, facts: LocalFacts },
+    /// On an SSH host (the template carries the link): the `hermes` there, explicit or found.
+    Ssh { template: HermesCommand, remote_hermes_path: Option<String> },
 }
 
 /// Everything discoveries share.
@@ -77,13 +80,19 @@ struct Local {
     /// restart client runs, `true` once it exited.
     restarts: SyncMutex<HashMap<String, watch::Receiver<bool>>>,
     clock: Clock,
+    /// What `tickets --probe` said the SSH host supports (asked once per host).
+    probe: SyncMutex<Option<Probe>>,
+    /// The SSH forward of the gateway's port: (remote port, local port).
+    forward: Mutex<Option<(u16, u16)>>,
 }
 
 impl Local {
     fn new(source: Source, clock: Clock) -> Local {
+        // An SSH host's install is gated by its own CLI's update fence: the marker lies there.
         let home = match &source {
-            Source::Fixed(cmd) => cmd.home.clone(),
+            Source::Fixed(cmd) if cmd.ssh.is_none() => cmd.home.clone(),
             Source::Resolve { template, .. } => template.home.clone(),
+            Source::Fixed(_) | Source::Ssh { .. } => None,
         };
         Local {
             update_root: home.map(|h| crate::store::Stores::for_hermes_home(&h).root().to_path_buf()),
@@ -93,6 +102,15 @@ impl Local {
             fenced_until: SyncMutex::default(),
             restarts: SyncMutex::default(),
             clock,
+            probe: SyncMutex::default(),
+            forward: Mutex::default(),
+        }
+    }
+
+    fn link(&self) -> Option<&Arc<SshLink>> {
+        match &self.source {
+            Source::Ssh { template, .. } => template.ssh.as_ref(),
+            _ => None,
         }
     }
 }
@@ -226,6 +244,23 @@ impl Driver {
             template.home = Some(facts.hermes_home.clone());
         }
         self.local = Some(Arc::new(Local::new(Source::Resolve { template, facts }, self.clock)));
+        self
+    }
+
+    /// Answer [`Effect::Discover`] on an SSH host (`gateway-ssh-clients.md`): `hermes` there is
+    /// `entry`'s explicit path or found, `tickets --probe` says what the host supports, `attach
+    /// --start` (plain `attach` in a Windows service session) and `tickets --serve` run over
+    /// `link`'s one channel, and the gateway's loopback port is forwarded to a free port here,
+    /// which is what [`Input::Discovered`] names. `template` gives the host-side `HERMES_HOME`
+    /// and environment (`None` home: the host's default); its program is ignored. A lost channel
+    /// is reopened by the next discovery.
+    pub fn with_ssh(mut self, entry: &SshEntry, link: SshLink, mut template: HermesCommand) -> Driver {
+        template.ssh = Some(Arc::new(link));
+        if let Some(profile) = &entry.remote_profile {
+            template.prefix = vec!["--profile".into(), profile.into()];
+        }
+        let source = Source::Ssh { template, remote_hermes_path: entry.remote_hermes_path.clone() };
+        self.local = Some(Arc::new(Local::new(source, self.clock)));
         self
     }
 
@@ -373,6 +408,7 @@ impl Drop for Driver {
         for task in self.loopbacks.values() {
             task.abort();
         }
+        // The SSH master ends with its last holder (`SshLink`'s drop), not with this driver.
     }
 }
 
@@ -521,6 +557,12 @@ impl Discover<'_> {
     }
 
     fn attach_failed(&self, e: &AttachError) -> Input {
+        // Exit 255 over SSH is `ssh` failing (a changed host key, a refused key, a lost route).
+        if let (AttachError::NoJson { exit: Some(255), stderr_tail }, Some(link)) = (e, self.local.link()) {
+            let error = link.transport_error(stderr_tail);
+            let failure = discover_failure(error.is_permanent());
+            return self.failed(error.message, failure);
+        }
         if e.is_update_paused() {
             *lock(&self.local.fenced_until) = Some(self.local.clock.now().plus(FENCE_REPROBE_MS));
             return self.failed(UPDATE_FINISHING.to_owned(), DiscoverFailure::UpdateInProgress);
@@ -533,6 +575,7 @@ impl Discover<'_> {
         let (template, facts) = match &self.local.source {
             Source::Fixed(cmd) => return Ok((cmd.clone(), false)),
             Source::Resolve { template, facts } => (template, facts),
+            Source::Ssh { template, remote_hermes_path } => return self.ssh_hermes(template, remote_hermes_path).await,
         };
         if let Some(cmd) = lock(&self.local.resolved).clone() {
             return Ok((cmd, true));
@@ -551,10 +594,123 @@ impl Discover<'_> {
         }
     }
 
+    /// The SSH host's channel (reopened when it died: its forward went with it), then its
+    /// `hermes`, remembered until running it fails.
+    async fn ssh_hermes(
+        &self,
+        template: &HermesCommand,
+        explicit: &Option<String>,
+    ) -> Result<(HermesCommand, bool), Input> {
+        let Some(link) = template.ssh.clone() else {
+            return Err(self.failed("no SSH channel configured".into(), DiscoverFailure::Permanent));
+        };
+        match link.ensure().await {
+            Ok(fresh) => {
+                if fresh {
+                    // Everything the old master carried went with it.
+                    *self.local.forward.lock().await = None;
+                    *lock(&self.local.probe) = None;
+                    if let Some(old) = self.slot.lock().await.take() {
+                        tokio::spawn(old.shutdown());
+                    }
+                }
+            }
+            Err(e) => return Err(self.failed(e.message.clone(), discover_failure(e.is_permanent()))),
+        }
+        if let Some(cmd) = lock(&self.local.resolved).clone() {
+            return Ok((cmd, true));
+        }
+        match link.locate_hermes(explicit.as_deref()).await {
+            Ok(program) => {
+                let mut cmd = template.clone();
+                cmd.program = program.into();
+                *lock(&self.local.resolved) = Some(cmd.clone());
+                Ok((cmd, false))
+            }
+            Err(LocateError::NotFound(m)) => Err(self.failed(m, DiscoverFailure::Permanent)),
+            Err(LocateError::Ssh(e)) => {
+                let failure = discover_failure(e.is_permanent());
+                Err(self.failed(e.message, failure))
+            }
+        }
+    }
+
+    /// What the SSH host supports (client rule 1), asked once. A host whose Hermes predates
+    /// `tickets` would need Electron's previous SSH path (`hermes serve --isolated`), which this
+    /// client does not have: that is permanent until the host's Hermes is updated.
+    async fn ssh_probe(&self, hermes: &HermesCommand) -> Result<Option<Probe>, Input> {
+        if hermes.ssh.is_none() {
+            return Ok(None);
+        }
+        if let Some(probe) = lock(&self.local.probe).clone() {
+            return Ok(Some(probe));
+        }
+        match TicketServer::probe(hermes).await {
+            Ok(probe) => {
+                *lock(&self.local.probe) = Some(probe.clone());
+                Ok(Some(probe))
+            }
+            Err(e) if e.code == "unsupported" => {
+                // Run whatever the user installs next, not this path again.
+                *lock(&self.local.resolved) = None;
+                let host = hermes.ssh.as_ref().map(|l| l.target().destination()).unwrap_or_default();
+                Err(self.failed(
+                    format!(
+                        "Hermes on {host} is too old for this app's SSH connection (no `hermes gateway tickets`): \
+                         run `hermes update` there. ({})",
+                        e.message
+                    ),
+                    DiscoverFailure::Permanent,
+                ))
+            }
+            Err(e) => Err(self.failed(format!("tickets --probe: {e}"), DiscoverFailure::Retryable)),
+        }
+    }
+
+    /// The URL and API origin to report: the gateway's own here, a forwarded local port for an
+    /// SSH host (the forward is kept while the gateway's port stays the same).
+    async fn publish(&self, url: String, api_origin: String) -> Result<(String, String), Input> {
+        let Some(link) = self.local.link() else { return Ok((url, api_origin)) };
+        let remote =
+            api_origin.rsplit(':').next().and_then(|p| p.trim_end_matches('/').parse::<u16>().ok()).ok_or_else(
+                || self.failed(format!("attach returned no port in {api_origin}"), DiscoverFailure::Retryable),
+            )?;
+        let mut forward = self.local.forward.lock().await;
+        let local = match *forward {
+            // A remembered forward is used only while it still answers: another holder of the
+            // channel may have restarted the master under it.
+            Some((r, l)) if r == remote && forward_answers(l).await => l,
+            previous => {
+                if let Some((r, l)) = previous {
+                    link.cancel_forward(l, r).await;
+                }
+                *forward = None;
+                let local = free_local_port()
+                    .map_err(|e| self.failed(format!("no free local port: {e}"), DiscoverFailure::Retryable))?;
+                link.forward(local, remote).await.map_err(|e| {
+                    self.failed(format!("forwarding the gateway's port: {e}"), discover_failure(e.is_permanent()))
+                })?;
+                *forward = Some((remote, local));
+                local
+            }
+        };
+        Ok((format!("ws://127.0.0.1:{local}/api/ws"), format!("http://127.0.0.1:{local}")))
+    }
+
     /// The update gate, `hermes` resolution, `attach` (restarting a stale owner once), then the
     /// ticket channel of the same instance: the current one when it still serves that instance,
     /// else a fresh `tickets --serve` (replacing the previous one).
     async fn run(&self) -> Input {
+        match self.find().await {
+            Input::Discovered { op, url, api_origin, instance_id } => match self.publish(url, api_origin).await {
+                Ok((url, api_origin)) => Input::Discovered { op, url, api_origin, instance_id },
+                Err(input) => input,
+            },
+            other => other,
+        }
+    }
+
+    async fn find(&self) -> Input {
         // While an update owns the install, not even the CLI runs: the checkout under it is
         // being replaced (`waitForUpdateToFinish` parks before resolving anything).
         if let Some(reason) = self.update_hold().await {
@@ -567,7 +723,13 @@ impl Discover<'_> {
             Ok(found) => found,
             Err(input) => return input,
         };
-        let attached = match attach_within(&hermes, self.start, ATTACH_TIMEOUT).await {
+        let probe = match self.ssh_probe(&hermes).await {
+            Ok(probe) => probe,
+            Err(input) => return input,
+        };
+        // An administrator's session 0 on Windows only attaches (client rule 2).
+        let start = self.start && !probe.as_ref().is_some_and(|p| p.windows_service_session);
+        let attached = match attach_within(&hermes, start, ATTACH_TIMEOUT).await {
             Ok(a) => a,
             // The remembered `hermes` no longer runs (uninstalled, moved): resolve afresh next time.
             Err(e @ (AttachError::CannotRun(_) | AttachError::NoJson { .. })) if memoized => {
@@ -581,7 +743,7 @@ impl Discover<'_> {
             Ok(a) => a,
             Err(input) => return input,
         };
-        self.open_tickets(&hermes, attached).await
+        self.open_tickets(&hermes, attached, probe.as_ref()).await
     }
 
     /// A ready owner running other code than this CLI (it outlived `hermes update`) is restarted
@@ -662,7 +824,7 @@ impl Discover<'_> {
         }
     }
 
-    async fn open_tickets(&self, hermes: &HermesCommand, attached: Attach) -> Input {
+    async fn open_tickets(&self, hermes: &HermesCommand, attached: Attach, probe: Option<&Probe>) -> Input {
         let op = self.op;
         let (Some(url), Some(endpoint)) = (attached.ws_url(), attached.endpoint.clone()) else {
             return self.failed("attach returned no endpoint".into(), DiscoverFailure::Retryable);
@@ -670,11 +832,29 @@ impl Discover<'_> {
         let reusable = |current: &Option<TicketServer>| {
             current.as_ref().is_some_and(|s| !s.is_poisoned() && s.endpoint.instance_id == endpoint.instance_id)
         };
-        if reusable(&*self.slot.lock().await) {
-            return Input::Discovered { op, url, api_origin: endpoint.api_origin, instance_id: endpoint.instance_id };
+        {
+            let mut current = self.slot.lock().await;
+            if reusable(&current) {
+                // A host without `interactive` dials with attach's single-use ticket: the channel
+                // kept gets this discovery's.
+                if let (Some(server), Some(probe)) = (current.as_mut(), probe) {
+                    server.restrict(probe, attached.ticket.clone());
+                }
+                return Input::Discovered {
+                    op,
+                    url,
+                    api_origin: endpoint.api_origin,
+                    instance_id: endpoint.instance_id,
+                };
+            }
         }
         let server = match TicketServer::start(hermes).await {
-            Ok(server) => server,
+            Ok(mut server) => {
+                if let Some(probe) = probe {
+                    server.restrict(probe, attached.ticket.clone());
+                }
+                server
+            }
             Err(e) => {
                 return self.failed(format!("tickets --serve: {e}"), discover_failure(e.code == "unsupported"));
             }
@@ -709,6 +889,13 @@ impl Discover<'_> {
 /// service owns the gateway (`runGatewayOwnerRestart`). The outcome is not judged here: the
 /// re-attach reports what answers.
 async fn restart_owner(hermes: &HermesCommand, profile: &str) {
+    // The CLI reads the first `--profile`: one the connection put in the prefix must give way to
+    // the owner's.
+    let mut hermes = hermes.clone();
+    if hermes.prefix.first().is_some_and(|a| a == "--profile") {
+        hermes.prefix.drain(..2.min(hermes.prefix.len()));
+    }
+    let hermes = &hermes;
     let run = |detach: bool| {
         let mut args = vec!["--profile", profile, "gateway", "restart"];
         if detach {
@@ -728,6 +915,12 @@ async fn restart_owner(hermes: &HermesCommand, profile: &str) {
 /// argparse's refusal of `--detach` (`unrecognized arguments: ... --detach`).
 fn rejects_detach(stderr: &str) -> bool {
     stderr.lines().any(|l| l.split_once("unrecognized arguments:").is_some_and(|(_, rest)| rest.contains("--detach")))
+}
+
+/// Whether something listens on `127.0.0.1:<port>` here: a forward the master still carries.
+async fn forward_answers(port: u16) -> bool {
+    let connect = tokio::net::TcpStream::connect(("127.0.0.1", port));
+    tokio::time::timeout(Duration::from_secs(2), connect).await.is_ok_and(|r| r.is_ok())
 }
 
 const fn discover_failure(permanent: bool) -> DiscoverFailure {

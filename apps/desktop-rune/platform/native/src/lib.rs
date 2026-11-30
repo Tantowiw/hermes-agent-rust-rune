@@ -18,8 +18,9 @@
 //!   reads and writes its OAuth sign-in in the shared token store ([`Driver::with_stores`]), serves
 //!   the sign-in's loopback redirect listener and opens the system browser ([`system_browser`]).
 //!
-//! The same commands run unchanged over SSH for a VPS (`website/docs/developer-guide/
-//! gateway-ssh-clients.md`); only how the process is spawned differs. That comes in Fase 1.
+//! The same commands run unchanged over SSH for a VPS ([`ssh`], `website/docs/developer-guide/
+//! gateway-ssh-clients.md`, [`Driver::with_ssh`]): only how the process is spawned differs, plus
+//! the probe of what the host supports and the forward of the gateway's loopback port.
 
 mod attach;
 mod browser;
@@ -30,6 +31,7 @@ mod http;
 mod loopback;
 pub mod remote;
 mod resolve;
+pub mod ssh;
 pub mod store;
 mod tickets;
 pub mod update_gate;

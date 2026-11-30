@@ -8,16 +8,25 @@
 //! ```text
 //! cargo run -p spike-gate --bin f1-gateway -- --hermes ~/.local/bin/hermes
 //! cargo run -p spike-gate --bin f1-gateway        # finds hermes like the app (resolve_hermes)
+//! cargo run -p spike-gate --bin f1-gateway -- --ssh ubuntu@vps.example [--ssh-port 22] [--ssh-key PATH]
 //! ```
+//!
+//! With `--ssh`, the gateway runs on that host, reached as the app reaches a saved SSH connection
+//! (`Driver::with_ssh`: one ControlMaster channel, `tickets --probe`, `attach --start` and
+//! `tickets --serve` over it, the gateway's port forwarded here). Everything on the host lives
+//! under `~/hermes-rune-test-<pid>` and is removed afterwards ([`RemoteIsolation`]).
 
 use hermes_gateway::{CallFailure, CallId, Gateway, GatewayConfig, GatewayEvent, Output, Status};
 use hermes_native::Driver;
+use hermes_native::ssh::{SshEntry, SshLink, SshTarget};
 use hermes_platform::{ConnId, Effect, Input};
 use hermes_proto::{ChannelConfig, ClientIdentity, Timeout};
 use serde_json::{Value, json};
 use spike_gate::isolation::{Isolation, arg};
+use spike_gate::remote_isolation::RemoteIsolation;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -118,6 +127,9 @@ fn ok(name: &str, detail: impl std::fmt::Display) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if let Some(dest) = arg("--ssh") {
+        return ssh_main(&dest).await;
+    }
     let mut iso = Isolation::new("hermes-f1", arg("--hermes").map(PathBuf::from));
     println!("F1 gateway (isolated under {})", iso.root.display());
     let outcome = tokio::select! {
@@ -143,15 +155,101 @@ async fn run(iso: &mut Isolation) -> R<()> {
     ok("hermes", found);
     iso.start_mock(200, 0.03).await?;
     let (tx, rx) = mpsc::unbounded_channel();
+    // Without --hermes, discovery resolves the CLI itself each time, as the app does.
+    let driver = match facts {
+        Some(facts) => Driver::new(tx).with_local(iso.hermes.clone(), facts),
+        None => Driver::new(tx).with_discovery(iso.hermes.clone()),
+    };
+    scenario(driver, rx).await
+}
+
+/// F1 against a gateway on an SSH host.
+async fn ssh_main(dest: &str) {
+    let (user, host) = match dest.split_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, dest),
+    };
+    let port = arg("--ssh-port").and_then(|p| p.parse().ok()).unwrap_or(22);
+    let key = arg("--ssh-key").map(PathBuf::from);
+    let target = match SshTarget::new(host, user, port, key.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("  FAIL {e}");
+            std::process::exit(2);
+        }
+    };
+    // A short control directory of this run's own (sun_path is 104 bytes on macOS).
+    let control = PathBuf::from(format!("/tmp/hermes-rune-f1-ssh-{}", std::process::id()));
+    let link = || SshLink::new(target.clone(), &control);
+    println!("F1 gateway over SSH to {}", target.destination());
+    let explicit = arg("--remote-hermes");
+    let iso = match RemoteIsolation::new(link(), explicit.as_deref()).await {
+        Ok(iso) => iso,
+        Err(e) => {
+            println!("  FAIL {e}");
+            let _ = std::fs::remove_dir_all(&control);
+            std::process::exit(1);
+        }
+    };
+    println!("  (isolated under {} on the host)", iso.root);
+    let outcome = tokio::select! {
+        r = ssh_run(&iso, target.clone(), link()) => r,
+        _ = tokio::signal::ctrl_c() => Err("interrupted".into()),
+    };
+    let cleaned = iso.cleanup().await;
+    let _ = std::fs::remove_dir_all(&control);
+    let mut failed = outcome.is_err();
+    if let Err(e) = &outcome {
+        println!("  FAIL {e}");
+    }
+    match cleaned {
+        Ok(problems) if problems.is_empty() => ok("host left as it was", "no unit, process or directory of this run"),
+        Ok(problems) => {
+            failed = true;
+            for p in problems {
+                println!("  FAIL cleanup: {p}");
+            }
+        }
+        Err(e) => {
+            failed = true;
+            println!("  FAIL cleanup: {e}");
+        }
+    }
+    println!("  gate                                   {}", if failed { "FAIL" } else { "PASS" });
+    std::process::exit(i32::from(failed));
+}
+
+async fn ssh_run(iso: &RemoteIsolation, target: SshTarget, link: SshLink) -> R<()> {
+    let entry = SshEntry { target, remote_hermes_path: arg("--remote-hermes"), remote_profile: None };
+    ok("hermes on the host", iso.hermes.program.display());
+    iso.start_mock(200, 0.03).await?;
+    // A brand-new home installs its dependencies on first use: give that one generous run before
+    // the app's own (bounded) discovery, as a user's long-lived home would already have.
+    let t = Instant::now();
+    let first = tokio::time::timeout(
+        Duration::from_secs(600),
+        iso.hermes
+            .command(["gateway", "attach", "--json", "--start"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await
+    .map_err(|_| "the first start on the host took over 10 minutes")?
+    .map_err(|e| e.to_string())?;
+    ok("first start on the host", format!("{:.1} s (exit {:?})", t.elapsed().as_secs_f64(), first.code()));
+    let (tx, rx) = mpsc::unbounded_channel();
+    // The driver finds `hermes` itself, as the app does.
+    let driver = Driver::new(tx).with_ssh(&entry, link, iso.hermes.clone());
+    scenario(driver, rx).await
+}
+
+async fn scenario(driver: Driver, rx: mpsc::UnboundedReceiver<Input>) -> R<()> {
     let identity =
         ClientIdentity { kind: "desktop".into(), name: "hermes-desktop-rune".into(), version: "0.0.0-f1".into() };
     let mut r = Run {
         gw: Gateway::new(GatewayConfig::new(ChannelConfig::new(Some(identity)))),
-        // Without --hermes, discovery resolves the CLI itself each time, as the app does.
-        driver: match facts {
-            Some(facts) => Driver::new(tx).with_local(iso.hermes.clone(), facts),
-            None => Driver::new(tx).with_discovery(iso.hermes.clone()),
-        },
+        driver,
         rx,
         events: Vec::new(),
         conn: None,

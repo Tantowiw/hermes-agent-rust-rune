@@ -9,6 +9,7 @@
 //! ```
 
 pub mod isolation;
+pub mod remote_isolation;
 
 use rune::{Cx, El, ScrollSpec, col};
 use rune_kit::{Markdown, MarkdownStyle};

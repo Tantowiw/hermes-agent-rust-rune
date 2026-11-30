@@ -1,10 +1,12 @@
 //! `hermes gateway attach --json`: find (or start) the gateway for a profile.
 
+use crate::ssh::{SshLink, remote_path, sh_quote};
 use hermes_platform::Sensitive;
 use serde::{Deserialize, Deserializer};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -13,7 +15,8 @@ use tokio::process::Command;
 pub const ATTACH_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// How to run the `hermes` CLI: which binary, and which `HERMES_HOME` (profile) it acts on.
-/// [`crate::resolve_hermes`] finds the program the way Electron does.
+/// [`crate::resolve_hermes`] finds the program the way Electron does. With [`HermesCommand::ssh`]
+/// the CLI runs on another machine (`program`, `home` and `env` are then the host's).
 #[derive(Clone, Debug)]
 pub struct HermesCommand {
     pub program: PathBuf,
@@ -27,12 +30,21 @@ pub struct HermesCommand {
     /// Start from an empty environment (only `env` and `HERMES_HOME` are set). Tests use it: a
     /// gateway started on macOS becomes a launchd job that records the environment it was given.
     pub clear_env: bool,
+    /// Run on the host behind this SSH channel instead of here.
+    pub ssh: Option<Arc<SshLink>>,
 }
 
 impl HermesCommand {
     /// `program` with the CLI's defaults: no prefix, the user's `HERMES_HOME`, this environment.
     pub fn new(program: impl Into<PathBuf>) -> HermesCommand {
-        HermesCommand { program: program.into(), prefix: Vec::new(), home: None, env: Vec::new(), clear_env: false }
+        HermesCommand {
+            program: program.into(),
+            prefix: Vec::new(),
+            home: None,
+            env: Vec::new(),
+            clear_env: false,
+            ssh: None,
+        }
     }
 
     /// A tokio command for `hermes <args>`: stdin closed, `HERMES_HOME` set when given, and the
@@ -42,9 +54,15 @@ impl HermesCommand {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        if let Some(link) = &self.ssh {
+            let mut cmd = link.exec(&self.remote_script(&args));
+            cmd.stdin(Stdio::null());
+            return cmd;
+        }
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.prefix);
-        cmd.args(args.into_iter().map(Into::into));
+        cmd.args(args);
         if self.clear_env {
             cmd.env_clear();
         }
@@ -65,6 +83,31 @@ impl HermesCommand {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd
+    }
+
+    /// The POSIX shell script that runs `hermes <args>` on an SSH host with the same environment
+    /// rules as [`HermesCommand::command`] here: `env -i` when the environment is cleared, the
+    /// variables that must not reach a daemon removed, `HERMES_HOME` and `env` set.
+    fn remote_script(&self, args: &[OsString]) -> String {
+        let mut words = vec!["exec".to_owned(), "env".to_owned()];
+        if self.clear_env {
+            words.push("-i".into());
+        } else {
+            for name in ["PYTHONPATH", "PYTHONHOME", "HERMES_DESKTOP_DEV_SERVER"] {
+                words.push("-u".into());
+                words.push(name.into());
+            }
+        }
+        words.push("PYTHONUTF8=1".into());
+        if let Some(home) = &self.home {
+            words.push(format!("HERMES_HOME={}", remote_path(&home.to_string_lossy())));
+        }
+        for (k, v) in &self.env {
+            words.push(format!("{}={}", k.to_string_lossy(), remote_path(&v.to_string_lossy())));
+        }
+        words.push(remote_path(&self.program.to_string_lossy()));
+        words.extend(self.prefix.iter().chain(args).map(|a| sh_quote(&a.to_string_lossy())));
+        words.join(" ")
     }
 }
 
@@ -230,6 +273,10 @@ impl AttachError {
     /// Whether retrying can help. A missing or too-old CLI, or an endpoint this client must not
     /// dial, stays that way until the user changes something.
     pub fn is_permanent(&self) -> bool {
+        // Exit 255 is `ssh` failing to reach the host, not an old CLI.
+        if matches!(self, AttachError::NoJson { exit: Some(255), .. }) {
+            return false;
+        }
         matches!(
             self,
             AttachError::CannotRun(_)
