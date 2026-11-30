@@ -136,7 +136,8 @@ fn a_panic_is_written_to_the_log_and_a_recovered_one_does_not_end_the_process() 
     assert_eq!(out.status.code(), Some(RECOVERED), "{}", String::from_utf8_lossy(&out.stderr));
     let text = std::fs::read_to_string(&path).expect("the panic was logged");
     assert!(text.contains("panic in thread") && text.contains("the driver lost its mind"), "{text}");
-    assert!(text.contains("tests/logging.rs"), "the location is kept");
+    // `tests/logging.rs`, or `tests\logging.rs` on Windows.
+    assert!(text.contains("logging.rs:"), "the location is kept: {text}");
     assert!(text.contains("recovered after the panic"), "{text}");
     assert!(text.contains("hermes_native::bridge: bridged from log"), "a bridged record keeps its target: {text}");
     assert_clean(&text);
