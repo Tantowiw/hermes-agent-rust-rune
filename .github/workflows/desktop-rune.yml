@@ -30,6 +30,12 @@ on:
       - "storage_user_copy.py"
       - "pyproject.toml"
       - "uv.lock"
+      # The Electron store modules tests-js/electron-store.test.ts runs against this client's.
+      - "apps/desktop/electron/gateway-connections-store.ts"
+      - "apps/desktop/electron/connection-registry.ts"
+      - "apps/desktop/electron/native-token-store.ts"
+      - "apps/desktop/electron/native-oauth.ts"
+      - "apps/desktop/electron/ui-preferences.ts"
       - ".github/workflows/desktop-rune.yml"
   pull_request:
     paths:
@@ -51,6 +57,12 @@ on:
       - "storage_user_copy.py"
       - "pyproject.toml"
       - "uv.lock"
+      # The Electron store modules tests-js/electron-store.test.ts runs against this client's.
+      - "apps/desktop/electron/gateway-connections-store.ts"
+      - "apps/desktop/electron/connection-registry.ts"
+      - "apps/desktop/electron/native-token-store.ts"
+      - "apps/desktop/electron/native-oauth.ts"
+      - "apps/desktop/electron/ui-preferences.ts"
       - ".github/workflows/desktop-rune.yml"
   workflow_dispatch:
 
@@ -136,6 +148,72 @@ jobs:
 
       - name: test
         run: cargo test --workspace --locked
+
+      # Fase 1's definition of done against a real gateway: this checkout's Hermes (its locked
+      # dependencies were installed above), isolated by spikes/gate (temporary HERMES_HOME and
+      # HOME, cleared environment, stdlib mock LLM). Prompt -> stream -> socket cut -> replay with
+      # nothing lost or doubled; a client killed mid-send -> nothing lost, nothing admitted twice.
+      - name: gateway integration (replay, crash mid-send)
+        if: runner.os == 'Linux'
+        timeout-minutes: 25
+        run: |
+          hermes="$RUNNER_TEMP/hermes-checkout"
+          printf '#!/bin/sh\nPYTHONPATH=%s exec %s -m hermes_cli.main "$@"\n' "$GITHUB_WORKSPACE" "$(command -v python3)" > "$hermes"
+          chmod +x "$hermes"
+          cargo run --locked -p spike-gate --bin f1-gateway -- --hermes "$hermes"
+          cargo run --locked -p spike-gate --bin f1-journal -- --hermes "$hermes"
+
+  # Fase 1 "store bersama": the Electron app's own store modules and this client's
+  # (spikes/gate f1-store) on the same files, both ways (tests-js/electron-store.test.ts).
+  electron-store:
+    name: store compatibility with the Electron app
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop-rune
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      # spike-gate links Rune (winit → xkbcommon).
+      - name: Linux system libraries
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install --no-install-recommends -y libxkbcommon-dev
+
+      - name: Restore cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/desktop-rune/target
+          key: cargo-desktop-rune-store-${{ hashFiles('apps/desktop-rune/Cargo.lock', 'apps/desktop-rune/rust-toolchain.toml') }}
+          restore-keys: cargo-desktop-rune-store-
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # 7.0.0
+        with:
+          node-version-file: .nvmrc
+
+      # The desktop app's dependencies only, with the pnpm pm/lock.json pins; no Electron binary.
+      - name: Electron app dependencies
+        working-directory: .
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: |
+          pnpm_version=$(node -e "console.log(require('./pm/lock.json').packages.pnpm.version)")
+          npx --yes "pnpm@$pnpm_version" install --frozen-lockfile --filter "hermes..." --ignore-scripts
+
+      - name: build f1-store
+        run: cargo build -p spike-gate --bin f1-store --locked
+
+      - name: Electron and Rune on one store
+        working-directory: .
+        run: apps/desktop/node_modules/.bin/vitest run --config apps/desktop-rune/tests-js/vitest.config.mjs
 
   portable:
     name: portable core (wasm32, iOS, Android)

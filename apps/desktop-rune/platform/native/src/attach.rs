@@ -331,8 +331,8 @@ pub async fn attach_within(hermes: &HermesCommand, start: bool, timeout: Duratio
         .map_err(|e| AttachError::CannotRun(format!("{}: {e}", hermes.program.display())))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let Some(line) = stdout.lines().rev().find(|l| l.trim_start().starts_with('{')) else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stderr_tail = stderr.lines().last().unwrap_or("").to_owned();
+        // The last line, withheld when it carries a link (it ends up in status text and the log).
+        let stderr_tail = crate::ssh::stderr_tail(&String::from_utf8_lossy(&out.stderr));
         return Err(AttachError::NoJson { exit: out.status.code(), stderr_tail });
     };
     // Never echo the line: it carries the ticket.

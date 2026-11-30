@@ -466,3 +466,72 @@ fn an_unreadable_entry_can_be_discarded() {
     h.take(out);
     assert!(!h.disk.contains_key("junk"));
 }
+
+#[test]
+fn inputs_typed_while_disconnected_go_out_in_the_order_they_were_typed() {
+    // Ids sort the other way round (UUIDs sort at random): the wire must follow typing.
+    let mut h = H::new();
+    for (id, text) in [("zz-1", "first"), ("mm-2", "second"), ("aa-3", "third")] {
+        h.submit(id, json!({"session_id": "s1", "text": text}));
+    }
+    h.connect();
+    let texts: Vec<Value> = h.sent("prompt.submit").iter().map(|f| f["params"]["text"].clone()).collect();
+    assert_eq!(texts, [json!("first"), json!("second"), json!("third")]);
+}
+
+#[test]
+fn a_crashed_runs_inputs_are_listed_in_typed_order_and_new_ones_come_after() {
+    let mut previous = H::new();
+    previous.submit("zz", json!({"session_id": "s1", "text": "first"}));
+    previous.submit("aa", json!({"session_id": "s1", "text": "second"}));
+
+    let mut h = H::new();
+    h.connect();
+    let out = h.gw.load_journal(Millis(0));
+    h.take(out);
+    let op = h.last(|e| match e {
+        Effect::KvList { op, .. } => Some(*op),
+        _ => None,
+    });
+    let listed = previous.disk.iter().map(|(k, v)| (k.clone(), Sensitive(v.clone()))).collect();
+    h.disk = previous.disk.clone();
+    h.feed(Input::KvListed { op, result: Ok(listed) });
+    assert!(matches!(&h.submissions()[..], [SubmissionEvent::Loaded { input_ids, .. }] if input_ids == &["zz", "aa"]));
+    h.submit("00-new", json!({"session_id": "s9", "text": "third"}));
+    let order: Vec<&str> = h.gw.journal().map(|e| e.input_id.as_str()).collect();
+    assert_eq!(order.first(), Some(&"zz"));
+    let seqs: Vec<u64> = h.gw.journal().map(|e| e.seq).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}: a new input sorts after the loaded ones");
+}
+
+#[test]
+fn an_entry_written_before_the_sequence_existed_still_loads() {
+    let mut h = H::new();
+    h.connect();
+    let out = h.gw.load_journal(Millis(0));
+    h.take(out);
+    let op = h.last(|e| match e {
+        Effect::KvList { op, .. } => Some(*op),
+        _ => None,
+    });
+    let old = json!({"version": 1, "input_id": "old", "params": {"session_id": "s1", "text": "t", "input_id": "old"}});
+    h.feed(Input::KvListed { op, result: Ok(vec![("old".into(), Sensitive(old.to_string().into_bytes()))]) });
+    assert_eq!(h.gw.journal().map(|e| (e.input_id.as_str(), e.seq)).collect::<Vec<_>>(), [("old", 0)]);
+}
+
+#[test]
+fn input_after_a_replay_gap_waits_for_the_fresh_resume() {
+    let mut h = H::new();
+    let conn = h.connect();
+    h.gw.watch("s1", None, Some((3, "e1".into())));
+    // The server dropped this viewer's subscription (overflow).
+    let gap = json!({"jsonrpc": "2.0", "method": "event",
+        "params": {"type": "session.replay_gap", "session_id": "s1", "payload": {}}});
+    h.feed(Input::WsText { conn, text: gap.to_string() });
+    let resume = h.sent("session.resume").pop().expect("a fresh resume");
+    h.submit("in-1", params());
+    assert!(h.sent("prompt.submit").is_empty(), "not to an unsubscribed session");
+    assert!(matches!(h.submissions().last(), Some(SubmissionEvent::Deferred { .. })));
+    h.answer(conn, &resume, Ok(json!({"session_id": "s1", "last_sequence": 9, "replay_epoch": "e1"})));
+    assert_eq!(h.sent("prompt.submit").len(), 1, "sent once subscribed again");
+}

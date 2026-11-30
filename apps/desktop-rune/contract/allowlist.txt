@@ -59,3 +59,4 @@ server-request approval
 server-request clarify
 server-request sudo
 server-request secret
+server-request display.install.sudo

@@ -161,7 +161,12 @@ impl fmt::Display for RestError {
             RestError::InvalidRequest(why) => write!(f, "invalid request: {why}"),
             RestError::Ticket(why) => write!(f, "no ticket: {why}"),
             RestError::SignInRequired(why) | RestError::SignInUnavailable(why) => f.write_str(why),
-            RestError::Status { status, body } => write!(f, "{status}: {body}"),
+            // The server's own message, not the body (which Debug hides too: it may echo what was
+            // sent, credentials included).
+            RestError::Status { status, body } => match server_message(body) {
+                Some(message) => write!(f, "{status}: {message}"),
+                None => write!(f, "HTTP {status}"),
+            },
             RestError::Redirected { status, location } => {
                 write!(f, "redirected (status {status})")?;
                 location.as_ref().map_or(Ok(()), |l| write!(f, " to {l}"))
@@ -667,6 +672,18 @@ fn gate_refusal(body: &[u8]) -> bool {
 
 /// A failed answer, said without its body (an error page may echo what was sent, credentials
 /// included): for messages built from auth endpoints' answers.
+/// The message a JSON error body names (`detail`, `error`, `error.message`, `message`), at most
+/// 300 characters.
+fn server_message(body: &str) -> Option<String> {
+    let doc: Value = serde_json::from_str(body).ok()?;
+    let text =
+        [doc.get("detail"), doc.get("error").and_then(|e| e.get("message")), doc.get("error"), doc.get("message")]
+            .into_iter()
+            .flatten()
+            .find_map(Value::as_str)?;
+    Some(text.chars().take(300).collect())
+}
+
 pub(crate) fn brief(error: &RestError) -> String {
     match error {
         RestError::Status { status, .. } => format!("HTTP {status}"),

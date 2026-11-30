@@ -630,3 +630,16 @@ fn a_zero_timeout_means_the_default() {
     h.mint_ok();
     assert_eq!(h.http().1.timeout_ms, 30_000);
 }
+
+#[test]
+fn a_status_error_shows_the_servers_message_never_the_body() {
+    let echo = RestError::Status {
+        status: 400,
+        body: r#"{"detail":"bad request","echo":{"refresh_token":"rt-s3cret"}}"#.into(),
+    };
+    assert_eq!(echo.to_string(), "400: bad request");
+    let raw = RestError::Status { status: 502, body: "upstream said rt-s3cret".into() };
+    assert_eq!(raw.to_string(), "HTTP 502");
+    let nested = RestError::Status { status: 403, body: r#"{"error":{"message":"forbidden"}}"#.into() };
+    assert_eq!(nested.to_string(), "403: forbidden");
+}

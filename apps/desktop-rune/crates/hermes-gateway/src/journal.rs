@@ -46,6 +46,9 @@ pub struct JournalEntry {
     pub profile: Option<String>,
     /// The exact `prompt.submit` params, `input_id` included: a retry sends them unchanged.
     pub params: Sensitive<Value>,
+    /// Typed order across this journal's runs: inputs go out (and are listed) by it, never by id.
+    /// An entry written before it existed reads as 0.
+    pub seq: u64,
 }
 
 impl fmt::Debug for JournalEntry {
@@ -60,7 +63,9 @@ impl fmt::Debug for JournalEntry {
 
 impl JournalEntry {
     fn to_bytes(&self) -> Vec<u8> {
-        json!({"version": 1, "input_id": self.input_id, "params": self.params.0}).to_string().into_bytes()
+        json!({"version": 1, "input_id": self.input_id, "seq": self.seq, "params": self.params.0})
+            .to_string()
+            .into_bytes()
     }
 
     fn from_bytes(key: &str, bytes: &[u8]) -> Option<JournalEntry> {
@@ -81,7 +86,8 @@ impl JournalEntry {
         let session_id = params.get("session_id")?.as_str()?.to_owned();
         params.get("text")?.as_str()?;
         let profile = params.get("profile").and_then(Value::as_str).map(str::to_owned);
-        Some(JournalEntry { input_id, session_id, profile, params: Sensitive(params) })
+        let seq = doc.get("seq").and_then(Value::as_u64).unwrap_or(0);
+        Some(JournalEntry { input_id, session_id, profile, params: Sensitive(params), seq })
     }
 }
 
@@ -161,6 +167,8 @@ pub(crate) struct Journal {
     /// Keys a load found but could not read (removable with a discard).
     unreadable: BTreeSet<String>,
     ops: BTreeMap<OpId, Op>,
+    /// The next input's [`JournalEntry::seq`]: past every entry this journal has seen.
+    next_seq: u64,
 }
 
 /// The receipt fields that make it this input's admission.
@@ -185,12 +193,21 @@ fn admitted_elsewhere(error: &RpcError) -> bool {
 
 impl Journal {
     pub fn new(store: impl Into<String>) -> Journal {
-        Journal { store: store.into(), entries: BTreeMap::new(), unreadable: BTreeSet::new(), ops: BTreeMap::new() }
+        Journal {
+            store: store.into(),
+            entries: BTreeMap::new(),
+            unreadable: BTreeSet::new(),
+            ops: BTreeMap::new(),
+            next_seq: 1,
+        }
     }
 
-    /// The inputs held (not those being removed).
+    /// The inputs held (not those being removed), in typed order.
     pub fn entries(&self) -> impl Iterator<Item = &JournalEntry> {
-        self.entries.values().filter(|t| !matches!(t.state, State::Retiring(_))).map(|t| &t.entry)
+        let mut held: Vec<&JournalEntry> =
+            self.entries.values().filter(|t| !matches!(t.state, State::Retiring(_))).map(|t| &t.entry).collect();
+        held.sort_by_key(|e| e.seq);
+        held.into_iter()
     }
 
     pub fn owns(&self, input: &Input) -> bool {
@@ -227,7 +244,9 @@ impl Journal {
         object.remove("submission_id");
         object.insert("input_id".into(), json!(input_id));
         let profile = object.get("profile").and_then(Value::as_str).map(str::to_owned);
-        let entry = JournalEntry { input_id: input_id.clone(), session_id, profile, params: Sensitive(params) };
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let entry = JournalEntry { input_id: input_id.clone(), session_id, profile, params: Sensitive(params), seq };
         out.effects.push(Effect::KvPut {
             op,
             store: self.store.clone(),
@@ -271,13 +290,15 @@ impl Journal {
         out.effects.push(Effect::KvDelete { op, store: self.store.clone(), key: input_id.to_owned() });
     }
 
-    /// Unsent inputs whose session `ready` admits now, marked as sending.
+    /// Unsent inputs whose session `ready` admits now, marked as sending, in typed order (a
+    /// session's messages must reach it as they were typed).
     pub fn take_unsent(&mut self, ready: impl Fn(&str) -> bool, out: &mut JournalOutput) {
-        for (id, tracked) in &mut self.entries {
-            if tracked.state == State::Unsent && ready(&tracked.entry.session_id) {
-                tracked.state = State::Sending;
-                out.send.push((id.clone(), tracked.entry.params.clone()));
-            }
+        let mut due: Vec<(&String, &mut Tracked)> =
+            self.entries.iter_mut().filter(|(_, t)| t.state == State::Unsent && ready(&t.entry.session_id)).collect();
+        due.sort_by_key(|(_, t)| t.entry.seq);
+        for (id, tracked) in due {
+            tracked.state = State::Sending;
+            out.send.push((id.clone(), tracked.entry.params.clone()));
         }
     }
 
@@ -298,7 +319,8 @@ impl Journal {
                             }
                             match JournalEntry::from_bytes(&key, &bytes.0) {
                                 Some(entry) => {
-                                    loaded.push(key.clone());
+                                    self.next_seq = self.next_seq.max(entry.seq + 1);
+                                    loaded.push((entry.seq, key.clone()));
                                     let tracked = Tracked { entry, state: State::Waiting, fresh: false };
                                     self.entries.insert(key, tracked);
                                 }
@@ -308,7 +330,9 @@ impl Journal {
                                 }
                             }
                         }
-                        out.events.push(SubmissionEvent::Loaded { input_ids: loaded, unreadable });
+                        loaded.sort();
+                        let input_ids = loaded.into_iter().map(|(_, key)| key).collect();
+                        out.events.push(SubmissionEvent::Loaded { input_ids, unreadable });
                     }
                     Err(reason) => out.events.push(SubmissionEvent::LoadFailed { reason }),
                 }

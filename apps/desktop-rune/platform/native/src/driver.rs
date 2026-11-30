@@ -128,6 +128,11 @@ enum Outgoing {
 
 /// Runs inside a tokio runtime. Effects go in through [`Driver::execute`]; inputs come out on the
 /// channel given to [`Driver::new`].
+///
+/// One driver serves one `hermes_gateway::Gateway`: connection, timer and operation ids are that
+/// gateway's own, so two gateways on one driver would answer each other's. `Gateway::stop` ends
+/// the connection, not the driver's processes: the `tickets --serve` child (and over SSH the
+/// ControlMaster and its forward) live until the driver is dropped.
 pub struct Driver {
     clock: Clock,
     inputs: mpsc::UnboundedSender<Input>,
@@ -785,6 +790,11 @@ impl Discover<'_> {
         let start = self.start && !probe.as_ref().is_some_and(|p| p.windows_service_session);
         let attached = match attach_within(&hermes, start, ATTACH_TIMEOUT).await {
             Ok(a) => a,
+            // `ssh` itself failed (exit 255: a changed host key, a dropped channel): that is the
+            // transport, not the remembered `hermes`.
+            Err(e @ AttachError::NoJson { exit: Some(255), .. }) if self.local.link().is_some() => {
+                return self.attach_failed(&e);
+            }
             // The remembered `hermes` no longer runs (uninstalled, moved): resolve afresh next time.
             Err(e @ (AttachError::CannotRun(_) | AttachError::NoJson { .. })) if memoized => {
                 *lock(&self.local.resolved) = None;

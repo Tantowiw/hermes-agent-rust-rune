@@ -42,7 +42,8 @@
 //! - **Identity**: [`GatewayConfig::desktop`] announces the client (`client.capabilities
 //!   {client: {name, version}}`) and [`Gateway::create_session`] creates sessions as `gui`.
 //!
-//! The gateway expects the canonical session authority (`attach` checks `session-authority-v1`):
+//! The gateway expects the canonical session authority (`attach` checks `session-authority-v1`;
+//! a remote gateway must announce `session_authority` in `gateway.ready`, else [`Status::Failed`]):
 //! frames without `replay_epoch` are deduplicated by `seq` only. Like the channel, it never
 //! performs IO: feed it [`Input`]s with the current time and execute the [`Effect`]s it returns.
 
@@ -1285,6 +1286,18 @@ impl Gateway {
                 Event::GatewayEvent(params) => {
                     let Ok(frame) = serde_json::from_value::<EventFrame>(params) else { continue };
                     if frame.kind == "gateway.ready" && matches!(self.phase, Phase::Connecting { .. }) {
+                        // A local or SSH gateway was checked by `attach` (`session-authority-v1`).
+                        // A remote one says so here: without the session authority (a standalone
+                        // dashboard's legacy dispatcher) nothing honours `input_id`, so a retry
+                        // would run a prompt twice. Refuse it instead of misbehaving.
+                        if self.remote.is_some() && frame.payload.get("session_authority") != Some(&json!(true)) {
+                            let reason = "this gateway does not run the session authority (a standalone \
+                                          `hermes dashboard`?): this client needs `hermes gateway`"
+                                .to_owned();
+                            self.halt(now, &reason, out);
+                            self.fail(reason, out);
+                            return;
+                        }
                         self.became_ready(now, out);
                     }
                     self.deliver_live(now, frame, out);
@@ -1396,6 +1409,9 @@ impl Gateway {
                 }
                 self.parked.remove(&session_id);
                 out.events.push(GatewayEvent::ReplayGap { session_id: session_id.clone(), truncated: false });
+                // Unsubscribed until the resume answers: input for it waits (the gateway admits
+                // input only from a session's viewer).
+                self.resuming.insert(session_id.clone());
                 self.resume(now, session_id, false, out);
                 return;
             }

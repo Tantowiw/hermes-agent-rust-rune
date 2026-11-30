@@ -5,20 +5,27 @@
 //! payload of every allowlisted event the recording has.
 //!
 //! What it does not prove, pinned so a change is noticed: 7 allowlisted events a GUI viewer of the
-//! session authority was never sent in the recorded flows ([`NOT_RECORDED`]), and the four
+//! session authority was never sent in the recorded flows ([`NOT_RECORDED`]), and the five
 //! server requests (`approval` and `clarify` reach a GUI viewer as the untyped
 //! `approval.request`/`clarify.request` events instead; `sudo` and `secret` need a password or a
-//! secret, which the recorder never provides). The recording is of the Hermes it names (the
-//! installed one), so it pins what that gateway sends, not the newest server.
+//! secret, which the recorder never provides). Two recordings: this checkout's own Hermes
+//! (`recorded.json`), and the installed v0.23.4 a user may still run (`recorded-v0.23.4.json`).
 
 use hermes_wire::{EventFrame, EventKind, Method, canonical, events, legacy};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Recorded from this checkout's own Hermes (`cargo xtask record-fixtures --hermes <checkout>`).
 const RECORDED: &str = include_str!("fixtures/recorded.json");
+/// Recorded from the installed Hermes v0.23.4: what a user's older gateway sends still parses.
+const RECORDED_V0_23_4: &str = include_str!("fixtures/recorded-v0.23.4.json");
 
 fn frames() -> Vec<(String, Value)> {
-    let doc: Value = serde_json::from_str(RECORDED).expect("the recording is JSON");
+    frames_of(RECORDED)
+}
+
+fn frames_of(text: &str) -> Vec<(String, Value)> {
+    let doc: Value = serde_json::from_str(text).expect("the recording is JSON");
     assert_eq!(doc["format"], 1);
     doc["frames"]
         .as_array()
@@ -198,7 +205,16 @@ fn typed_events() -> Vec<(&'static str, EventCheck)> {
 
 #[test]
 fn every_recorded_frame_parses_with_the_generated_types() {
-    let frames = frames();
+    check_recording(RECORDED);
+}
+
+#[test]
+fn every_frame_an_older_gateway_sent_still_parses() {
+    check_recording(RECORDED_V0_23_4);
+}
+
+fn check_recording(text: &str) {
+    let frames = frames_of(text);
     let checks = methods();
     let mut sent: BTreeMap<String, (String, Value)> = BTreeMap::new();
     let mut problems = Vec::new();

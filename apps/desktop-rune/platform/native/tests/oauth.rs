@@ -273,7 +273,7 @@ async fn websocket(tcp: TcpStream, state: Arc<Mutex<State>>) {
     .await;
     let Ok(ws) = ws else { return };
     let (mut sink, mut source) = ws.split();
-    let ready = json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "gateway.ready", "payload": {}}});
+    let ready = json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "gateway.ready", "payload": {"session_authority": true}}});
     if sink.send(Message::text(ready.to_string())).await.is_err() {
         return;
     }

@@ -383,6 +383,14 @@ pub mod server_requests {
         type Params = super::types::SecretRequestParams;
         type Result = super::types::ValueResult;
     }
+    /// Masked sudo password for the Bot Screen package install; app-level (empty session).
+    #[derive(Clone, Copy, Debug)]
+    pub struct DisplayInstallSudo;
+    impl crate::Method for DisplayInstallSudo {
+        const NAME: &'static str = "display.install.sudo";
+        type Params = super::types::DisplayInstallSudoParams;
+        type Result = super::types::ValueResult;
+    }
 }
 
 /// Schemas the allowlisted entries reference.
@@ -1928,6 +1936,12 @@ pub mod types {
         /// A value this client does not know yet (a newer gateway), kept verbatim.
         #[serde(untagged)]
         Unrecognized(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct DisplayInstallSudoParams {
+        pub profile_key: String,
+        pub session_id: String,
     }
 
     /// Every ``_emit("error", …)`` site sets exactly ``message``.

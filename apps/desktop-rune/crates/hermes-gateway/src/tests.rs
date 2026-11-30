@@ -833,3 +833,48 @@ fn unwatched_sessions_pass_through_without_cursors() {
     assert!(h.sent_method("session.events.since").is_none(), "nothing replayed for unwatched sessions");
     assert_eq!(h.delivered("other"), [(1, false)]);
 }
+
+#[test]
+fn a_server_request_is_surfaced_answered_once_and_answered_again_after_a_reconnect() {
+    let mut h = Harness::new();
+    let conn = h.connect();
+    let request = |id: &str| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "approval",
+               "params": {"session_id": "s1", "command": "rm -rf x", "description": "dangerous"}})
+    };
+    h.frame(conn, request("req-1"));
+    let surfaced: Vec<(String, String)> = h
+        .drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GatewayEvent::ServerRequest { id, method, .. } => Some((id, method)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(surfaced, [("req-1".to_owned(), "approval".to_owned())]);
+
+    h.drain_effects();
+    let (ok, out) = h.gw.respond("req-1", Ok(json!({"choice": "deny"})));
+    h.take(out);
+    assert!(ok);
+    let answer = h.sent().pop().expect("the answer frame");
+    assert_eq!((answer["id"].clone(), answer["result"]["choice"].clone()), (json!("req-1"), json!("deny")));
+    let (again, out) = h.gw.respond("req-1", Ok(json!({"choice": "once"})));
+    assert!(!again && out.effects.is_empty(), "a request is answered once");
+
+    // A request still open when the socket drops is sent again by the server on the new one, and
+    // is answered there; while disconnected nothing can be answered.
+    h.frame(conn, request("req-2"));
+    h.feed(Input::WsClosed { conn, code: None, reason: "blip".into() });
+    let (ok, out) = h.gw.respond("req-2", Ok(json!({"choice": "deny"})));
+    assert!(!ok && out.effects.is_empty(), "no answer without a socket");
+    h.fire_backoff();
+    let conn = h.connect();
+    h.drain_events();
+    h.frame(conn, request("req-2"));
+    assert!(h.drain_events().iter().any(|e| matches!(e, GatewayEvent::ServerRequest { id, .. } if id == "req-2")));
+    h.drain_effects();
+    let (ok, out) = h.gw.respond("req-2", Ok(json!({"choice": "deny"})));
+    h.take(out);
+    assert!(ok && h.sent().iter().any(|f| f["id"] == "req-2"));
+}

@@ -12,14 +12,21 @@
 //!
 //! ```text
 //! cargo run -p spike-gate --bin f1-journal [-- --hermes ~/.local/bin/hermes]
+//! cargo run -p spike-gate --bin f1-journal -- --ssh ubuntu@vps.example [--ssh-port 22] [--ssh-key PATH]
 //! ```
+//!
+//! With `--ssh`, the gateway runs on that host, isolated under `~/hermes-rune-test-<pid>`
+//! ([`RemoteIsolation`]); the clients that crash and recover run here, as the app would, each
+//! reaching the host through the run's ControlMaster channel (`Driver::with_ssh`).
 
 use hermes_gateway::{Gateway, GatewayConfig, GatewayEvent, Output, Status, SubmissionEvent};
+use hermes_native::ssh::{SshEntry, SshLink, SshTarget};
 use hermes_native::{Driver, HermesCommand};
 use hermes_platform::{Effect, Input};
 use hermes_proto::Timeout;
 use serde_json::{Value, json};
 use spike_gate::isolation::{Isolation, arg};
+use spike_gate::remote_isolation::RemoteIsolation;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -51,9 +58,17 @@ struct Client {
 }
 
 impl Client {
-    fn new(hermes: HermesCommand, kv: &Path) -> Client {
+    fn new(hermes: HermesCommand, ssh: Option<(SshTarget, PathBuf)>, kv: &Path) -> Client {
         let (tx, rx) = mpsc::unbounded_channel();
-        let driver = Driver::new(tx).with_discovery(hermes).with_kv(kv);
+        let driver = match ssh {
+            // The host's gateway through the run's channel, the `hermes` there found as the app finds it.
+            Some((target, control)) => {
+                let entry = SshEntry { target: target.clone(), remote_hermes_path: None, remote_profile: None };
+                Driver::new(tx).with_ssh(&entry, SshLink::new(target, &control), hermes)
+            }
+            None => Driver::new(tx).with_discovery(hermes),
+        }
+        .with_kv(kv);
         let gw = Gateway::new(GatewayConfig::desktop("0.0.0-f1-journal")).with_journal(STORE);
         Client { gw, driver, rx, events: Vec::new(), crash: None, die_after_send: false }
     }
@@ -206,12 +221,24 @@ fn command_from(file: &Path) -> R<HermesCommand> {
     Ok(cmd)
 }
 
+/// The SSH host of the command file, when the gateway runs on one.
+fn ssh_from(file: &Path) -> R<Option<(SshTarget, PathBuf)>> {
+    let doc: Value =
+        serde_json::from_slice(&std::fs::read(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let Some(ssh) = doc.get("ssh").filter(|s| s.is_object()) else { return Ok(None) };
+    let port = ssh["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(22);
+    let key = ssh["key"].as_str().map(PathBuf::from);
+    let target = SshTarget::new(ssh["host"].as_str().unwrap_or_default(), ssh["user"].as_str(), port, key.as_deref())?;
+    Ok(Some((target, PathBuf::from(ssh["control"].as_str().unwrap_or_default()))))
+}
+
 /// `crash`: create a session, submit the marked input, die at the crash point.
 /// `recover`: load the journal, retry the input, report how many times the session holds it.
 async fn child(mode: &str) -> R<()> {
-    let hermes = command_from(Path::new(&arg("--cmd").ok_or("--cmd")?))?;
+    let cmd = PathBuf::from(arg("--cmd").ok_or("--cmd")?);
+    let hermes = command_from(&cmd)?;
     let kv = PathBuf::from(arg("--kv").ok_or("--kv")?);
-    let mut c = Client::new(hermes, &kv);
+    let mut c = Client::new(hermes, ssh_from(&cmd)?, &kv);
     c.ready().await?;
     match mode {
         "crash" => {
@@ -289,8 +316,8 @@ fn value_of<'a>(lines: &'a [String], key: &str) -> Option<&'a str> {
     lines.iter().find_map(|l| l.strip_prefix(&format!("{key} ")))
 }
 
-async fn scenario(iso: &Isolation, cmd_file: &Path, point: &str) -> R<()> {
-    let kv = iso.root.join(format!("app-data-{point}"));
+async fn scenario(local: &Path, cmd_file: &Path, point: &str) -> R<()> {
+    let kv = local.join(format!("app-data-{point}"));
     let marker = point.replace('-', "");
     let kv_arg = kv.display().to_string();
     let cmd_arg = cmd_file.display().to_string();
@@ -331,18 +358,108 @@ async fn run(iso: &mut Isolation) -> R<()> {
     let (found, _) = iso.resolve().await?;
     ok("hermes", found);
     iso.start_mock(40, 0.02).await?;
-    let h = &iso.hermes;
-    let doc = json!({
+    let cmd_file = iso.root.join("hermes-command.json");
+    std::fs::write(&cmd_file, command_doc(&iso.hermes, None).to_string()).map_err(|e| e.to_string())?;
+    for point in ["before-send", "after-send"] {
+        scenario(&iso.root, &cmd_file, point).await?;
+    }
+    Ok(())
+}
+
+/// The command file the child clients read: the `hermes` command, and the SSH host if any.
+fn command_doc(h: &HermesCommand, ssh: Option<Value>) -> Value {
+    json!({
         "program": h.program.to_string_lossy(),
         "prefix": h.prefix.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
         "home": h.home.as_ref().map(|p| p.to_string_lossy()),
         "env": h.env.iter().map(|(k, v)| [k.to_string_lossy(), v.to_string_lossy()]).collect::<Vec<_>>(),
         "clear_env": h.clear_env,
-    });
-    let cmd_file = iso.root.join("hermes-command.json");
-    std::fs::write(&cmd_file, doc.to_string()).map_err(|e| e.to_string())?;
+        "ssh": ssh,
+    })
+}
+
+/// The journal test with the gateway on an SSH host.
+async fn ssh_main(dest: &str) {
+    let (user, host) = match dest.split_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, dest),
+    };
+    let port = arg("--ssh-port").and_then(|p| p.parse().ok()).unwrap_or(22u16);
+    let key = arg("--ssh-key").map(PathBuf::from);
+    let target = match SshTarget::new(host, user, port, key.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("  FAIL {e}");
+            std::process::exit(2);
+        }
+    };
+    // Short (sun_path), and the clients' app data beside it: all of this run's local state.
+    let local = PathBuf::from(format!("/tmp/hermes-rune-f1j-ssh-{}", std::process::id()));
+    let control = local.join("ssh");
+    let _ = std::fs::create_dir_all(&local);
+    println!("F1 journal over SSH to {}", target.destination());
+    let iso =
+        match RemoteIsolation::new(SshLink::new(target.clone(), &control), arg("--remote-hermes").as_deref()).await {
+            Ok(iso) => iso,
+            Err(e) => {
+                println!("  FAIL {e}");
+                let _ = std::fs::remove_dir_all(&local);
+                std::process::exit(1);
+            }
+        };
+    println!("  (isolated under {} on the host)", iso.root);
+    let ssh = json!({"host": host, "user": user, "port": port, "key": key.as_ref().map(|k| k.to_string_lossy()),
+        "control": control.to_string_lossy()});
+    let outcome = tokio::select! {
+        r = ssh_run(&iso, &local, ssh) => r,
+        _ = tokio::signal::ctrl_c() => Err("interrupted".into()),
+    };
+    let cleaned = iso.cleanup().await;
+    let _ = std::fs::remove_dir_all(&local);
+    let mut failed = outcome.is_err();
+    if let Err(e) = &outcome {
+        println!("  FAIL {e}");
+    }
+    match cleaned {
+        Ok(problems) if problems.is_empty() => ok("host left as it was", "no unit, process or directory of this run"),
+        Ok(problems) => {
+            failed = true;
+            for p in problems {
+                println!("  FAIL cleanup: {p}");
+            }
+        }
+        Err(e) => {
+            failed = true;
+            println!("  FAIL cleanup: {e}");
+        }
+    }
+    println!("  gate                                   {}", if failed { "FAIL" } else { "PASS" });
+    std::process::exit(i32::from(failed));
+}
+
+async fn ssh_run(iso: &RemoteIsolation, local: &Path, ssh: Value) -> R<()> {
+    ok("hermes on the host", iso.hermes.program.display());
+    iso.start_mock(40, 0.02).await?;
+    // A brand-new home installs its dependencies on first use: one generous start first.
+    let t = Instant::now();
+    let first = tokio::time::timeout(
+        Duration::from_secs(600),
+        iso.hermes
+            .command(["gateway", "attach", "--json", "--start"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await
+    .map_err(|_| "the first start on the host took over 10 minutes")?
+    .map_err(|e| e.to_string())?;
+    ok("first start on the host", format!("{:.1} s (exit {:?})", t.elapsed().as_secs_f64(), first.code()));
+    let mut host = iso.hermes.clone();
+    host.ssh = None;
+    let cmd_file = local.join("hermes-command.json");
+    std::fs::write(&cmd_file, command_doc(&host, Some(ssh)).to_string()).map_err(|e| e.to_string())?;
     for point in ["before-send", "after-send"] {
-        scenario(iso, &cmd_file, point).await?;
+        scenario(local, &cmd_file, point).await?;
     }
     Ok(())
 }
@@ -356,6 +473,9 @@ async fn main() {
             std::process::exit(1);
         }
         std::process::exit(0);
+    }
+    if let Some(dest) = arg("--ssh") {
+        return ssh_main(&dest).await;
     }
     let mut iso = Isolation::new("hermes-f1j", arg("--hermes").map(PathBuf::from));
     println!("F1 journal (isolated under {})", iso.root.display());

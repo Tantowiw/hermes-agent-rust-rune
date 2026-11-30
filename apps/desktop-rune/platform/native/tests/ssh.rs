@@ -47,6 +47,7 @@ case "$op" in
   cancel) l=$(echo "$spec" | cut -d: -f2); kill "$(cat "$d/fwd-$l")" 2>/dev/null; exit 0 ;;
 esac
 [ -e "$d/master" ] || { echo "mux_client_request_session: no master" >&2; exit 255; }
+case "$last" in *attach*) if [ -e "$d/rekeyed" ]; then echo "Host key verification failed." >&2; exit 255; fi ;; esac
 exec sh -c "$last"
 "#;
 
@@ -406,6 +407,23 @@ async fn a_lost_channel_is_reopened_by_the_next_discovery_with_a_new_forward() {
     assert!(matches!(mint(&mut driver, &mut rx, 4, host_scope()).await, Input::TicketMinted { .. }));
     let serves = host.hermes_log().iter().filter(|l| l.contains("tickets --serve")).count();
     assert_eq!(serves, 2, "a new master gets a new ticket channel, not the one the old master carried");
+}
+
+#[tokio::test]
+async fn ssh_failing_under_a_remembered_hermes_is_the_transport_not_a_stale_hermes() {
+    let host = Host::new("rekeyed").await;
+    let entry = host.entry(json!({}));
+    let (mut driver, mut rx) = host.driver(&entry);
+    local_port(&discover(&mut driver, &mut rx, 1, true).await);
+    // The remembered `hermes` is fine; `ssh` itself fails (exit 255) under `gateway attach`: the
+    // host's key changed, which needs the user, not another resolve and retry.
+    host.flag("rekeyed", true);
+    match discover(&mut driver, &mut rx, 2, true).await {
+        Input::DiscoverFailed { failure: DiscoverFailure::Permanent, reason, .. } => {
+            assert!(reason.to_ascii_lowercase().contains("host key"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]

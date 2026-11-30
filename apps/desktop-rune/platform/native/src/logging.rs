@@ -116,6 +116,8 @@ fn patterns() -> &'static [(Regex, &'static str)] {
             (r#"(?i)([?&#](?:code|state)=)[^\s&"'#\\]+"#.into(), "${1}<redacted>"),
             // JSON fields, raw or Debug-escaped (`\"access_token\":\"...\"`).
             (format!(r#"(?i)(\\?"(?:{SECRET_KEYS})\\?"\s*:\s*\\?")[^"\\]*"#), "${1}<redacted>"),
+            // `serde_json::Value`'s Debug: `"accessToken": String("...")`.
+            (format!(r#"(?i)("(?:{SECRET_KEYS})"\s*:\s*String\(")[^"\\]*"#), "${1}<redacted>"),
             // URL userinfo.
             (r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@".into(), "${1}<redacted>@"),
             // Provider keys.

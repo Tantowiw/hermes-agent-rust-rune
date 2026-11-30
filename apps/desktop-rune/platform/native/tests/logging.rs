@@ -65,6 +65,9 @@ fn nothing_secret_reaches_the_log_even_at_trace() {
         let body = r#"{"access_token":"at-s3cret","refresh_token":"rt-s3cret"}"#.to_owned();
         tracing::warn!(target: "hermes_native", body = ?body, "token answer");
         tracing::warn!(target: "hermes_native", "first\n2026-01-01 00:00:00,000 [hermes] INFO forged");
+        // A `serde_json::Value`'s Debug (a token document, a store read).
+        let doc = serde_json::json!({"accessToken": "at-s3cret", "refreshToken": "rt-s3cret", "expiresAt": 9});
+        tracing::warn!(target: "hermes_native", doc = ?doc, "tokens");
     });
     let text = std::fs::read_to_string(&path).expect("the log was written");
     assert_clean(&text);

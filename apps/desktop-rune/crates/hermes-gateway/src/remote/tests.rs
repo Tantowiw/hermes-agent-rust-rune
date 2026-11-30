@@ -219,12 +219,18 @@ impl H {
     }
 
     fn ready(&mut self) {
+        self.announce(json!({"session_authority": true, "replay_epoch": "e1"}));
+        assert_eq!(*self.gw.status(), Status::Ready);
+    }
+
+    /// Open the socket and send `gateway.ready` with `payload`.
+    fn announce(&mut self, payload: Value) {
         let (conn, ..) = self.opened().expect("a socket");
         // The server selects no subprotocol for a query credential.
         self.feed(Input::WsOpened { conn, protocol: None });
-        let ready = json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "gateway.ready", "payload": {}}});
+        let ready =
+            json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "gateway.ready", "payload": payload}});
         self.feed(Input::WsText { conn, text: ready.to_string() });
-        assert_eq!(*self.gw.status(), Status::Ready);
     }
 
     fn sign_in_events(&self) -> Vec<SignInEvent> {
@@ -313,6 +319,27 @@ fn token_mode_dials_with_the_token_in_the_query_and_the_extra_headers_and_no_sub
     // No credential ever reaches a log line.
     let logged = format!("{:?}", h.effects);
     assert!(!logged.contains("sess-tok") && !logged.contains("cf-secret"), "{logged}");
+}
+
+#[test]
+fn a_remote_gateway_without_the_session_authority_is_refused_not_retried_into() {
+    // A standalone `hermes dashboard` (legacy dispatcher): `prompt.submit` ignores `input_id`, so
+    // an explicit retry would run the prompt twice. The client refuses the gateway instead.
+    for payload in [json!({}), json!({"session_authority": false})] {
+        let mut h = H::new(RemoteAuth::Token(Sensitive("sess-tok".into())));
+        h.start();
+        h.announce(payload);
+        assert!(
+            matches!(h.gw.status(), Status::Failed { reason } if reason.contains("session authority")),
+            "{:?}",
+            h.gw.status()
+        );
+        assert!(h.effects.iter().any(|e| matches!(e, Effect::WsClose { .. })), "the socket is closed");
+        let effects = h.effects.len();
+        let (_, out) = h.gw.call(Millis(0), "session.list", json!({}), hermes_proto::Timeout::Default);
+        assert!(out.effects.iter().all(|e| !matches!(e, Effect::WsSendText { .. })), "nothing is sent");
+        assert_eq!(h.effects.len(), effects);
+    }
 }
 
 #[test]
