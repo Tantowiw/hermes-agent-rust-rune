@@ -17,7 +17,24 @@ CJK. **Bukan 2b:** Bot Mode dan avatar (Fase 3–5), cron/routines (Fase 3), voi
 paket Windows/Linux dan auto-update (Fase 7), billing/langganan (lewat Webapp), pet/starmap/learning/webhooks/tours
 (belum dijadwalkan).
 
-Urutan: 1 → 2 → … → 13.
+**Urutan baru (keputusan pengguna 2026-12-01: Fase 3 dimajukan, karena Hermes dipakai terutama lewat Bot Mode).**
+Fase 3 (Bot Mode inti, `FASE3-PROMPTS.md`) dikerjakan setelah bagian 2b yang dibutuhkannya, lalu sisa 2b
+dilanjutkan:
+1. Prompt 1, 2, 3 (selesai atau sedang berjalan).
+2. **Prompt 5** (model/provider/profile): `profiles.*` dan pemilih model dipakai dialog bot.
+3. **Prompt 9** (composer dan slash command sebagai command, `commands.catalog`): Bot Chat mengarahkan `/new` ke
+   `/compact`.
+4. **Prompt 8a**: hanya `session.mutate` kompres dari Prompt 8 (dipakai `/compact`). Cabang, rewind, dan workspace
+   tetap Prompt 8b.
+5. **F3-1 … F3-6** (`FASE3-PROMPTS.md`), termasuk dogfooding Bot Mode oleh pengguna.
+6. Sisa 2b, urutan semula: Prompt 4 (Settings config/schema/env/tampilan), 6 (capabilities, vault), 7 (onboarding),
+   8b, 10 (subagent/todo/usage), 11 (projects/sidebar), 12 (window terpisah, command palette), 13 (penutup).
+   Prompt 13 tidak lagi menulis `FASE3-PROMPTS.md` (sudah ada); ia menutup Fase 2b dan menulis `FASE4-PROMPTS.md`
+   bila Fase 4 belum punya.
+Fase 2b secara resmi baru tertutup setelah langkah 6; yang ditunda: Settings umum (Prompt 4), kemampuan dan vault
+sebagai halaman (6; dialog bot memakai katalog hidup langsung), onboarding, window terpisah, command palette.
+
+Urutan semula (berlaku dalam sisa 2b): 1 → 2 → … → 13.
 - Prompt 7 (onboarding) dan Prompt 12 (window terpisah) menyebut keputusan yang sebaiknya Anda ambil sebelum
   memulainya; prompt itu akan bertanya bila belum.
 - Prompt 13 butuh Anda memakai app untuk alur lengkap (dogfooding 2b) sebelum fase bisa ditutup.
@@ -43,7 +60,7 @@ KONTEKS PROYEK
   * Rahasia: `TextEdit::secure`, `Sensitive<T>`, `Debug` yang hanya mencetak bentuk/panjang; nilai tidak masuk state, log, URL, atau argv. Teks pengguna yang harus dikembalikan bila permintaan gagal tidak boleh hilang.
   * Glyph/emoji di teks tampilan jatuh ke font cadangan sistem yang berbeda antar Mac dan menggagalkan golden: gambar bentuk, jangan ketik glyph.
   * Setiap elemen interaktif butuh peran dan nama; tes `every_control_of_every_scene_has_a_role_and_a_name` memeriksa SEMUA scene di `scenes::SCENES`. Scene baru = fungsi di crates/hermes-ui/src/scenes.rs + entri `SCENES` (+ nama di `NARROW` di xtask/src/golden.rs bila harus tahan di lebar ponsel).
-  * xtask dan semua crate harus ter-compile di Windows (jangan `std::os::unix` tanpa cfg); `File::open` pada direktori gagal di Windows, jadi cek metadata dulu.
+  * FOKUS macOS (keputusan pengguna 2026-12-01; Windows dan Linux desktop kembali di Fase 7): CI hanya macOS dan Ubuntu, Windows dicabut dan tidak perlu di-compile atau diuji. Kode khusus macOS boleh, tetapi hanya di lapisan `platform/native` dan di balik `cfg(target_os = "macos")` (pemilih berkas native, Keychain, IME asli); inti portabel (crates/*) tetap tidak tahu OS dan tetap lolos `check-portable --strict`. Jangan menambah `unix`-only yang merusak build Ubuntu.
   * Tombol/elemen baru yang menggantikan konten harus diuji dengan jeda animasi (`rt.frame(0.5)` sebelum menekan) dan helper `settle_card`/`drive` di crates/hermes-ui/src/tests.rs.
 - Verifikasi UI headless: tiap layar punya scene dengan STATE FIXTURE (bukan gateway hidup): `cargo run -p hermes-desktop -- --snap PNG --scene NAMA --size 960x640` (build debug), `--tree` untuk peran/label; skrip dan tes `Runtime` untuk alur kritis. Golden PNG (`cargo xtask golden [--update]`, dikunci ke macOS) dijalankan di CI macOS; lihat PNG-nya sendiri (Read) sebelum `--update`, dan jangan memperbarui golden untuk menutupi perubahan yang tidak disengaja.
 - Cek wajib sebelum commit: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --no-fail-fast -- --skip all_33_vectors` (tes control-socket butuh Python dengan dependensi gateway dan hanya jalan di CI), `cargo xtask check-portable --strict`, `cargo xtask check-drift`, `cargo xtask golden` (macOS).
@@ -172,6 +189,7 @@ TUGAS: first-run yang lengkap tanpa Webapp atau Electron.
 [tempel KONTEKS BERSAMA di sini]
 
 TUGAS: semua yang dilakukan pengguna pada sesi lewat `session.mutate` selain judul/arsip/model (sudah ada).
+URUTAN BARU: kerjakan dulu **8a**: hanya operasi kompres (`/compact`, header sesi) karena Bot Chat di Fase 3 memakainya; sisanya (cabang, rewind, workspace, sesi yang tidak terbuka) menjadi **8b** setelah Fase 3. Catat pemisahan ini di log.
 1. **Wire (direkam di Prompt 1):** session authority menjawab `-32601` untuk `session.branch`, `.branch_whole`, `.compress`, `.cwd.set` dan `.workspace.move`; semuanya operasi `session.mutate` (`operation: branch | compress | rewind | workspace`, dengan `expected_revision`, `expected_generation` dan `request_id`; contoh nyata di `crates/hermes-wire/tests/fixtures/recorded-2b.json`, dan `apps/desktop/src/api/canonical-protocol.ts` menulis ulang nama lama menjadi mutasi). Operasi: branch (`session.branch`, `branch_stored`, `branch_whole`, dengan batas pesan), rewind (`target_message_id`; perhatikan jawaban yang hilang dan redial profil: tes-tes canonical-rewind-*.test.ts di apps/desktop/src/api), kompres (`session.compress`, fokus topik opsional; hasil ringkasan), workspace/cwd (`session.cwd.set`, `session.workspace.move`), dan rincian konteks (`session.context_breakdown`). Gunakan mesin edit yang sudah ada (crates/hermes-model/src/edits.rs: satu permintaan per niat, retry dengan id yang sama, pagar revisi dan generasi, konfirmasi bertoken) dan perluas, jangan duplikasi.
 2. UI: menu aksi pada pesan (cabangkan dari sini, kembali ke sini, salin) dan pada header sesi (kompres, ganti workspace, rincian konteks), dengan konfirmasi untuk yang merusak (rewind) dan alasan bila ditolak. Tidak ada aksi yang berjalan saat turn berjalan bila server menolak; tampilkan penjelasannya.
 3. Sesi yang tidak terbuka: ganti judul dan arsip untuk baris daftar mana pun (sisa 2a; Electron memakai REST untuk baris lain), `Command::Unwatch` untuk menutup sesi.
@@ -251,5 +269,5 @@ SYARAT UTAMA: alur chat, settings, dan onboarding tidak lagi membutuhkan Webapp 
 3. Penjaga: `check-strings` hijau, a11y seluruh scene, golden di CI (macOS), anggaran performa (S1/S3 plus stream subagent), `check-portable --strict`, daftar cek VoiceOver 2a dan 2b (manual) dan IME CJK asli (manual) ditulis lengkap untuk saya jalankan sebelum rilis.
 4. Dogfooding 2b: siapkan FASE2B-DOGFOODING.md (alur lengkap: onboarding di profil baru, Settings, koneksi, capabilities, projects, palette) dan minta saya menjalankannya; kumpulkan temuan dari desktop.log dan catatan saya; perbaiki yang menghalangi.
 5. Status build rilis (Fase 2a prompt 8) bila Apple Developer ID sudah ada: jalankan alur rilis dan lampirkan buktinya; bila belum, katakan.
-Untuk syarat yang belum terpenuhi, kerjakan atau laporkan dengan jelas apa yang kurang. Setelah semuanya hijau, minta review akhir Fable 5.2 high untuk seluruh Fase 2b, perbaiki, update plan (tandai Fase 2b selesai), commit, push, tunggu CI hijau, lalu ringkas apa yang siap untuk Fase 3 (Bot Mode inti) dan susun FASE3-PROMPTS.md dengan format yang sama.
+Untuk syarat yang belum terpenuhi, kerjakan atau laporkan dengan jelas apa yang kurang. Setelah semuanya hijau, minta review akhir Fable 5.2 high untuk seluruh Fase 2b, perbaiki, update plan (tandai Fase 2b selesai), commit, push, tunggu CI hijau, lalu ringkas apa yang siap untuk Fase 4 (Bot Screen; Fase 3 sudah dikerjakan lebih dulu, lihat "Urutan baru") dan, bila belum ada, susun FASE4-PROMPTS.md dengan format yang sama.
 ```

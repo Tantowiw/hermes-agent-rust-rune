@@ -514,6 +514,18 @@ Cakupannya sengaja sempit:
 
 Prompt per bagian: `FASE2B-PROMPTS.md` (13 prompt, satu per sesi). Log kemajuan Fase 2b dibuat di Prompt 1.
 
+**Urutan diubah (2026-12-01, keputusan pengguna):** Fase 3 dikerjakan setelah Prompt 1, 2, 3, 5, 9 dan 8a (hanya
+kompres) dari Fase 2b, sebelum sisanya (Prompt 4, 6, 7, 8b, 10, 11, 12, 13). Alasan: Hermes dipakai terutama lewat
+Bot Mode, jadi app baru berguna setelah roster, Bot Chat, dialog bot, avatar dan routines ada. Fase 2b baru resmi
+tertutup setelah sisa itu. Prompt Fase 3: `FASE3-PROMPTS.md` (F3-1 sampai F3-6). Dogfooding Fase 2a untuk chat
+biasa diturunkan menjadi uji fondasi singkat; dogfooding sungguhan bagi pengguna adalah Bot Mode (F3-6).
+
+**Fokus macOS dulu (2026-12-01, keputusan pengguna):** matriks CI desktop-rune kini macOS + Ubuntu (Windows dicabut
+sampai Fase 7). Kode khusus macOS hanya di `platform/native` di balik `cfg(target_os = "macos")`; inti portabel tetap
+lolos `check-portable --strict` (wasm32, iOS, Android) agar klien web dan mobile tidak dipersulit. Job macOS GitHub
+yang dibatalkan karena tidak ada runner diganti dengan menjalankan langkahnya di Mac pengguna dan melaporkannya
+sebagai bukti lokal.
+
 ### Fase 3: Bot Mode inti (3–4 minggu)
 
 - **Roster:**

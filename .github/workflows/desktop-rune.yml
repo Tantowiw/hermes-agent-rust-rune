@@ -83,7 +83,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        # macOS first (Windows returns with Fase 7, see IMPLEMENTATION-PLAN.md): macOS runs the
+        # goldens and packaging, Ubuntu everything that needs no Mac (lint, tests, gateway integration).
+        os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -140,13 +142,11 @@ jobs:
       # exactly as uv.lock resolves them (overrides included), so a new import on that path never
       # breaks this job. uv is the version pm/lock.json pins.
       - name: Python for the control-socket vectors
-        if: runner.os != 'Windows'
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version-file: .python-version
 
       - name: Control-socket server dependencies
-        if: runner.os != 'Windows'
         run: |
           uv_version=$(python3 -c "import json; print(json.load(open('../../pm/lock.json'))['packages']['uv']['version'])")
           python3 -m pip install --disable-pip-version-check "uv==$uv_version"
