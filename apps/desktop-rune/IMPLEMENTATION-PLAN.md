@@ -512,6 +512,8 @@ Cakupannya sengaja sempit:
 
 **Selesai jika:** alur chat, settings, dan onboarding tidak lagi membutuhkan Webapp atau Electron.
 
+Prompt per bagian: `FASE2B-PROMPTS.md` (13 prompt, satu per sesi). Log kemajuan Fase 2b dibuat di Prompt 1.
+
 ### Fase 3: Bot Mode inti (3–4 minggu)
 
 - **Roster:**
