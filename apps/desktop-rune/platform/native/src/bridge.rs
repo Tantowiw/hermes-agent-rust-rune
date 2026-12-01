@@ -11,6 +11,12 @@
 //! - Every event of a connection carries the epoch its `Connect` named, so the model ignores a
 //!   gateway it already left.
 //! - A call's answer comes back as [`Event::Answered`] with the [`Tag`] it was asked with.
+//! - A REST call ([`Command::Rest`]) goes through the gateway's own client, which authenticates it
+//!   as the connection requires (a one-use ticket per attempt locally or over SSH, the token or
+//!   the OAuth bearer on a remote gateway), retries and rotates; its answer comes back as
+//!   [`Event::RestAnswered`] with the [`RestTag`] it was asked with. A request asked under another
+//!   epoch than the connection's is refused unsent: a write meant for the gateway the user left
+//!   must not reach the one they are on.
 //! - The registry is read at start and again whenever its file changes
 //!   ([`Event::ConnectionsLoaded`]: the connections, and the one the user's launch mode opens). A
 //!   connection the user picked is saved as `lastUsed` once it connects, as Electron does.
@@ -24,8 +30,10 @@ use crate::remote;
 use crate::resolve::LocalFacts;
 use crate::ssh::{SshEntry, SshLink};
 use crate::store::Stores;
-use hermes_gateway::{CallFailure, CallId, Gateway, GatewayConfig, GatewayEvent, Output, Status, SubmissionEvent};
-use hermes_model::{Command, Connection, Event, Failure, Tag};
+use hermes_gateway::{
+    CallFailure, CallId, Gateway, GatewayConfig, GatewayEvent, Output, RestId, Status, SubmissionEvent,
+};
+use hermes_model::{Command, Connection, Event, Failure, RestFailure, RestFailureKind, RestTag, Tag};
 use hermes_platform::Input;
 use hermes_proto::{RpcError, Timeout};
 use hermes_store::registry;
@@ -160,6 +168,7 @@ struct Conn {
     driver: Driver,
     inputs: mpsc::UnboundedReceiver<Input>,
     tags: HashMap<CallId, Tag>,
+    rest: HashMap<RestId, RestTag>,
 }
 
 impl Conn {
@@ -180,6 +189,10 @@ impl Conn {
             GatewayEvent::Failed { id, failure, .. } => {
                 let tag = self.tags.remove(&id)?;
                 Event::Answered { tag, result: Err(Failure::new(call_failure(failure))) }
+            }
+            GatewayEvent::Rest { id, result } => {
+                let tag = self.rest.remove(&id)?;
+                Event::RestAnswered { tag, result: result.map_err(|e| RestFailure::from(&e)) }
             }
             event => Event::Gateway { epoch: self.epoch, event },
         })
@@ -419,6 +432,18 @@ impl Worker {
                 conn.tags.insert(id, tag);
                 out
             }
+            Command::Rest { tag, request } => {
+                if tag.epoch != conn.epoch {
+                    let failure = RestFailure::new(RestFailureKind::NotConnected, "the connection changed");
+                    self.queue.push_all([Event::RestAnswered { tag, result: Err(failure) }]);
+                    return;
+                }
+                let (id, out) = conn.gateway.request(now, request);
+                // Before `apply`: an answer can already be in `out` (not connected, a path that
+                // cannot be sent).
+                conn.rest.insert(id, tag);
+                out
+            }
             Command::Watch { session_id, cursor } => {
                 conn.gateway.watch(&session_id, None, cursor);
                 return;
@@ -454,6 +479,10 @@ impl Worker {
         let epoch = self.wanted.as_ref().map_or(0, |w| w.epoch);
         let event = match command {
             Command::Call { tag, .. } => Event::Answered { tag, result: Err(Failure::new("not connected")) },
+            Command::Rest { tag, .. } => {
+                let failure = RestFailure::new(RestFailureKind::NotConnected, "not connected");
+                Event::RestAnswered { tag, result: Err(failure) }
+            }
             Command::Submit { input_id, .. } => {
                 let reason = "not connected to a gateway".to_owned();
                 let event = GatewayEvent::Submission(SubmissionEvent::NotSent { input_id, reason });
@@ -487,7 +516,7 @@ impl Worker {
             Some(_) => gateway.with_journal(journal),
             None => gateway,
         };
-        let mut conn = Conn { epoch, gateway, driver, inputs: rx, tags: HashMap::new() };
+        let mut conn = Conn { epoch, gateway, driver, inputs: rx, tags: HashMap::new(), rest: HashMap::new() };
         let now = conn.driver.now();
         let mut out = conn.gateway.start(now);
         if self.config.kv_root.is_some() {

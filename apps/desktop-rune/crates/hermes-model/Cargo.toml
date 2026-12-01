@@ -9,12 +9,10 @@ publish.workspace = true
 
 [dependencies]
 hermes-gateway.workspace = true
+hermes-platform.workspace = true
 base64 = "0.22"
 hermes-wire.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-hermes-platform.workspace = true
 
 [lints]
 workspace = true

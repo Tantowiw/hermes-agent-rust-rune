@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Repository tasks: check-portable, gen-contract, check-drift (later record-fixtures, parity-ledger)."
+description = "Repository tasks: check-portable, gen-contract, check-drift, parity-ledger, record-fixtures, golden, packaging."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

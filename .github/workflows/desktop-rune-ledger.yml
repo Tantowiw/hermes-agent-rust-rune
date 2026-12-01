@@ -1,0 +1,73 @@
+# .github/workflows/desktop-rune-ledger.yml
+name: Desktop (Rune) parity ledger
+
+# apps/desktop-rune/PARITY.md lists what the Electron app, the bundled plugins and the gateway
+# offer and where each area stands in the Rune client. It is generated from those sources, so it
+# goes stale whenever upstream gains an area: this check fails until someone decides about the new
+# area (apps/desktop-rune/contract/parity-map.txt) and regenerates it with
+# `cargo xtask parity-ledger`. It is its own cheap workflow because the inputs change far more
+# often than the client does, and the main workflow's three-OS matrix should not run for them.
+
+on:
+  push:
+    branches: [main, "desktop-rune/**"]
+    paths:
+      - "apps/desktop/src/app/**"
+      - "plugins/*/**"
+      - "hermes_cli/web_routers/**"
+      - "apps/shared/src/gateway-contract.openrpc.json"
+      - "apps/desktop-rune/PARITY.md"
+      - "apps/desktop-rune/contract/**"
+      - "apps/desktop-rune/xtask/**"
+      - ".github/workflows/desktop-rune-ledger.yml"
+  pull_request:
+    paths:
+      - "apps/desktop/src/app/**"
+      - "plugins/*/**"
+      - "hermes_cli/web_routers/**"
+      - "apps/shared/src/gateway-contract.openrpc.json"
+      - "apps/desktop-rune/PARITY.md"
+      - "apps/desktop-rune/contract/**"
+      - "apps/desktop-rune/xtask/**"
+      - ".github/workflows/desktop-rune-ledger.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-rune-ledger-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ledger:
+    name: parity ledger
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop-rune
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+
+      # xtask only: no workspace crate is built for this.
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      - name: Restore cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/desktop-rune/target
+          key: cargo-desktop-rune-ledger-${{ hashFiles('apps/desktop-rune/Cargo.lock', 'apps/desktop-rune/rust-toolchain.toml') }}
+          restore-keys: cargo-desktop-rune-ledger-
+
+      - name: parity ledger
+        run: cargo xtask parity-ledger --check

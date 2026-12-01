@@ -66,3 +66,90 @@ server-request clarify
 server-request sudo
 server-request secret
 server-request display.install.sudo
+
+# Fase 2b: what Prompt 1 hands the later prompts (REST is untyped JSON; these are the RPC families).
+# Onboarding and setup (Prompt 7), profiles (Prompt 5), capabilities and vault (Prompt 6), projects
+# (Prompt 11), subagents and usage (Prompt 10), session operations (Prompt 8).
+# `commands.catalog` and `model.options` are typed above; the policy for what a typed result
+# requires is in crates/hermes-wire/src/lib.rs.
+legacy onboarding.state
+legacy onboarding.start
+legacy onboarding.skip
+legacy onboarding.set_run
+legacy setup.status
+legacy setup.runtime_check
+legacy profiles.describe
+legacy profiles.configure
+legacy profiles.create
+legacy vault.list
+legacy vault.add
+legacy vault.remove
+legacy vault.lock
+legacy vault.unlock
+legacy vault.sources
+legacy vault.source.set
+legacy vault.preview.fill
+legacy skills.manage
+legacy skills.reload
+legacy toolsets.list
+legacy tools.list
+legacy tools.show
+legacy tools.configure
+legacy mcp.catalog
+legacy mcp.servers.list
+legacy mcp.servers.add
+legacy mcp.servers.remove
+legacy mcp.servers.test
+legacy mcp.servers.status
+legacy mcp.servers.set_api_key
+legacy mcp.servers.oauth.start
+legacy mcp.servers.oauth.poll
+legacy mcp.servers.oauth.callback
+legacy mcp.servers.oauth.cancel
+legacy projects.list
+legacy projects.get
+legacy projects.create
+legacy projects.update
+legacy projects.delete
+legacy projects.archive
+legacy projects.set_active
+legacy projects.set_primary
+legacy projects.add_folder
+legacy projects.remove_folder
+legacy projects.tree
+legacy projects.for_cwd
+legacy projects.project_sessions
+legacy projects.discover_repos
+legacy projects.record_repos
+legacy project.facts
+legacy subagent.list
+legacy subagent.roster
+legacy subagent.tail
+legacy subagent.steer
+legacy subagent.interrupt
+legacy usage.bars
+legacy insights.get
+legacy session.context_breakdown
+canonical session.account_usage
+# Branch, compress, rewind and workspace are operations of `session.mutate` (typed above): the
+# session authority answers -32601 to `session.branch`, `.branch_whole`, `.branch_stored`,
+# `.compress`, `.cwd.set` and `.workspace.move` (recorded, crates/hermes-wire/tests/recorded_2b.rs);
+# Electron rewrites those names into mutations too (apps/desktop/src/api/canonical-protocol.ts).
+
+# Events of those prompts
+event subagent.start
+event subagent.progress
+event subagent.thinking
+event subagent.tool
+event subagent.complete
+event subagent.spawn_requested
+event projects.changed
+event skills.changed
+event onboarding.ended
+event setup.ready
+
+# Server requests of those prompts (the cards are built in the prompt that names them)
+server-request setup_beat
+server-request vault.unlock_prompt
+server-request vault.save_login
+server-request vault.code

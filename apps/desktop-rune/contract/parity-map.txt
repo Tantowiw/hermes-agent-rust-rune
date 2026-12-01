@@ -1,0 +1,307 @@
+# The decisions behind PARITY.md (`cargo xtask parity-ledger`): one `<kind> <key> | <status> | <note>` per area
+# the scan finds. Kinds: app (apps/desktop/src/app), plugin (plugins/*), method (gateway method family),
+# request (server request), rest (hermes_cli/web_routers). Status: `done <fase>`, `phase <fase> [P<n>]`
+# (a target phase; for 2b the prompt of FASE2B-PROMPTS.md), `out` (out of scope: Webapp stays the way),
+# `unscheduled`, or `server` (exists only on the server). A new area upstream has no line here: the
+# check fails until someone decides. First mapping made 2026-12-01 by an agent: the owner reviews it.
+app agents | unscheduled | Agents surface (agents.*).
+app artifacts | phase 8 | Artifacts (§4.1: Fase 6–8).
+app capabilities/catalog | out | Marketplace catalog: via Webapp (Prompt 6 records it as remaining).
+app capabilities/connectors | out | Connectors beyond MCP: via Webapp.
+app capabilities/index | phase 2b P6 | Capabilities page shell, per profile.
+app capabilities/mcp | phase 2b P6 | MCP servers: list/add/remove/test/status/OAuth.
+app capabilities/plugins | out | Third-party/JS plugins (D2): not supported.
+app capabilities/primitives | phase 2b P3 | Form/list primitives: the form kit.
+app capabilities/scope | phase 2b P6 | Profile scope selector.
+app capabilities/skills | phase 2b P6 | Skills: list, enable, manage, reload.
+app capabilities/toolsets | phase 2b P6 | Toolsets and tools.
+app capabilities/ui | phase 2b P3 | Shared UI of the capabilities pages: the form kit.
+app chat/browser | phase 6 | Browser pop-out and preview handoff.
+app chat/built | unscheduled | Built-in tour.
+app chat/chat | done 2a | Chat surface state.
+app chat/close | done 2a | Closing a session tab (Command::Unwatch: Prompt 8).
+app chat/composer | phase 2b P9 | Composer: 2a base done; the rest (file dialog, large paste, history, queue edit) is Prompt 9.
+app chat/history | phase 2b P9 | Input history window.
+app chat/hooks | done 2a | Chat hooks (transcript, runtime).
+app chat/index | done 2a | Chat page.
+app chat/intro | unscheduled | Intro visibility.
+app chat/new | phase 2b P12 | New-session tab/drag; multi-window belongs to Prompt 12.
+app chat/pane | phase 2b P12 | Pane mirroring between windows.
+app chat/perf | unscheduled | Perf probe (developer tool).
+app chat/pr | phase 6 | Pull-request tag (git).
+app chat/preview | phase 6 | Web preview tiles (D1: not in-app).
+app chat/profile | phase 2b P5 | Profile tag on a session.
+app chat/resume | done 2a | Resume-exhausted overlay: the gateway reconnect/replay of Fase 1–2a.
+app chat/reuse | phase 2b P12 | Reuse a draft tab.
+app chat/right-rail | phase 2b P10 | Right rail of the chat (subagents, todos, usage).
+app chat/route | phase 2b P12 | Route/tile state of sessions in windows.
+app chat/runtime | done 2a | Runtime repository: hermes-model.
+app chat/scroll | done 2a | Scroll-to-bottom.
+app chat/session | phase 2b P8 | Session tile actions (branch, rewind, workspace, pin).
+app chat/short | unscheduled | Repro harness.
+app chat/sidebar | phase 2b P11 | Sidebar: grouping, search, filter, pins.
+app chat/surface | done 2a | Surface variables.
+app chat/thread | done 2a | Thread loading.
+app chat/tile | phase 2b P12 | Tile zone host (split windows).
+app chat/tour | unscheduled | Tour marker.
+app chat/transcript | done 2a | Transcript backfill, fold identity, receipt turns.
+app chat/use | done 2a | Composer submit and chat hooks.
+app command-center | unscheduled | Command center (§4.1).
+app command-palette | phase 2b P12 | Command palette (⌘K).
+app context-menu | phase 2b P8 | Context menus: message and session actions.
+app contrib | out | Plugin contribution surfaces (D2); host panes arrive with the feature that needs one.
+app cron | phase 3 | Cron / routines.
+app floating-hud | out | HUD overlay (§8).
+app gateway | phase 2b P3 | Gateway/connection UI.
+app hooks | done 2a | Shared hooks.
+app hud | out | HUD overlay (§8).
+app index | done 2a | App root.
+app layout-constants | done 2a | Layout constants.
+app learning | unscheduled | Learning.
+app master-detail | phase 2b P3 | Master/detail layout of Settings.
+app messaging | out | Messaging platform setup: via Webapp (§4.1).
+app model-picker-overlay | phase 2b P5 | Model picker as an overlay.
+app model-visibility-overlay | phase 2b P5 | Model visibility.
+app open-session | phase 2b P12 | Open a session (window/route).
+app overlays | phase 2b P12 | Overlay host.
+app page-search-shell | out | Find in page (§8).
+app pet-generate | phase 8 | Pets (generate).
+app pet-overlay | phase 8 | Pet overlay (§8: out of scope until Fase 8).
+app profiles | phase 2b P5 | Profiles: list, create, rename, delete.
+app quick-entry | unscheduled | Quick entry window.
+app retirement-view | unscheduled | Retirement view (old engine).
+app right-sidebar/file | phase 6 | File actions.
+app right-sidebar/files | phase 6 | File browser.
+app right-sidebar/index | phase 2b P10 | Right sidebar shell.
+app right-sidebar/review | phase 6 | Git review.
+app right-sidebar/store | phase 2b P10 | Right sidebar state.
+app right-sidebar/terminal | phase 5 | Terminal.
+app routes | phase 2b P3 | Routes: Route in hermes-model.
+app session | phase 2b P8 | Session state cache and workspace target.
+app session-import | phase 8 | Session import (§4.1).
+app session-picker-overlay | phase 2b P12 | Session picker overlay.
+app session-switcher | phase 2b P12 | Session switcher (shortcuts).
+app settings/about | done 2a | About: version and update check.
+app settings/appearance | phase 2b P4 | Appearance: theme, chat font, locale.
+app settings/aux | phase 2b P5 | Aux task rows (remaining of Prompt 5 if time is short).
+app settings/backup | out | Backup/transfer: via Webapp.
+app settings/billing | out | Billing: via Webapp.
+app settings/browser | unscheduled | Browser real-profile panel.
+app settings/chat | phase 2b P4 | Chat font.
+app settings/cloud | out | Hermes Cloud (not used).
+app settings/combobox | phase 2b P3 | Combobox of the form kit.
+app settings/computer | unscheduled | Computer-use panel.
+app settings/config | phase 2b P4 | Config + schema forms.
+app settings/connections | phase 2b P3 | Connections registry.
+app settings/constants | phase 2b P4 | Settings constants.
+app settings/credential | phase 2b P4 | Credential key UI.
+app settings/custom | phase 2b P5 | Custom endpoints.
+app settings/delegation | phase 2b P5 | Delegation routing (remaining if time is short).
+app settings/env | phase 2b P4 | Env credentials.
+app settings/fallback | phase 2b P5 | Fallback models.
+app settings/field | phase 2b P4 | Field copy.
+app settings/gateway | phase 2b P3 | Gateway settings (SSH hosts, launch mode).
+app settings/helpers | phase 2b P4 | Settings helpers.
+app settings/hud | out | HUD modifier (§8).
+app settings/index | phase 2b P4 | Settings page shell.
+app settings/keybind | phase 2b P12 | Keybindings.
+app settings/keychain | unscheduled | Keychain encryption of secrets (the store keeps plain; sealed envelopes are read-only).
+app settings/keys | phase 2b P5 | Provider keys.
+app settings/local | unscheduled | Local models.
+app settings/managed | phase 7 | Managed updates (auto-update).
+app settings/memory | unscheduled | Memory providers.
+app settings/minimize | phase 7 | Minimize to tray.
+app settings/model | phase 2b P5 | Model settings.
+app settings/moved | phase 2b P4 | Moved-setting notices.
+app settings/notifications | unscheduled | Notifications.
+app settings/onboarding | phase 2b P7 | Onboarding settings: resume from Settings.
+app settings/other | phase 2b P4 | Other config subpages.
+app settings/pet | phase 8 | Pet settings.
+app settings/plugin | out | Plugin settings (D2).
+app settings/primitives | phase 2b P3 | Settings primitives.
+app settings/profile | phase 2b P5 | Profile settings.
+app settings/providers | phase 2b P5 | Providers.
+app settings/quick | unscheduled | Quick entry settings.
+app settings/screenshot | unscheduled | Screenshot settings.
+app settings/searchable | phase 2b P4 | Searchable settings index.
+app settings/sessions | phase 2b P11 | Sessions settings.
+app settings/settings | phase 2b P4 | Settings common.
+app settings/shared | phase 2b P4 | Shared settings pieces.
+app settings/ssh | phase 2b P3 | SSH host settings.
+app settings/stale | phase 2b P4 | Stale settings notices.
+app settings/subpage | phase 2b P4 | Settings subpages.
+app settings/subpages | phase 2b P4 | Settings subpages.
+app settings/terminal | phase 5 | Terminal settings.
+app settings/test | phase 2b P4 | Test helpers.
+app settings/toolset | phase 2b P6 | Toolset settings.
+app settings/types | phase 2b P4 | Settings types.
+app settings/uninstall | unscheduled | Uninstall.
+app settings/update | done 2a | Update settings: the manual check.
+app settings/use | phase 2b P4 | Settings hooks.
+app settings/vault | phase 2b P6 | Vault.
+app settings/voice | phase 6 | Voice settings.
+app settings/web | unscheduled | Web search settings.
+app settings/webapp | done 2a | Webapp access: the 'Open Settings' fallback.
+app shell/approval | done 2a | Approval mode menu.
+app shell/butterbar | done 2a | Butterbar notices.
+app shell/context | phase 2b P10 | Context usage panel.
+app shell/gateway | done 2a | Gateway menu panel: the connection picker.
+app shell/group | out | Group chat setter (legacy engine, §8).
+app shell/hooks | done 2a | Shell hooks.
+app shell/local | phase 2b P7 | Local setup menu row (offer to install).
+app shell/model | phase 2b P5 | Model menu: catalog, edit, reasoning.
+app shell/prompt | phase 2b P10 | Prompt-cache status bar.
+app shell/reasoning | phase 2b P5 | Reasoning menu.
+app shell/sidebar | done 2a | Sidebar label.
+app shell/statusbar | phase 2b P10 | Statusbar controls.
+app shell/system | phase 2b P10 | System resources statusbar.
+app shell/terms | unscheduled | Terms butterbar.
+app shell/titlebar | phase 2b P3 | Titlebar.
+app shell/use | phase 2b P5 | Model menu controller.
+app shell/wslg | phase 7 | WSLg window controls.
+app starmap | unscheduled | Starmap.
+app types | done 2a | Shared types.
+app update-error-report | done 2a | Update error report.
+app updates-overlay | done 2a | Updates overlay: the manual check.
+app wake-indicator | out | Wake indicator (§8).
+app webhooks | unscheduled | Webhooks.
+plugin browser | server | Browser tools: server.
+plugin computer_use | server | Computer-use tools: server.
+plugin config_backends | server | Config storage backends: server.
+plugin context_engine | server | Context engines: server.
+plugin cron_providers | server | Cron providers: server (client: phase 3).
+plugin dashboard_auth | server | Dashboard auth: server; the client uses tickets and OAuth (Fase 1).
+plugin delegation | server | Delegation: server.
+plugin disk-cleanup | server | Disk cleanup: server.
+plugin hermes-achievements | unscheduled | Achievements.
+plugin image_gen | server | Image generation: server.
+plugin kanban | unscheduled | Kanban dispatcher (cron/AGENTS.md).
+plugin memory | server | Memory plugins: server.
+plugin model-providers | server | Model providers: server; the client reads model.options (Prompt 5).
+plugin platforms | out | Messaging platform adapters: server; their setup is via Webapp.
+plugin security-guidance | server | Security guidance: server.
+plugin video_gen | server | Video generation: server.
+plugin web | server | Web tools: server.
+method agents | unscheduled | 
+method approval | done 2a | 
+method billing | out | Billing: via Webapp.
+method bot_delivery | phase 3 | Bot Mode.
+method bot_relay | phase 3 | Bot Mode.
+method browser | unscheduled | 
+method clarify | done 2a | 
+method cli | unscheduled | 
+method client | done 1 | 
+method clipboard | unscheduled | 
+method command | phase 2b P9 | Slash commands.
+method commands | phase 2b P9 | commands.catalog.
+method complete | done 2a | Completion (cache: Prompt 9).
+method config | done 1 | Config RPC; the forms are Prompt 4.
+method connection | phase 2b P3 | 
+method connectors | out | Connectors: via Webapp.
+method cron | phase 3 | 
+method delegation | phase 2b P5 | Delegation routing.
+method diagnostics | unscheduled | 
+method display | unscheduled | Only display.install.sudo is a server request (2a).
+method file | done 2a | file.attach.
+method free_tier | out | Free tier: via Webapp.
+method gateway | done 1 | 
+method groups | out | Group chat engine (legacy, §8).
+method handoff | phase 8 | 
+method i18n | phase 2b P2 | 
+method image | done 2a | image.attach_bytes.
+method input | unscheduled | 
+method insights | phase 2b P10 | 
+method learning | unscheduled | 
+method llm | unscheduled | 
+method machine | unscheduled | 
+method mcp | phase 2b P6 | 
+method message | unscheduled | 
+method model | phase 2b P5 | model.options is used since 2a.
+method onboarding | phase 2b P7 | 
+method paste | phase 2b P9 | 
+method pdf | phase 2b P9 | 
+method pet | phase 8 | Thumbnails: Fase 3.
+method ping | done 1 | 
+method plugins | out | Plugins (D2).
+method preview | phase 6 | Preview (D1: not in-app).
+method process | unscheduled | 
+method profiles | phase 2b P5 | profiles.list since Fase 1.
+method project | phase 2b P11 | 
+method projects | phase 2b P11 | 
+method prompt | done 2a | 
+method reload | phase 2b P6 | Reload skills/MCP.
+method request | done 1 | request.cancel.
+method rollback | unscheduled | Filesystem checkpoints.
+method session | phase 2b P8 | list/create/resume/mutate/steer/interrupt since 2a; branch, rewind, compress, workspace are Prompt 8.
+method setup | phase 2b P7 | 
+method shared_metrics | unscheduled | 
+method shell | unscheduled | 
+method skills | phase 2b P6 | skills.manage, skills.reload.
+method slash | phase 2b P9 | 
+method spawn_tree | phase 2b P10 | 
+method subagent | phase 2b P10 | 
+method subscription | out | Subscription: via Webapp.
+method system | unscheduled | 
+method terminal | phase 5 | 
+method tools | phase 2b P6 | 
+method toolsets | phase 2b P6 | 
+method usage | phase 2b P10 | 
+method vault | phase 2b P6 | 
+method verification | unscheduled | 
+method voice | phase 6 | 
+method wake | out | Wake indicator (§8).
+request approval | done 2a | Folder/site approvals: Prompt 9.
+request clarify | done 2a | 
+request display.install.sudo | done 2a | 
+request preview.act | unscheduled | 
+request preview.read | unscheduled | 
+request secret | done 2a | 
+request setup_beat | unscheduled | 
+request sudo | done 2a | 
+request terminal.read | unscheduled | 
+request theme.apply | unscheduled | 
+request theme.pick | unscheduled | 
+request tour | unscheduled | 
+request vault.code | unscheduled | 
+request vault.save_login | unscheduled | 
+request vault.unlock_prompt | unscheduled | 
+request window.read | unscheduled | 
+rest actions | unscheduled | Dashboard actions.
+rest analytics | unscheduled | Analytics.
+rest audio | phase 6 | Voice.
+rest backend_migration | out | Backend migration.
+rest chat_workspaces | phase 2b P8 | Workspaces.
+rest chat_ws | done 1 | WebSocket transport (hermes-gateway).
+rest chat_ws_errors | done 1 | WebSocket errors.
+rest config_env | phase 2b P4 | Config and env.
+rest cron | phase 3 | Cron.
+rest dashboard_ui | out | Webapp dashboard UI.
+rest delegation | phase 2b P5 | Delegation.
+rest desktop_plugins | out | Desktop plugins (D2).
+rest display | unscheduled | Display.
+rest files | phase 6 | Files.
+rest gateway_connections | out | Server copy of the shared store; the client reads the file.
+rest gateway_connections_reach | phase 2b P3 | Connection reachability test.
+rest git | phase 6 | Git.
+rest local_models | unscheduled | Local models.
+rest mcp | phase 2b P6 | MCP.
+rest memory_providers | unscheduled | Memory providers.
+rest messaging | out | Messaging setup: via Webapp.
+rest messaging_relay | out | Messaging relay.
+rest models | phase 2b P5 | Models.
+rest oauth | phase 2b P5 | Provider OAuth.
+rest ops | unscheduled | Ops.
+rest peer | out | Peer protocol (server to server).
+rest profiles | phase 2b P5 | Profiles.
+rest sessions | phase 2b P11 | Stored-session REST (sidebar backfill, search).
+rest shared_metrics | unscheduled | Shared metrics.
+rest skills | phase 2b P6 | Skills.
+rest status | done 2b P1 | GET /api/status through the model and the bridge (Prompt 1).
+rest status_public | out | Public status.
+rest tools | phase 2b P6 | Tools.
+rest transfer | out | Backup/transfer: via Webapp.
+rest ui_preferences | done 2a | Shared file; the client reads it directly.
+rest uploads | phase 6 | Uploads.
+rest webapp | done 2a | Open the Webapp.
+rest webapp_access | done 2a | Webapp access.
+rest webapp_relay_proxy | out | Webapp relay proxy.

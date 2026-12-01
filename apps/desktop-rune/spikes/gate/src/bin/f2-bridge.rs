@@ -241,6 +241,7 @@ fn app(
         frame(&mut rt, &mut seen);
     }
     ok("recovered by itself", format!("{:.1} s via {:?}", t.elapsed().as_secs_f64(), &seen[from..]));
+    rest_through_the_app(&mut rt, &mut seen, &frame)?;
     if prompts {
         answer_prompts(&mut rt, &mut seen, &frame, &sid)?;
     } else {
@@ -280,6 +281,72 @@ where
             return Err(format!("{what}: the gateway refused it: {why}"));
         }
         frame(rt, seen);
+    }
+    Ok(())
+}
+
+/// The gateway's HTTP API through the model and the bridge, as a Settings page asks for it: a read
+/// of the status and of the config, several reads at once (each takes a ticket of its own: a
+/// ticket used twice is a 401), a read scoped to a profile, and a route this gateway does not
+/// serve.
+fn rest_through_the_app(
+    rt: &mut Runtime<App>,
+    seen: &mut Vec<String>,
+    frame: &dyn Fn(&mut Runtime<App>, &mut Vec<String>),
+) -> R<()> {
+    use hermes_gateway::RestRequest;
+    use hermes_model::RestSlot;
+    let ask = |rt: &mut Runtime<App>, slot: &str, path: &str| {
+        let (slot, request) = (RestSlot::new(slot), RestRequest::get(path));
+        rt.update(move |s, _| s.dispatch(Event::AskRest { slot, request }));
+    };
+    let settled = |s: &App, slot: &str| {
+        s.model
+            .rest
+            .slot(&RestSlot::new(slot))
+            .is_some_and(|st| !st.loading && (st.value.is_some() || st.failure.is_some()))
+    };
+    // Six reads in flight together: three paths, twice each under their own slots.
+    let reads = [
+        ("status", "/api/status"),
+        ("config", "/api/config"),
+        ("config:default", "/api/config?profile=default"),
+        ("status-b", "/api/status"),
+        ("config-b", "/api/config"),
+        ("profiles", "/api/profiles"),
+    ];
+    let started = Instant::now();
+    for (slot, path) in reads {
+        ask(rt, slot, path);
+    }
+    until(rt, seen, frame, "the REST reads answer", |s| reads.iter().all(|(slot, _)| settled(s, slot)))?;
+    for (slot, path) in reads {
+        let state = rt.state.model.rest.slot(&RestSlot::new(slot)).ok_or("slot missing")?;
+        if let Some(failure) = &state.failure {
+            return Err(format!("GET {path} failed: {failure:?} ({})", failure.message));
+        }
+        let value = &state.value.as_ref().ok_or("no value")?.0;
+        if !(value.is_object() || value.is_array()) {
+            return Err(format!("GET {path} answered {value}"));
+        }
+    }
+    ok("REST reads (6 at once, 3 profiles' routes)", format!("{:.1} s", started.elapsed().as_secs_f64()));
+    let config_keys = rt
+        .state
+        .model
+        .rest
+        .slot(&RestSlot::new("config"))
+        .and_then(|s| s.value.as_ref())
+        .map_or(0, |v| v.0.as_object().map_or(0, serde_json::Map::len));
+    ok("GET /api/config", format!("{config_keys} keys"));
+
+    // A route the gateway lacks: the page can tell, and say so.
+    ask(rt, "missing", "/api/this-route-does-not-exist");
+    until(rt, seen, frame, "the missing route answers", |s| settled(s, "missing"))?;
+    let missing = rt.state.model.rest.slot(&RestSlot::new("missing")).and_then(|s| s.failure.clone());
+    match missing {
+        Some(f) if f.is_unserved() => ok("a missing route is 'unserved'", format!("{:?} {:?}", f.kind, f.status)),
+        other => return Err(format!("a missing route should be unserved, got {other:?}")),
     }
     Ok(())
 }

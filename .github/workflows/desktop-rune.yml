@@ -124,6 +124,12 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo xtask check-drift
 
+      # PARITY.md must match what the repository holds and the decisions in contract/parity-map.txt
+      # (the workflow desktop-rune-ledger runs the same check when only upstream sources change).
+      - name: parity ledger
+        if: runner.os == 'Linux'
+        run: cargo xtask parity-ledger --check
+
       # platform/native/tests/control.rs replays the control-socket vectors against the gateway's
       # own GatewayControlServer (POSIX only): the repo's Python with Hermes's base dependencies
       # exactly as uv.lock resolves them (overrides included), so a new import on that path never

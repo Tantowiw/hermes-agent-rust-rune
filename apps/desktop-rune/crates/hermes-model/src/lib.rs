@@ -33,14 +33,16 @@
 pub mod composer;
 pub mod edits;
 pub mod prompts;
+pub mod rest;
 pub mod sessions;
 pub mod transcript;
 pub mod update;
 
 use composer::{AttachItem, BusyLoad, CompletionKind, Composer, Control, FileData, SendHow};
 use edits::{Edit, ModelCatalog, ModelConfirm, PendingEdit, Retained};
-use hermes_gateway::{GatewayEvent, Status, SubmissionEvent};
+use hermes_gateway::{GatewayEvent, RestRequest, Status, SubmissionEvent};
 use hermes_wire::EventFrame;
+pub use rest::{RestFailure, RestFailureKind, RestOutcome, RestSlot, RestState, RestTag};
 use serde_json::{Map, Value, json};
 pub use sessions::{ListPage, SessionList};
 use std::collections::BTreeMap;
@@ -299,6 +301,12 @@ pub enum Command {
         method: &'static str,
         params: Value,
     },
+    /// A call of the gateway's HTTP API; the answer comes back as [`Event::RestAnswered`] with
+    /// `tag`. Which credential it carries is the bridge's business (see [`rest`]).
+    Rest {
+        tag: RestTag,
+        request: RestRequest,
+    },
     /// Keep this session subscribed across reconnects (`Gateway::watch`), from this cursor.
     Watch {
         session_id: String,
@@ -362,6 +370,17 @@ pub enum Event {
     Answered {
         tag: Tag,
         result: Result<Value, Failure>,
+    },
+    /// A page asks for REST data: `slot` names it, and its newest ask is the only one whose answer
+    /// counts.
+    AskRest {
+        slot: RestSlot,
+        request: RestRequest,
+    },
+    /// The answer to a [`Command::Rest`].
+    RestAnswered {
+        tag: RestTag,
+        result: RestOutcome,
     },
     OpenSession {
         session_id: String,
@@ -568,6 +587,8 @@ pub struct State {
     /// Journal keys whose entry did not parse (kept until discarded).
     pub unreadable: Vec<String>,
     pub requests: Vec<Request>,
+    /// What pages asked of the gateway's HTTP API, by slot.
+    pub rest: RestState,
     /// Which connection answers belong to: moves when the user picks another.
     epoch: u64,
 }
@@ -596,7 +617,7 @@ impl State {
 }
 
 /// A JSON value's shape: `{3 keys}`, `[2 items]`, `<12 chars>`.
-struct Shape<'a>(&'a Value);
+pub(crate) struct Shape<'a>(pub(crate) &'a Value);
 
 impl fmt::Debug for Shape<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -633,6 +654,9 @@ impl fmt::Debug for Command {
                 .field("method", method)
                 .field("params", &Shape(params))
                 .finish(),
+            Command::Rest { tag, request } => {
+                f.debug_struct("Rest").field("tag", tag).field("request", request).finish()
+            }
             Command::Watch { session_id, cursor } => {
                 f.debug_struct("Watch").field("session_id", session_id).field("cursor", cursor).finish()
             }
@@ -680,6 +704,14 @@ impl fmt::Debug for Event {
                 .debug_struct("Answered")
                 .field("tag", tag)
                 .field("result", &result.as_ref().map(Shape).map_err(|e| (e.code, Len(&e.message))))
+                .finish(),
+            Event::AskRest { slot, request } => {
+                f.debug_struct("AskRest").field("slot", slot).field("request", request).finish()
+            }
+            Event::RestAnswered { tag, result } => f
+                .debug_struct("RestAnswered")
+                .field("tag", tag)
+                .field("result", &result.as_ref().map(|v| Shape(&v.0)))
                 .finish(),
             Event::OpenSession { session_id } => f.debug_struct("OpenSession").field("session_id", session_id).finish(),
             Event::DraftChanged { session_id, text } => {
@@ -819,6 +851,7 @@ impl fmt::Debug for State {
             .field("inputs", &self.inputs)
             .field("recovered", &self.recovered)
             .field("requests", &requests)
+            .field("rest", &self.rest)
             .finish()
     }
 }
@@ -866,6 +899,12 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         Event::Answered { tag, result } => {
             if tag.epoch() == state.epoch {
                 answered(state, tag, result, &mut out);
+            }
+        }
+        Event::AskRest { slot, request } => rest::ask(state, slot, request, &mut out),
+        Event::RestAnswered { tag, result } => {
+            if tag.epoch == state.epoch {
+                rest::answered(state, &tag, result);
             }
         }
         Event::OpenSession { session_id } => {

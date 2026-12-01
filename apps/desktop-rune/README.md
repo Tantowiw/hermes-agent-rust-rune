@@ -60,6 +60,32 @@ Check the portable core (add `--install` to fetch the iOS and Android std):
 cargo xtask check-portable
 ```
 
+## The parity ledger and the recordings
+
+`PARITY.md` lists what the Electron app, the bundled plugins and the gateway offer and where each
+area stands here (a phase, "out of scope", or "not scheduled"). It is generated, and the decision
+about each area is in `contract/parity-map.txt`:
+
+```bash
+cargo xtask parity-ledger           # regenerate PARITY.md
+cargo xtask parity-ledger --check   # what CI runs: fails on a stale ledger or an area with no decision
+```
+
+A new area upstream has no line in the map, so the check fails (workflow `desktop-rune-ledger`)
+until someone gives it a status.
+
+`crates/hermes-wire/tests/fixtures/` holds real frames and HTTP answers recorded from an isolated
+gateway (a temporary `HERMES_HOME` and `HOME`, a mock LLM; nothing of the user's is touched):
+
+```bash
+cargo xtask record-fixtures --hermes PATH             # recorded.json (Fase 1 and 2a flows)
+cargo xtask record-fixtures --part 2b --hermes PATH   # recorded-2b.json and recorded-rest.json
+```
+
+`PATH` is a launcher for this checkout's Hermes (`PYTHONPATH=<checkout> python3 -m hermes_cli.main`
+from a Python with Hermes's dependencies); without it the installed Hermes is used, which may not
+serve every method.
+
 ## Bumping Rune
 
 Rune is pre-release. `rune`, `rune-kit` and every `[patch.crates-io]` entry in `Cargo.toml` use

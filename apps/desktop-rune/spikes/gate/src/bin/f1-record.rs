@@ -8,9 +8,15 @@
 //! `manual`) or a clarify question. Every frame the socket carries both ways is kept, in order,
 //! as the wire had it; only the run's temporary paths are replaced by `$ROOT`.
 //!
+//! Two recordings: the Fase 1/2a flows (`recorded.json`), and with `--part 2b` the families Fase 2b
+//! builds on (`recorded-2b.json`: onboarding, setup, profiles, vault, skills, tools, MCP, projects,
+//! subagents, usage and the session operations) together with the gateway's HTTP API answers
+//! (`recorded-rest.json`, via `--rest-out`: what the Settings pages read).
+//!
 //! ```text
-//! cargo xtask record-fixtures                      # = this binary with --out <the fixture>
+//! cargo xtask record-fixtures                      # both parts, each into its own fixture
 //! cargo run -p spike-gate --bin f1-record -- --out /tmp/recorded.json [--hermes PATH]
+//! cargo run -p spike-gate --bin f1-record -- --part 2b --out /tmp/2b.json --rest-out /tmp/rest.json
 //! ```
 
 use hermes_gateway::{CallId, Gateway, GatewayConfig, GatewayEvent, Output, Status};
@@ -58,6 +64,8 @@ struct Run {
     events: Vec<GatewayEvent>,
     /// Every frame, in wire order: `("in" | "out", text)`.
     frames: Vec<(&'static str, String)>,
+    /// The HTTP API calls made (`--part 2b`): request and what came back.
+    rest: Vec<Value>,
 }
 
 impl Run {
@@ -136,6 +144,31 @@ impl Run {
             }
         }
         Err(format!("{method}: no answer"))
+    }
+
+    /// One HTTP API read through the gateway client (a ticket of its own), kept as it came back.
+    async fn get(&mut self, path: &str) -> R<()> {
+        use hermes_gateway::RestRequest;
+        let (id, out) = self.gw.request(self.driver.now(), RestRequest::get(path));
+        let from = self.events.len();
+        self.apply(out);
+        self.until(from, 70, |evs| evs.iter().any(|e| matches!(e, GatewayEvent::Rest { id: i, .. } if *i == id)))
+            .await?;
+        let result = self.events[from..].iter().find_map(|e| match e {
+            GatewayEvent::Rest { id: i, result } if *i == id => Some(result.clone()),
+            _ => None,
+        });
+        let record = match result.ok_or("no REST answer")? {
+            Ok(body) => json!({"method": "GET", "path": path, "status": 200, "body": body.0}),
+            Err(hermes_gateway::RestError::Status { status, body }) => {
+                let body = serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body));
+                json!({"method": "GET", "path": path, "status": status, "body": body})
+            }
+            Err(e) => return Err(format!("GET {path}: {e}")),
+        };
+        println!("  GET {path:<34} {}", record["status"]);
+        self.rest.push(record);
+        Ok(())
     }
 
     /// The latest frame of `sid` of kind `kind` after `from`.
@@ -263,7 +296,9 @@ impl Run {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let Some(out) = arg("--out").map(PathBuf::from) else {
-        eprintln!("usage: f1-record --out <recorded.json> [--hermes PATH]");
+        eprintln!(
+            "usage: f1-record --out <recorded.json> [--part 2b [--rest-out <recorded-rest.json>]] [--hermes PATH]"
+        );
         std::process::exit(2);
     };
     let mut iso = Isolation::new("hermes-record", arg("--hermes").map(PathBuf::from));
@@ -274,7 +309,14 @@ async fn main() {
     };
     let root = iso.root.clone();
     iso.cleanup();
-    match outcome.and_then(|(found, frames)| write(&out, &root, &found, frames)) {
+    let rest_out = arg("--rest-out").map(PathBuf::from);
+    let written = outcome.and_then(|(found, frames, rest)| {
+        if let Some(path) = rest_out {
+            write_rest(&path, &root, &found, &rest)?;
+        }
+        write(&out, &root, &found, frames)
+    });
+    match written {
         Ok(summary) => {
             println!("{summary}");
             std::process::exit(0);
@@ -286,7 +328,7 @@ async fn main() {
     }
 }
 
-async fn run(iso: &mut Isolation) -> R<(String, Vec<(&'static str, String)>)> {
+async fn run(iso: &mut Isolation) -> R<(String, Vec<(&'static str, String)>, Vec<Value>)> {
     let (_, facts) = iso.resolve().await?;
     let version = iso
         .hermes
@@ -311,14 +353,19 @@ async fn run(iso: &mut Isolation) -> R<(String, Vec<(&'static str, String)>)> {
         rx,
         events: Vec::new(),
         frames: Vec::new(),
+        rest: Vec::new(),
     };
     let out = r.gw.start(r.driver.now());
     r.apply(out);
     r.until(0, 300, |evs| evs.iter().any(|e| matches!(e, GatewayEvent::Status(Status::Ready)))).await?;
-    scenario(&mut r, &iso.home()).await?;
+    if arg("--part").as_deref() == Some("2b") {
+        scenario_2b(&mut r, &iso.home()).await?;
+    } else {
+        scenario(&mut r, &iso.home()).await?;
+    }
     let out = r.gw.stop(r.driver.now());
     r.apply(out);
-    Ok((found, r.frames))
+    Ok((found, r.frames, r.rest))
 }
 
 async fn scenario(r: &mut Run, home: &std::path::Path) -> R<()> {
@@ -449,6 +496,182 @@ async fn scenario(r: &mut Run, home: &std::path::Path) -> R<()> {
             break;
         }
     }
+    Ok(())
+}
+
+/// What Fase 2b reads and writes, as the pages will: every call is answered by the real gateway
+/// (an error answer is recorded as well). Nothing here needs a password or a real credential:
+/// `vault.add`, `vault.unlock`, `vault.preview.fill`, `mcp.servers.set_api_key` and the MCP OAuth
+/// flow are left to the prompts that build their cards (the recording test lists them).
+async fn scenario_2b(r: &mut Run, home: &std::path::Path) -> R<()> {
+    // The Settings pages' reads over HTTP.
+    for path in [
+        "/api/status",
+        "/api/config",
+        "/api/config/defaults",
+        "/api/config/schema",
+        "/api/env",
+        "/api/model/info",
+        "/api/model/options",
+        "/api/providers/oauth",
+        "/api/providers/custom-endpoints",
+        "/api/delegation/routing",
+        "/api/skills",
+        "/api/tools/toolsets",
+        "/api/mcp/servers",
+        "/api/mcp/catalog",
+        "/api/profiles",
+    ] {
+        r.get(path).await?;
+    }
+
+    // A session with one answered turn, for the session operations.
+    r.call("runtime.describe", json!({})).await?.ok();
+    let snap = r.call("session.create", json!({"source": "gui", "request_id": "rec2b-create", "cwd": home})).await??;
+    let sid = snap.get("session_id").and_then(Value::as_str).ok_or("no session_id")?.to_owned();
+    r.gw.watch(&sid, None, None);
+    r.turn(&sid, "[pikir] halo", "rec2b-in-1", false).await?;
+    r.turn(&sid, "[pikir] sekali lagi", "rec2b-in-2", false).await?;
+
+    // Onboarding and setup.
+    r.call("onboarding.state", json!({"assume_fresh": true})).await?.ok();
+    r.call("setup.status", json!({})).await?.ok();
+    r.call("setup.runtime_check", json!({})).await?.ok();
+
+    // Profiles.
+    r.call("profiles.describe", json!({})).await?.ok();
+    r.call("profiles.create", json!({"name": "rec-kerja", "description": "profil rekaman"})).await?.ok();
+    r.call("profiles.describe", json!({"name": "rec-kerja"})).await?.ok();
+    r.call("profiles.configure", json!({"name": "rec-kerja", "description": "profil rekaman, diubah"})).await?.ok();
+
+    // Capabilities: vault (read-only), skills, tools, MCP.
+    r.call("vault.sources", json!({})).await?.ok();
+    r.call("vault.list", json!({})).await?.ok();
+    r.call("vault.lock", json!({})).await?.ok();
+    r.call("skills.manage", json!({"action": "list"})).await?.ok();
+    r.call("skills.reload", json!({"session_id": sid})).await?.ok();
+    r.call("toolsets.list", json!({"session_id": sid})).await?.ok();
+    r.call("tools.list", json!({"session_id": sid})).await?.ok();
+    r.call("tools.show", json!({"session_id": sid})).await?.ok();
+    r.call("tools.configure", json!({"session_id": sid, "action": "disable", "names": ["rec-tidak-ada"]})).await?.ok();
+    r.call("mcp.catalog", json!({})).await?.ok();
+    r.call("mcp.servers.list", json!({})).await?.ok();
+    r.call("mcp.servers.add", json!({"name": "rec-stdio", "config": {"command": "false", "args": []}})).await?.ok();
+    r.call("mcp.servers.list", json!({})).await?.ok();
+    r.call("mcp.servers.status", json!({})).await?.ok();
+    r.call("mcp.servers.test", json!({"name": "rec-stdio"})).await?.ok();
+    r.call("mcp.servers.remove", json!({"name": "rec-stdio"})).await?.ok();
+
+    // Projects, over a folder of the isolated home.
+    let folder = home.join("proyek-rekaman");
+    std::fs::create_dir_all(folder.join("sub")).map_err(|e| e.to_string())?;
+    let created = r.call("projects.create", json!({"name": "Rekaman", "folders": [folder]})).await?.ok();
+    let id = created
+        .as_ref()
+        .and_then(|c| c.pointer("/project/id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_default();
+    r.call("projects.list", json!({})).await?.ok();
+    r.call("projects.get", json!({"id": id})).await?.ok();
+    r.call("projects.update", json!({"id": id, "description": "diubah"})).await?.ok();
+    r.call("projects.add_folder", json!({"id": id, "path": folder.join("sub")})).await?.ok();
+    r.call("projects.set_primary", json!({"id": id, "path": folder.join("sub")})).await?.ok();
+    r.call("projects.remove_folder", json!({"id": id, "path": folder.join("sub")})).await?.ok();
+    r.call("projects.set_active", json!({"id": id})).await?.ok();
+    r.call("projects.tree", json!({})).await?.ok();
+    r.call("projects.for_cwd", json!({"cwd": folder})).await?.ok();
+    r.call("projects.project_sessions", json!({"project_id": id})).await?.ok();
+    r.call("projects.discover_repos", json!({"scan": false})).await?.ok();
+    r.call("projects.record_repos", json!({"repos": []})).await?.ok();
+    r.call("project.facts", json!({"cwd": folder})).await?.ok();
+    r.call("projects.archive", json!({"id": id})).await?.ok();
+    r.call("projects.archive", json!({"id": id, "restore": true})).await?.ok();
+    r.call("projects.delete", json!({"id": id})).await?.ok();
+
+    // Subagents (none run: the calls and their answers), usage and insights.
+    r.call("subagent.list", json!({"session_id": sid})).await?.ok();
+    r.call("subagent.roster", json!({})).await?.ok();
+    r.call("subagent.tail", json!({"session_id": sid, "subagent_id": "rec-tidak-ada"})).await?.ok();
+    r.call("subagent.steer", json!({"session_id": sid, "subagent_id": "rec-tidak-ada", "text": "arah"})).await?.ok();
+    r.call("subagent.interrupt", json!({"session_id": sid, "subagent_id": "rec-tidak-ada"})).await?.ok();
+    r.call("usage.bars", json!({})).await?.ok();
+    r.call("insights.get", json!({"days": 7})).await?.ok();
+    r.call("session.account_usage", json!({"session_id": sid})).await?.ok();
+
+    // Session operations: the authority serves them as `session.mutate` operations (the legacy
+    // names are answered -32601: recorded as such, so the allowlist keeps them out).
+    r.call("session.context_breakdown", json!({"session_id": sid})).await?.ok();
+    for legacy in ["session.branch", "session.branch_whole", "session.compress", "session.cwd.set"] {
+        r.call(legacy, json!({"session_id": sid, "cwd": home})).await?.ok();
+    }
+    let moved = home.join("proyek-rekaman").join("sub");
+    r.call("session.workspace.move", json!({"session_key": sid, "cwd": home})).await?.ok();
+    mutate(r, &sid, "branch", json!({})).await?;
+    mutate(r, &sid, "compress", json!({"focus": "halo"})).await?;
+    mutate(r, &sid, "workspace", json!({"cwd": moved})).await?;
+    // Rewind to the first user message of the transcript.
+    let rows = r.call("session.transcript", json!({"session_id": sid, "limit": 50})).await?.ok().unwrap_or_default();
+    let first_user = rows
+        .get("rows")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().find(|row| row["role"] == "user"))
+        .and_then(|row| row.get("row_id"))
+        .cloned();
+    if let Some(target) = first_user {
+        mutate(r, &sid, "rewind", json!({"target_message_id": target})).await?;
+    }
+
+    let settle = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < settle {
+        if r.step(settle).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// One `session.mutate` as the desktop sends it: the session's current revision and execution
+/// generation fence it, and it carries a request id of its own.
+async fn mutate(r: &mut Run, sid: &str, operation: &str, payload: Value) -> R<()> {
+    // The snapshot a resume answers carries both fences.
+    let snapshot =
+        r.call("session.resume", json!({"session_id": sid, "source": "gui"})).await?.ok().unwrap_or_default();
+    let revision = snapshot.get("revision").and_then(Value::as_i64).unwrap_or(0);
+    let generation = snapshot.get("execution_generation").and_then(Value::as_i64).unwrap_or_else(|| r.generation(sid));
+    r.call(
+        "session.mutate",
+        json!({"session_id": sid, "operation": operation, "payload": payload, "expected_revision": revision,
+            "expected_generation": generation, "request_id": format!("rec2b-{operation}")}),
+    )
+    .await?
+    .ok();
+    Ok(())
+}
+
+/// The HTTP API answers, scrubbed like the frames.
+fn write_rest(out: &std::path::Path, root: &std::path::Path, found: &str, rest: &[Value]) -> R<()> {
+    let records: Vec<Value> = rest
+        .iter()
+        .map(|r| serde_json::from_str(&scrub(&r.to_string(), root)).map_err(|e| format!("a REST record: {e}")))
+        .collect::<R<_>>()?;
+    let doc = json!({"format": 1, "recorded_by": "cargo xtask record-fixtures (spikes/gate/src/bin/f1-record.rs --part 2b)",
+        "hermes": found, "requests": records});
+    // One request per line, as the frames are: a re-recording diffs readably.
+    let head = json!({"format": 1, "recorded_by": doc["recorded_by"], "hermes": doc["hermes"]}).to_string();
+    let lines: Vec<String> = records.iter().map(|r| format!("  {r}")).collect();
+    let text = format!("{},\n\"requests\": [\n{}\n]}}", &head[..head.len() - 1], lines.join(",\n"));
+    serde_json::from_str::<Value>(&text).map_err(|e| format!("the REST fixture is not JSON: {e}"))?;
+    if text.contains(root.to_string_lossy().as_ref()) {
+        return Err("a temporary path survived the scrub in the REST recording".into());
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| h.len() > 1)
+        && text.contains(home.to_string_lossy().as_ref())
+    {
+        return Err("the user's home directory appears in the REST recording".into());
+    }
+    std::fs::write(out, format!("{text}\n")).map_err(|e| format!("{}: {e}", out.display()))?;
+    println!("  wrote {} REST answers to {}", records.len(), out.display());
     Ok(())
 }
 

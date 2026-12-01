@@ -167,6 +167,14 @@ pub mod canonical {
         type Params = super::types::ImageAttachBytesParams;
         type Result = super::types::CanonicalAttachedImageResult;
     }
+    /// The /usage account blocks for this session's route: provider plan limits, then the Nous balance.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SessionAccountUsage;
+    impl crate::Method for SessionAccountUsage {
+        const NAME: &'static str = "session.account_usage";
+        type Params = super::types::SessionAccountUsageParams;
+        type Result = super::types::SessionAccountUsage;
+    }
 }
 
 /// Methods answered by the older `tui_gateway/server.py` handlers (`methods`).
@@ -210,6 +218,470 @@ pub mod legacy {
         const NAME: &'static str = "file.attach";
         type Params = super::types::FileAttachParams;
         type Result = super::types::FileAttachResult;
+    }
+    /// Whether desktop first-run onboarding is due, and the chat in progress; reads the root profile's config.
+    #[derive(Clone, Copy, Debug)]
+    pub struct OnboardingState;
+    impl crate::Method for OnboardingState {
+        const NAME: &'static str = "onboarding.state";
+        type Params = super::types::OnboardingStateParams;
+        type Result = super::types::OnboardingRunStateResult;
+    }
+    /// Open the onboarding chat in the default profile: create it, write its run record and play the opening.
+    #[derive(Clone, Copy, Debug)]
+    pub struct OnboardingStart;
+    impl crate::Method for OnboardingStart {
+        const NAME: &'static str = "onboarding.start";
+        type Params = super::types::OnboardingStartParams;
+        type Result = super::types::OnboardingStartResult;
+    }
+    /// Skip setup: end the session's onboarding run and close the card that waits.
+    #[derive(Clone, Copy, Debug)]
+    pub struct OnboardingSkip;
+    impl crate::Method for OnboardingSkip {
+        const NAME: &'static str = "onboarding.skip";
+        type Params = super::types::OnboardingSkipParams;
+        type Result = super::types::OnboardingSkipResult;
+    }
+    /// Write onboarding.run in the root profile's config.yaml; answers the new state.
+    #[derive(Clone, Copy, Debug)]
+    pub struct OnboardingSetRun;
+    impl crate::Method for OnboardingSetRun {
+        const NAME: &'static str = "onboarding.set_run";
+        type Params = super::types::OnboardingSetRunParams;
+        type Result = super::types::OnboardingRunStateResult;
+    }
+    /// Loose provider check: is ANY provider auth state discoverable for the (launch or named) profile.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetupStatus;
+    impl crate::Method for SetupStatus {
+        const NAME: &'static str = "setup.status";
+        type Params = super::types::ProfileParams;
+        type Result = super::types::SetupStatusResult;
+    }
+    /// Strict provider check through the same runtime resolution the agent uses on session creation.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetupRuntimeCheck;
+    impl crate::Method for SetupRuntimeCheck {
+        const NAME: &'static str = "setup.runtime_check";
+        type Params = super::types::SetupRuntimeCheckParams;
+        type Result = super::types::SetupRuntimeCheckResult;
+    }
+    /// Everything the profile editor shows: soul, model pin, skills, toolsets, MCP servers.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProfilesDescribe;
+    impl crate::Method for ProfilesDescribe {
+        const NAME: &'static str = "profiles.describe";
+        type Params = super::types::ProfileNameParams;
+        type Result = super::types::ProfilesDescribeResult;
+    }
+    /// Editor Save: apply any subset of a profile's sections and report each one.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProfilesConfigure;
+    impl crate::Method for ProfilesConfigure {
+        const NAME: &'static str = "profiles.configure";
+        type Params = super::types::ProfilesConfigureParams;
+        type Result = super::types::ProfilesConfigureResult;
+    }
+    /// Create a profile (ws twin of POST /api/profiles), mirroring launch credentials by default.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProfilesCreate;
+    impl crate::Method for ProfilesCreate {
+        const NAME: &'static str = "profiles.create";
+        type Params = super::types::ProfilesCreateParams;
+        type Result = super::types::ProfilesCreateResult;
+    }
+    /// Metadata-only listing across the local vault and every unlocked password manager.
+    #[derive(Clone, Copy, Debug)]
+    pub struct VaultList;
+    impl crate::Method for VaultList {
+        const NAME: &'static str = "vault.list";
+        type Params = super::types::ProfileParams;
+        type Result = super::types::VaultListResult;
+    }
+    /// Add a login / payment / address item to the local vault.
+    #[derive(Clone, Copy, Debug)]
+    pub struct VaultAdd;
+    impl crate::Method for VaultAdd {
+        const NAME: &'static str = "vault.add";
+        type Params = super::types::VaultAddParams;
+        type Result = super::types::VaultAddResult;
+    }
+    /// Remove a local vault item by id.
+    #[derive(Clone, Copy, Debug)]
+    pub struct VaultRemove;
+    impl crate::Method for VaultRemove {
+        const NAME: &'static str = "vault.remove";
+        type Params = super::types::VaultRemoveParams;
+        type Result = super::types::VaultRemoveResult;
+    }
+    /// Forget a manager's session token (every manager when no name is given).
+    #[derive(Clone, Copy, Debug)]
+    pub struct VaultLock;
+    impl crate::Method for VaultLock {
+        const NAME: &'static str = "vault.lock";
+        type Params = super::types::VaultLockParams;
+        type Result = super::types::VaultLockResult;
+    }
+    /// Unlock a password manager for this session with its master password.
+    #[derive(Clone, Copy, Debug)]
+    pub struct VaultUnlock;
+    impl crate::Method for VaultUnlock {
+        const NAME: &'static str = "vault.unlock";
+        type Params = super::types::VaultUnlockParams;
+        type Result = super::types::VaultUnlockResult;
+    }
+    /// Status of every login source (local vault + detected password managers).
+    #[derive(Clone, Copy, Debug)]
+    pub struct VaultSources;
+    impl crate::Method for VaultSources {
+        const NAME: &'static str = "vault.sources";
+        type Params = super::types::ProfileParams;
+        type Result = super::types::VaultSourcesResult;
+    }
+    /// Enable or disable an external password manager (disabling also locks it).
+    #[derive(Clone, Copy, Debug)]
+    pub struct VaultSourceSet;
+    impl crate::Method for VaultSourceSet {
+        const NAME: &'static str = "vault.source.set";
+        type Params = super::types::VaultSourceSetParams;
+        type Result = super::types::VaultSourceSetResult;
+    }
+    /// Fill a saved login into the in-app browser tab the renderer pinned (never submits).
+    #[derive(Clone, Copy, Debug)]
+    pub struct VaultPreviewFill;
+    impl crate::Method for VaultPreviewFill {
+        const NAME: &'static str = "vault.preview.fill";
+        type Params = super::types::VaultPreviewFillParams;
+        type Result = super::types::VaultPreviewFillResult;
+    }
+    /// Skills hub backend: list the profile's skills or search / browse / inspect / install from the hub.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SkillsManage;
+    impl crate::Method for SkillsManage {
+        const NAME: &'static str = "skills.manage";
+        type Params = super::types::SkillsManageParams;
+        type Result = super::types::SkillsManageResult;
+    }
+    /// Re-scan skill dirs; the pre-rendered ``output`` is what /reload skills prints.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SkillsReload;
+    impl crate::Method for SkillsReload {
+        const NAME: &'static str = "skills.reload";
+        type Params = super::types::SkillsReloadParams;
+        type Result = super::types::SkillsReloadResult;
+    }
+    /// Toolset summaries (no tool names) for the desktop Toolsets tab.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ToolsetsList;
+    impl crate::Method for ToolsetsList {
+        const NAME: &'static str = "toolsets.list";
+        type Params = super::types::SessionScoped;
+        type Result = super::types::ToolsetsListResult;
+    }
+    /// Every toolset with its resolved tool names, flagged against the session's (or config's) enabled set.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ToolsList;
+    impl crate::Method for ToolsList {
+        const NAME: &'static str = "tools.list";
+        type Params = super::types::SessionScoped;
+        type Result = super::types::ToolsetsListResult;
+    }
+    /// The /tools listing grouped by toolset, including tools deferred behind the tool_search bridge.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ToolsShow;
+    impl crate::Method for ToolsShow {
+        const NAME: &'static str = "tools.show";
+        type Params = super::types::SessionScoped;
+        type Result = super::types::ToolsShowResult;
+    }
+    /// Persist a toolset / MCP enable-disable change and rebuild the session agent so it takes effect now.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ToolsConfigure;
+    impl crate::Method for ToolsConfigure {
+        const NAME: &'static str = "tools.configure";
+        type Params = super::types::ToolsConfigureParams;
+        type Result = super::types::ToolsConfigureResult;
+    }
+    /// Curated MCP presets with per-profile installed/enabled state and the env keys each needs.
+    #[derive(Clone, Copy, Debug)]
+    pub struct McpCatalog;
+    impl crate::Method for McpCatalog {
+        const NAME: &'static str = "mcp.catalog";
+        type Params = super::types::ProfileParams;
+        type Result = super::types::McpCatalogResult;
+    }
+    /// Configured MCP servers for the (scoped) profile, secrets redacted to env-key names.
+    #[derive(Clone, Copy, Debug)]
+    pub struct McpServersList;
+    impl crate::Method for McpServersList {
+        const NAME: &'static str = "mcp.servers.list";
+        type Params = super::types::ProfileParams;
+        type Result = super::types::McpServersListResult;
+    }
+    /// Add a server to the profile's config from a catalog preset and/or an explicit config.
+    #[derive(Clone, Copy, Debug)]
+    pub struct McpServersAdd;
+    impl crate::Method for McpServersAdd {
+        const NAME: &'static str = "mcp.servers.add";
+        type Params = super::types::McpServersAddParams;
+        type Result = super::types::McpServersAddResult;
+    }
+    /// Drop a server from the profile's config.yaml.
+    #[derive(Clone, Copy, Debug)]
+    pub struct McpServersRemove;
+    impl crate::Method for McpServersRemove {
+        const NAME: &'static str = "mcp.servers.remove";
+        type Params = super::types::McpServerNameParams;
+        type Result = super::types::McpServersRemoveResult;
+    }
+    /// Connect, list tools, disconnect — an OAuth server with no token on disk is reported as not ok.
+    #[derive(Clone, Copy, Debug)]
+    pub struct McpServersTest;
+    impl crate::Method for McpServersTest {
+        const NAME: &'static str = "mcp.servers.test";
+        type Params = super::types::McpServerNameParams;
+        type Result = super::types::McpServersTestResult;
+    }
+    /// Cached runtime state per configured server; never connects, probes, or starts auth.
+    #[derive(Clone, Copy, Debug)]
+    pub struct McpServersStatus;
+    impl crate::Method for McpServersStatus {
+        const NAME: &'static str = "mcp.servers.status";
+        type Params = super::types::ProfileParams;
+        type Result = super::types::McpServersStatusResult;
+    }
+    /// Store a credential in the profile's .env and reference it from the server config (header or env).
+    #[derive(Clone, Copy, Debug)]
+    pub struct McpServersSetApiKey;
+    impl crate::Method for McpServersSetApiKey {
+        const NAME: &'static str = "mcp.servers.set_api_key";
+        type Params = super::types::McpServersSetApiKeyParams;
+        type Result = super::types::McpServersSetApiKeyResult;
+    }
+    /// Begin a PKCE OAuth flow; the client opens auth_url and polls mcp.servers.oauth.poll.
+    #[derive(Clone, Copy, Debug)]
+    pub struct McpServersOauthStart;
+    impl crate::Method for McpServersOauthStart {
+        const NAME: &'static str = "mcp.servers.oauth.start";
+        type Params = super::types::McpOauthStartParams;
+        type Result = super::types::McpOauthStartResult;
+    }
+    /// Poll a flow; approved persists tokens for the profile and returns the probed tools.
+    #[derive(Clone, Copy, Debug)]
+    pub struct McpServersOauthPoll;
+    impl crate::Method for McpServersOauthPoll {
+        const NAME: &'static str = "mcp.servers.oauth.poll";
+        type Params = super::types::McpOauthFlowParams;
+        type Result = super::types::McpOauthPollResult;
+    }
+    /// Relay a client-captured redirect into a client_redirect_uri flow.
+    #[derive(Clone, Copy, Debug)]
+    pub struct McpServersOauthCallback;
+    impl crate::Method for McpServersOauthCallback {
+        const NAME: &'static str = "mcp.servers.oauth.callback";
+        type Params = super::types::McpOauthCallbackParams;
+        type Result = super::types::McpOauthCallbackResult;
+    }
+    /// Cancel a flow owned by the resolved profile, waking its callback worker.
+    #[derive(Clone, Copy, Debug)]
+    pub struct McpServersOauthCancel;
+    impl crate::Method for McpServersOauthCancel {
+        const NAME: &'static str = "mcp.servers.oauth.cancel";
+        type Params = super::types::McpOauthFlowParams;
+        type Result = super::types::McpOauthCancelResult;
+    }
+    /// Every project of the profile (archived included) plus which one is active.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsList;
+    impl crate::Method for ProjectsList {
+        const NAME: &'static str = "projects.list";
+        type Params = super::types::ProfileParams;
+        type Result = super::types::ProjectsPayload;
+    }
+    /// One stored project with its folders.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsGet;
+    impl crate::Method for ProjectsGet {
+        const NAME: &'static str = "projects.get";
+        type Params = super::types::ProjectIdParams;
+        type Result = super::types::ProjectResult;
+    }
+    /// Create a project from a name + folders; duplicate primary paths are refused (5063).
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsCreate;
+    impl crate::Method for ProjectsCreate {
+        const NAME: &'static str = "projects.create";
+        type Params = super::types::ProjectsCreateParams;
+        type Result = super::types::OptionalProjectResult;
+    }
+    /// Patch a project's display fields; answers the refreshed project.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsUpdate;
+    impl crate::Method for ProjectsUpdate {
+        const NAME: &'static str = "projects.update";
+        type Params = super::types::ProjectsUpdateParams;
+        type Result = super::types::ProjectResult;
+    }
+    /// Delete a project and its folders; answers the full listing.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsDelete;
+    impl crate::Method for ProjectsDelete {
+        const NAME: &'static str = "projects.delete";
+        type Params = super::types::ProjectIdParams;
+        type Result = super::types::ProjectsPayload;
+    }
+    /// Archive (or with ``restore`` un-archive) a project; answers the full listing.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsArchive;
+    impl crate::Method for ProjectsArchive {
+        const NAME: &'static str = "projects.archive";
+        type Params = super::types::ProjectsArchiveParams;
+        type Result = super::types::ProjectsPayload;
+    }
+    /// Switch (or clear) the active project for the profile.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsSetActive;
+    impl crate::Method for ProjectsSetActive {
+        const NAME: &'static str = "projects.set_active";
+        type Params = super::types::ProjectsSetActiveParams;
+        type Result = super::types::ActiveIdResult;
+    }
+    /// Make one attached folder the project's primary path.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsSetPrimary;
+    impl crate::Method for ProjectsSetPrimary {
+        const NAME: &'static str = "projects.set_primary";
+        type Params = super::types::ProjectFolderParams;
+        type Result = super::types::ProjectResult;
+    }
+    /// Attach a folder to a project (optionally as its primary path).
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsAddFolder;
+    impl crate::Method for ProjectsAddFolder {
+        const NAME: &'static str = "projects.add_folder";
+        type Params = super::types::ProjectsAddFolderParams;
+        type Result = super::types::ProjectResult;
+    }
+    /// Detach a folder from a project.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsRemoveFolder;
+    impl crate::Method for ProjectsRemoveFolder {
+        const NAME: &'static str = "projects.remove_folder";
+        type Params = super::types::ProjectFolderParams;
+        type Result = super::types::ProjectResult;
+    }
+    /// Project → repo → lane overview with counts and a few preview sessions per project.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsTree;
+    impl crate::Method for ProjectsTree {
+        const NAME: &'static str = "projects.tree";
+        type Params = super::types::ProjectsTreeParams;
+        type Result = super::types::ProjectsTreeResult;
+    }
+    /// Which project (if any) owns a directory, plus the resolved cwd and its git branch.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsForCwd;
+    impl crate::Method for ProjectsForCwd {
+        const NAME: &'static str = "projects.for_cwd";
+        type Params = super::types::ProjectsForCwdParams;
+        type Result = super::types::ProjectsForCwdResult;
+    }
+    /// Fully hydrated lanes for one project, from the same grouping as projects.tree.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsProjectSessions;
+    impl crate::Method for ProjectsProjectSessions {
+        const NAME: &'static str = "projects.project_sessions";
+        type Params = super::types::ProjectsProjectSessionsParams;
+        type Result = super::types::ProjectsProjectSessionsResult;
+    }
+    /// Repos for the desktop overview: scanned-from-disk (cached) ∪ session-derived.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsDiscoverRepos;
+    impl crate::Method for ProjectsDiscoverRepos {
+        const NAME: &'static str = "projects.discover_repos";
+        type Params = super::types::ProjectsDiscoverReposParams;
+        type Result = super::types::ProjectsDiscoverReposResult;
+    }
+    /// Persist repo roots found by the client's (desktop-side) scan; return the merged list.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsRecordRepos;
+    impl crate::Method for ProjectsRecordRepos {
+        const NAME: &'static str = "projects.record_repos";
+        type Params = super::types::ProjectsRecordReposParams;
+        type Result = super::types::ProjectsRecordReposResult;
+    }
+    /// Structured project facts for a cwd so UIs don't re-sniff the workspace.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectFacts;
+    impl crate::Method for ProjectFacts {
+        const NAME: &'static str = "project.facts";
+        type Params = super::types::ProjectFactsParams;
+        type Result = super::types::ProjectFactsResult;
+    }
+    /// Live children owned by this session (other sessions' children never leak).
+    #[derive(Clone, Copy, Debug)]
+    pub struct SubagentList;
+    impl crate::Method for SubagentList {
+        const NAME: &'static str = "subagent.list";
+        type Params = super::types::SessionParams;
+        type Result = super::types::SubagentListResult;
+    }
+    /// Per-conversation counts of live delegated children and running background processes, limited to conversations stored in the named profile (launch profile when omitted). Needs no attached session.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SubagentRoster;
+    impl crate::Method for SubagentRoster {
+        const NAME: &'static str = "subagent.roster";
+        type Params = super::types::ProfileParams;
+        type Result = super::types::SubagentRosterResult;
+    }
+    /// Last 16KB of an owned child's live transcript.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SubagentTail;
+    impl crate::Method for SubagentTail {
+        const NAME: &'static str = "subagent.tail";
+        type Params = super::types::SubagentIdParams;
+        type Result = super::types::SubagentTailResult;
+    }
+    /// Queue steering text into a live delegated child owned by this session.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SubagentSteer;
+    impl crate::Method for SubagentSteer {
+        const NAME: &'static str = "subagent.steer";
+        type Params = super::types::SubagentSteerParams;
+        type Result = super::types::SubagentSteerResult;
+    }
+    /// Hard-interrupt one owned child; ``found`` is false when it already finished.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SubagentInterrupt;
+    impl crate::Method for SubagentInterrupt {
+        const NAME: &'static str = "subagent.interrupt";
+        type Params = super::types::SubagentIdParams;
+        type Result = super::types::SubagentInterruptResult;
+    }
+    /// Two-bar dollar usage view shared by /usage, /topup and /subscription; fail-open to unavailable.
+    #[derive(Clone, Copy, Debug)]
+    pub struct UsageBars;
+    impl crate::Method for UsageBars {
+        const NAME: &'static str = "usage.bars";
+        type Params = super::types::ProfileParams;
+        type Result = super::types::UsageModel;
+    }
+    /// Session/message counts over the last ``days`` for the (optionally scoped) profile store.
+    #[derive(Clone, Copy, Debug)]
+    pub struct InsightsGet;
+    impl crate::Method for InsightsGet {
+        const NAME: &'static str = "insights.get";
+        type Params = super::types::InsightsGetParams;
+        type Result = super::types::InsightsGetResult;
+    }
+    /// Cursor-style split of the context window by category.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SessionContextBreakdown;
+    impl crate::Method for SessionContextBreakdown {
+        const NAME: &'static str = "session.context_breakdown";
+        type Params = super::types::SessionContextBreakdownParams;
+        type Result = super::types::SessionContextBreakdownResult;
     }
 }
 
@@ -369,6 +841,76 @@ pub mod events {
         const TYPE: &'static str = "agent.print";
         type Payload = super::types::AgentPrintPayload;
     }
+    /// A delegated child started running.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SubagentStart;
+    impl crate::EventKind for SubagentStart {
+        const TYPE: &'static str = "subagent.start";
+        type Payload = super::types::SubagentEventPayload;
+    }
+    /// Batched tool-name progress from a child.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SubagentProgress;
+    impl crate::EventKind for SubagentProgress {
+        const TYPE: &'static str = "subagent.progress";
+        type Payload = super::types::SubagentEventPayload;
+    }
+    /// A child's reasoning chunk.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SubagentThinking;
+    impl crate::EventKind for SubagentThinking {
+        const TYPE: &'static str = "subagent.thinking";
+        type Payload = super::types::SubagentEventPayload;
+    }
+    /// A child called a tool.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SubagentTool;
+    impl crate::EventKind for SubagentTool {
+        const TYPE: &'static str = "subagent.tool";
+        type Payload = super::types::SubagentEventPayload;
+    }
+    /// A child finished (status + observability rollup).
+    #[derive(Clone, Copy, Debug)]
+    pub struct SubagentComplete;
+    impl crate::EventKind for SubagentComplete {
+        const TYPE: &'static str = "subagent.complete";
+        type Payload = super::types::SubagentEventPayload;
+    }
+    /// delegate_task accepted a child goal (before the child starts).
+    #[derive(Clone, Copy, Debug)]
+    pub struct SubagentSpawnRequested;
+    impl crate::EventKind for SubagentSpawnRequested {
+        const TYPE: &'static str = "subagent.spawn_requested";
+        type Payload = super::types::SubagentEventPayload;
+    }
+    /// projects.db moved; refetch the project list + tree.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProjectsChanged;
+    impl crate::EventKind for ProjectsChanged {
+        const TYPE: &'static str = "projects.changed";
+        type Payload = super::types::ChangeSignalPayload;
+    }
+    /// A skill root moved (installed/removed elsewhere); refetch commands.catalog from the gateway.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SkillsChanged;
+    impl crate::EventKind for SkillsChanged {
+        const TYPE: &'static str = "skills.changed";
+        type Payload = super::types::ChangeSignalPayload;
+    }
+    /// A first-run onboarding run ended; sent to every connected window.
+    #[derive(Clone, Copy, Debug)]
+    pub struct OnboardingEnded;
+    impl crate::EventKind for OnboardingEnded {
+        const TYPE: &'static str = "onboarding.ended";
+        type Payload = super::types::OnboardingEndedPayload;
+    }
+    /// The free-tier bootstrap finished (broadcast); the desktop's setup gate reads the record.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetupReady;
+    impl crate::EventKind for SetupReady {
+        const TYPE: &'static str = "setup.ready";
+        type Payload = super::types::SetupReadyPayload;
+    }
 }
 
 /// Requests the gateway sends to the client (`x-server-requests`).
@@ -413,11 +955,49 @@ pub mod server_requests {
         type Params = super::types::DisplayInstallSudoParams;
         type Result = super::types::ValueResult;
     }
+    /// The onboarding chat's card for one beat; blocks setup_beat until answered (300 s).
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetupBeat;
+    impl crate::Method for SetupBeat {
+        const NAME: &'static str = "setup_beat";
+        type Params = super::types::SetupBeatRequestParams;
+        type Result = super::types::SetupBeatResult;
+    }
+    /// Master password to unlock an external password manager for this session.
+    #[derive(Clone, Copy, Debug)]
+    pub struct VaultUnlockPrompt;
+    impl crate::Method for VaultUnlockPrompt {
+        const NAME: &'static str = "vault.unlock_prompt";
+        type Params = super::types::VaultUnlockRequestParams;
+        type Result = super::types::ValueResult;
+    }
+    /// Save a login for a site the agent is about to fill; the answer is JSON {identifier, password}.
+    #[derive(Clone, Copy, Debug)]
+    pub struct VaultSaveLogin;
+    impl crate::Method for VaultSaveLogin {
+        const NAME: &'static str = "vault.save_login";
+        type Params = super::types::VaultSaveLoginRequestParams;
+        type Result = super::types::ValueResult;
+    }
+    /// A one-time / 2FA code the user reads from their device.
+    #[derive(Clone, Copy, Debug)]
+    pub struct VaultCode;
+    impl crate::Method for VaultCode {
+        const NAME: &'static str = "vault.code";
+        type Params = super::types::VaultCodeRequestParams;
+        type Result = super::types::ValueResult;
+    }
 }
 
 /// Schemas the allowlisted entries reference.
 #[allow(clippy::all)]
 pub mod types {
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ActiveIdResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub active_id: Option<String>,
+    }
+
     /// ``gateway/session_contract.py::AdmissionReceipt`` as ``dataclasses.asdict`` sends it.
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct AdmissionStatus {
@@ -1495,6 +2075,13 @@ pub mod types {
         pub voice_stopped: bool,
     }
 
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct CapabilityEntry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub enabled: Option<bool>,
+        pub name: String,
+    }
+
     /// The desktop app a catalog plugin drives, from its ``hermes_platform`` declaration.
     #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
     pub enum CatalogAppState {
@@ -1998,6 +2585,37 @@ pub mod types {
     }
 
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ContextCategory {
+        pub color: String,
+        pub id: String,
+        pub label: String,
+        pub tokens: i64,
+    }
+
+    /// One row of ``agent.context_file_sources.list_context_file_sources``.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ContextFileSource {
+        pub chars: i64,
+        pub est_tokens: i64,
+        pub label: String,
+        pub loaded: bool,
+        pub path: String,
+        pub status: String,
+    }
+
+    /// ``methods_projects._discover_repos_payload`` row: a git root with session totals.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct DiscoveredRepo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub last_active: Option<f64>,
+        pub root: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub sessions: Option<i64>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct DisplayInstallSudoParams {
         pub profile_key: String,
         pub session_id: String,
@@ -2031,6 +2649,23 @@ pub mod types {
         /// Keys the schema does not declare (an open model).
         #[serde(flatten)]
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    /// ``async_delegation.failed_delegations_for_session`` row: one failed task of an async delegation.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct FailedDelegation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub completed_at: Option<f64>,
+        pub delegation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dispatched_at: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub goal: Option<String>,
+        pub status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub task_index: Option<i64>,
     }
 
     /// ``path`` when the file is gateway-visible, else ``data_url`` carries the bytes; ``name`` labels
@@ -2092,6 +2727,21 @@ pub mod types {
         pub session_id: String,
     }
 
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct InsightsGetParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub days: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct InsightsGetResult {
+        pub days: i64,
+        pub messages: i64,
+        pub sessions: i64,
+    }
+
     /// The slow steps of an install, as ids; the desktop catalog card words them in its own language.
     #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
     pub enum InstallPhase {
@@ -2101,6 +2751,180 @@ pub mod types {
         PythonPackages,
         #[serde(rename = "loading_tools")]
         LoadingTools,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpCatalogEntry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub connector_slug: Option<String>,
+        pub description: String,
+        pub enabled: bool,
+        pub installed: bool,
+        pub name: String,
+        pub requires: Vec<String>,
+        pub transport: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpCatalogResult {
+        pub servers: Vec<McpCatalogEntry>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpOauthCallbackParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub iss: Option<String>,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub state: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpOauthCallbackResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error_message: Option<String>,
+        pub ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpOauthCancelResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error_message: Option<String>,
+        pub ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub status: Option<String>,
+    }
+
+    /// ``session_id`` is the OAuth flow id returned by ``oauth.start`` (not a gateway session).
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpOauthFlowParams {
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub session_id: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpOauthPollResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub auth_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error_message: Option<String>,
+        pub ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+        pub status: McpOauthPollStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tools: Option<Vec<McpProbeTool>>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum McpOauthPollStatus {
+        #[serde(rename = "pending")]
+        Pending,
+        #[serde(rename = "approved")]
+        Approved,
+        #[serde(rename = "error")]
+        Error,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
+    /// With ``client_redirect_uri`` the CLIENT hosts the loopback and relays the code via
+    /// ``mcp.servers.oauth.callback``.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpOauthStartParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub client_redirect_uri: Option<String>,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpOauthStartResult {
+        pub auth_url: String,
+        pub flow: String,
+        pub ok: bool,
+        pub session_id: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpProbeTool {
+        pub description: String,
+        pub name: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum McpRuntimeStatus {
+        #[serde(rename = "connected")]
+        Connected,
+        #[serde(rename = "disabled")]
+        Disabled,
+        #[serde(rename = "connecting")]
+        Connecting,
+        #[serde(rename = "failed")]
+        Failed,
+        #[serde(rename = "lazy")]
+        Lazy,
+        #[serde(rename = "configured")]
+        Configured,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServerEntry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub enabled: Option<bool>,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub transport: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServerNameParams {
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    /// Safe projection of ``tools.mcp_tool_discovery.get_mcp_status`` rows.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServerRuntimeRow {
+        pub connected: bool,
+        pub disabled: bool,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub needs_auth: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plugin: Option<String>,
+        pub source: McpServerSource,
+        pub status: McpRuntimeStatus,
+        pub tools: i64,
+        pub transport: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum McpServerSource {
+        #[serde(rename = "config")]
+        Config,
+        #[serde(rename = "plugin")]
+        Plugin,
         /// A value this client does not know yet (a newer gateway), kept verbatim.
         #[serde(untagged)]
         Unrecognized(String),
@@ -2119,6 +2943,102 @@ pub mod types {
         /// Keys the schema does not declare (an open model).
         #[serde(flatten)]
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    /// ``tui_gateway/mcp_rpc_helpers.summarize_server`` — a server's config without secret values.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServerSummary {
+        pub args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub auth: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub command: Option<String>,
+        pub enabled: bool,
+        pub env: Vec<String>,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub oauth_tokens_present: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plugin: Option<String>,
+        pub source: McpServerSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tools: Option<serde_json::Value>,
+        pub transport: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub url: Option<String>,
+    }
+
+    /// ``preset`` (catalog id) and/or ``config`` (url/command/args/env/headers/auth/tools); a
+    /// ``bearer_token`` is written to the profile's .env, only the header template persists.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServersAddParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub bearer_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub config: Option<serde_json::Value>,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub preset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServersAddResult {
+        pub name: String,
+        pub ok: bool,
+        pub server: McpServerSummary,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServersListResult {
+        pub servers: Vec<McpServerSummary>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServersRemoveResult {
+        pub ok: bool,
+        pub removed: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServersSetApiKeyParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub env_var: Option<String>,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub value: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServersSetApiKeyResult {
+        pub env_var: String,
+        pub name: String,
+        pub ok: bool,
+        pub server: McpServerSummary,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServersStatusResult {
+        pub checked_at: i64,
+        pub servers: Vec<McpServerRuntimeRow>,
+    }
+
+    /// ``ok: false`` carries ``error``; ``prompts`` / ``resources`` are only counted on success.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct McpServersTestResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+        pub oauth_needed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub oauth_tokens_present: Option<bool>,
+        pub ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub prompts: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub resources: Option<i64>,
+        pub tools: Vec<McpProbeTool>,
     }
 
     /// ``prompt_turn._complete_turn_payload`` / ``session_auto_continue._emit_terminal_turn_error`` /
@@ -2344,6 +3264,167 @@ pub mod types {
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
+    /// ``agent.billing_usage.UsageBar``: one dollar bar (``topup`` has no cap, so total == remaining).
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct NousUsageBar {
+        pub kind: NousUsageBarKind,
+        pub remaining_usd: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub spent_usd: Option<f64>,
+        pub total_usd: f64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum NousUsageBarKind {
+        #[serde(rename = "plan")]
+        Plan,
+        #[serde(rename = "topup")]
+        Topup,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
+    /// ``agent.billing_usage.UsageModel`` in numbers: the classic CLI's two-bar Nous balance block.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct NousUsageDollars {
+        pub available: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plan_bar: Option<NousUsageBar>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plan_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub renews_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub renews_display: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub subscription_remaining_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub topup_bar: Option<NousUsageBar>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub topup_remaining_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub total_spendable_usd: Option<f64>,
+    }
+
+    /// ``agent/onboarding_record.py::_transition``: the run ``run_id`` stopped being in progress.
+    /// ``stored_session_id`` is its chat at the compression tip. ``done``: the first-task card was answered;
+    /// ``skipped``: Skip setup; ``replaced``: a rerun opened a new run; ``deleted``: its chat was deleted.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct OnboardingEndedPayload {
+        pub outcome: OnboardingOutcome,
+        pub run_id: String,
+        pub stored_session_id: String,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum OnboardingFactsSource {
+        #[serde(rename = "local")]
+        Local,
+        #[serde(rename = "remote")]
+        Remote,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum OnboardingOutcome {
+        #[serde(rename = "done")]
+        Done,
+        #[serde(rename = "skipped")]
+        Skipped,
+        #[serde(rename = "replaced")]
+        Replaced,
+        #[serde(rename = "deleted")]
+        Deleted,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
+    /// ``run``: onboarding opens on this launch (root config ``onboarding.run``, else a machine that
+    /// never used Hermes). ``eligible``: this is the desktop's local backend and the welcome trial or a
+    /// configured provider can carry the first chat.
+    /// ``session_id``: the stored id of the onboarding chat still in progress, so a relaunch reopens it;
+    /// ``run_id``: that run's id, which ``onboarding.ended`` names.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct OnboardingRunStateResult {
+        pub eligible: bool,
+        pub run: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+    }
+
+    /// ``mark_profile_offered`` also latches ``onboarding.seen.profile_build_offered`` in the root config,
+    /// so the first chat after onboarding gets the plain intro instead of the profile offer.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct OnboardingSetRunParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mark_profile_offered: Option<bool>,
+        pub run: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct OnboardingSkipParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub session_id: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct OnboardingSkipResult {
+        pub skipped: bool,
+    }
+
+    /// ``rerun``: start a new onboarding chat even when one is in progress (Settings, Run onboarding
+    /// again; it never claims the welcome trial). ``fresh_launch``: the app's once-per-launch start; a run
+    /// the app was closed on does not count, so its chat is deleted and the run starts over.
+    /// ``facts_source``: whether the backend runs on the user's own computer. ``locale``: the desktop's UI
+    /// language, preferred over the backend OS locale. ``assume_fresh``: as on ``onboarding.state``. A new
+    /// run on a first install claims the welcome trial before its chat exists; a failed claim is error
+    /// 5079 and leaves no guest and no chat. A claim that is blocked (another install took the trial) with
+    /// no trial or provider to run on is error 5080 and opens no chat.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct OnboardingStartParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub assume_fresh: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub facts_source: Option<OnboardingFactsSource>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub fresh_launch: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub locale: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub rerun: Option<bool>,
+    }
+
+    /// ``session_id`` is the runtime id the client attaches to; ``resumed`` is true when an onboarding
+    /// chat already in progress was reopened instead of a new one started. ``run_id`` names the run in
+    /// ``onboarding.ended``.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct OnboardingStartResult {
+        pub resumed: bool,
+        pub run_id: String,
+        pub session_id: String,
+        pub stored_session_id: String,
+    }
+
+    /// ``assume_fresh``: the unpackaged desktop's ``--fresh-install`` launch; the backend treats this
+    /// machine as one that never used Hermes. Packaged builds never send it.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct OnboardingStateParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub assume_fresh: Option<bool>,
+    }
+
     /// One unanswered server→client request (``server_requests.Request.snapshot``); the reconnecting
     /// client re-delivers it to its request handlers.
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2351,6 +3432,12 @@ pub mod types {
         pub id: String,
         pub method: String,
         pub params: serde_json::Value,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct OptionalProjectResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub project: Option<ProjectInfo>,
     }
 
     /// Committed SQLite row addresses for the agent's current-turn suffix. Missing ids are
@@ -2439,6 +3526,72 @@ pub mod types {
         pub title: Option<String>,
     }
 
+    /// What ``hermes profile create`` prints about a new profile, read on the machine (and in the
+    /// profile scope) that made it: built after a local create, or sent by the gateway that made it
+    /// (``profiles.create`` with ``report``). The contract uses this type itself; a stdlib dataclass, so a
+    /// local create never loads pydantic. A client treats a receipt missing a field, or with a wrong type,
+    /// as an unknown outcome.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProfileCreateReceipt {
+        #[serde(default)]
+        pub alias_collision: Option<String>,
+        #[serde(default)]
+        pub alias_path: Option<String>,
+        pub channels_left_behind: Vec<String>,
+        pub cloned_plugins: Vec<String>,
+        pub display_path: String,
+        pub launch_label: String,
+        #[serde(default)]
+        pub memory_provider: Option<String>,
+        pub mirrored: std::collections::BTreeMap<String, serde_json::Value>,
+        pub path: String,
+        #[serde(default)]
+        pub served_now: Option<bool>,
+        pub shared_channels: Vec<String>,
+        pub skills_opted_out: bool,
+        #[serde(default)]
+        pub skills_synced: Option<i64>,
+        pub source_label: String,
+        pub warnings: Vec<String>,
+    }
+
+    /// What was copied from the launch profile; ``auth`` is ``"shared"`` when the new profile has no
+    /// auth.json of its own and reads the default root's.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProfileMirrored {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub auth: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub env: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model_inherited: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub voice: Option<bool>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProfileModelPin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub default: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub provider: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProfileNameParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    /// Any method the desktop may route to a named profile (``requestGatewayForProfile`` adds ``profile``).
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProfileParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
     /// Newest kanban/tool worker row, so rosters can show a profile as working.
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct ProfileWorkerSession {
@@ -2451,6 +3604,222 @@ pub mod types {
         pub title: Option<String>,
     }
 
+    /// Per-section outcome; only the sections the request carried are present.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProfilesConfigureApplied {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mcp_servers: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub skills: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub soul: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub toolsets: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ui_meta: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ui_meta_conflicts: Option<std::collections::BTreeMap<String, UiMetaConflict>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ui_meta_revisions: Option<std::collections::BTreeMap<String, i64>>,
+    }
+
+    /// Sections are independent; ``ui_meta_expected_revisions`` is a per-key compare-and-swap.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProfilesConfigureParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub confirm_expensive_model: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub disabled_skills: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub enabled_mcp_servers: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub enabled_toolsets: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub soul: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ui_meta: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ui_meta_expected_revisions: Option<std::collections::BTreeMap<String, i64>>,
+    }
+
+    /// ``confirm_required`` mirrors ``config.set``: a guarded model pick wrote nothing yet.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProfilesConfigureResult {
+        pub applied: ProfilesConfigureApplied,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub confirm_message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub confirm_required: Option<bool>,
+        pub ok: bool,
+    }
+
+    /// ``clone_from`` omitted = fresh profile + bundled skills (with ``clone_all``: a full copy of the
+    /// active profile, no bundled skills); ``mirror_credentials`` and
+    /// ``share_auth`` default on (the bot page's defaults) so a headless bot has a provider.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProfilesCreateParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub clone_all: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub clone_channels: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub clone_config: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub clone_from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mirror_credentials: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<String>,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub no_alias: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub no_skills: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub report: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub share_auth: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub soul: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub sync_imports: Option<serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProfilesCreateResult {
+        pub mirrored: ProfileMirrored,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model_set: Option<bool>,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ok: Option<bool>,
+        pub path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub receipt: Option<ProfileCreateReceipt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub soul_written: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub warnings: Option<Vec<String>>,
+    }
+
+    /// Editor snapshot; ``toolsets_pinned`` says whether ``tools.enabled_toolsets`` is explicit.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProfilesDescribeResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mcp_servers: Option<Vec<McpServerEntry>>,
+        pub model: ProfileModelPin,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub skills: Option<Vec<CapabilityEntry>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub soul: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub toolsets: Option<Vec<ToolsetEntry>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub toolsets_pinned: Option<bool>,
+    }
+
+    /// ``agent/coding_context.py::project_facts_for`` — the system prompt's coding-context detection.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectFacts {
+        #[serde(rename = "contextFiles")]
+        pub context_files: Vec<String>,
+        pub manifests: Vec<String>,
+        #[serde(rename = "packageManagers")]
+        pub package_managers: Vec<String>,
+        pub root: String,
+        #[serde(rename = "verifyCommands")]
+        pub verify_commands: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectFactsParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    /// ``facts`` null outside a workspace (or when detection failed).
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectFactsResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub facts: Option<ProjectFacts>,
+    }
+
+    /// ``hermes_cli/projects_db.py::ProjectFolder.to_dict``.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectFolder {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub added_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub is_primary: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+        pub path: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectFolderParams {
+        pub id: String,
+        pub path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    /// Any method addressed at one stored project (``5062`` when the id resolves to nothing).
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectIdParams {
+        pub id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    /// ``hermes_cli/projects_db.py::Project.to_dict`` — one stored project with its folders.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectInfo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub archived: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub board_slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub color: Option<String>,
+        pub created_at: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub folders: Option<Vec<ProjectFolder>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub icon: Option<String>,
+        pub id: String,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub primary_path: Option<String>,
+        pub slug: String,
+    }
+
     /// ``tui_gateway/server.py::_project_info_for_cwd``.
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct ProjectRef {
@@ -2459,6 +3828,329 @@ pub mod types {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub primary_path: Option<String>,
         pub slug: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectResult {
+        pub project: ProjectInfo,
+    }
+
+    /// One branch / worktree / kanban lane inside a repo; ``sessions`` is empty unless hydrated.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectTreeLane {
+        pub id: String,
+        #[serde(rename = "isGit", default, skip_serializing_if = "Option::is_none")]
+        pub is_git: Option<bool>,
+        #[serde(rename = "isKanban", default, skip_serializing_if = "Option::is_none")]
+        pub is_kanban: Option<bool>,
+        #[serde(rename = "isMain", default, skip_serializing_if = "Option::is_none")]
+        pub is_main: Option<bool>,
+        pub label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub sessions: Option<Vec<ProjectTreeSession>>,
+    }
+
+    /// ``project_tree._project_node`` — explicit, auto (git root) or the synthetic Home bucket.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectTreeNode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub icon: Option<String>,
+        pub id: String,
+        #[serde(rename = "isAuto", default, skip_serializing_if = "Option::is_none")]
+        pub is_auto: Option<bool>,
+        #[serde(rename = "isNoProject", default, skip_serializing_if = "Option::is_none")]
+        pub is_no_project: Option<bool>,
+        pub label: String,
+        #[serde(rename = "lastActive", default, skip_serializing_if = "Option::is_none")]
+        pub last_active: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub path: Option<String>,
+        #[serde(rename = "previewSessions", default, skip_serializing_if = "Option::is_none")]
+        pub preview_sessions: Option<Vec<ProjectTreeSession>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub repos: Option<Vec<ProjectTreeRepo>>,
+        #[serde(rename = "sessionCount", default, skip_serializing_if = "Option::is_none")]
+        pub session_count: Option<i64>,
+        #[serde(rename = "sessionIds", default, skip_serializing_if = "Option::is_none")]
+        pub session_ids: Option<Vec<String>>,
+        #[serde(rename = "totalCostUsd", default, skip_serializing_if = "Option::is_none")]
+        pub total_cost_usd: Option<f64>,
+        #[serde(rename = "totalTokens", default, skip_serializing_if = "Option::is_none")]
+        pub total_tokens: Option<i64>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectTreeRepo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub groups: Option<Vec<ProjectTreeLane>>,
+        pub id: String,
+        pub label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub path: Option<String>,
+        #[serde(rename = "sessionCount", default, skip_serializing_if = "Option::is_none")]
+        pub session_count: Option<i64>,
+    }
+
+    /// ``methods_projects._project_tree_row`` + ``project_tree.stamp_profile``: the minimal row the
+    /// sidebar renders, stamped with the profile it belongs to.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectTreeSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub _lineage_ids: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub _lineage_root_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub actual_cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub archived: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub continuation_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ended_at: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub estimated_cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub git_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub git_repo_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub handoff_platform: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub handoff_state: Option<String>,
+        pub id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub input_tokens: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub is_active: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub last_active: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub message_count: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub output_tokens: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub parent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pinned: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub preview: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub started_at: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_call_count: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub unread: Option<bool>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsAddFolderParams {
+        pub id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub is_primary: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+        pub path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsArchiveParams {
+        pub id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub restore: Option<bool>,
+    }
+
+    /// ``use`` also activates the new project.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsCreateParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub board_slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub folders: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub icon: Option<String>,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub primary_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub r#use: Option<bool>,
+    }
+
+    /// ``scan`` asks the host to walk the policy roots itself (remote-gateway desktop).
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsDiscoverReposParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub scan: Option<bool>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsDiscoverReposResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub discovery_policy: Option<RepoDiscoveryPolicy>,
+        pub repos: Vec<DiscoveredRepo>,
+    }
+
+    /// Absent ``cwd`` resolves the gateway's default completion cwd.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsForCwdParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsForCwdResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub branch: Option<String>,
+        pub cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub project: Option<ProjectInfo>,
+    }
+
+    /// ``methods_projects._projects_payload``: every project (archived included) + the active id.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsPayload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub active_id: Option<String>,
+        pub projects: Vec<ProjectInfo>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsProjectSessionsParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_limit: Option<i64>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsProjectSessionsResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub project: Option<ProjectTreeNode>,
+    }
+
+    /// Repos as ``{root, label}`` objects or bare root strings; entries without a root are skipped.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsRecordReposParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub discovery_policy: Option<RepoDiscoveryPolicyParams>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub repos: Option<Vec<serde_json::Value>>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsRecordReposResult {
+        pub accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub discovery_policy: Option<RepoDiscoveryPolicy>,
+        pub repos: Vec<DiscoveredRepo>,
+    }
+
+    /// No ``id`` (or null) clears the active project.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsSetActiveParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsTreeParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub preview_limit: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_limit: Option<i64>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsTreeResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub active_id: Option<String>,
+        pub projects: Vec<ProjectTreeNode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub scoped_session_ids: Option<Vec<String>>,
+    }
+
+    /// Absent keys are left untouched; ``''`` clears ``color`` / ``icon``.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ProjectsUpdateParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub board_slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub icon: Option<String>,
+        pub id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    /// ``agent.prompt_cache_clock.cache_window``: until when the session's cached prompt prefix is warm.
+    /// ``guaranteed_until``: the whole prefix is warm before it (a documented minimum or a proven tier);
+    /// ``estimated_until``: certainly gone after it; between the two it may still be warm. ``coverage``
+    /// maps each cached tier to its deadline. ``confidence`` is ``proven`` | ``declared`` | ``assumed`` |
+    /// ``unknown``; times are epoch seconds.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct PromptCacheWindow {
+        pub confidence: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub coverage: Option<std::collections::BTreeMap<String, f64>>,
+        #[serde(default)]
+        pub estimated_until: Option<f64>,
+        #[serde(default)]
+        pub guaranteed_until: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub learned: Option<String>,
+        pub reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub refreshed_at: Option<f64>,
+        #[serde(default)]
+        pub tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tier_pending: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub warming_off: Option<bool>,
     }
 
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2635,6 +4327,31 @@ pub mod types {
         Unrecognized(String),
     }
 
+    /// ``methods_projects._repo_discovery_policy`` — the effective ``desktop.repo_scan_*`` config.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct RepoDiscoveryPolicy {
+        pub enabled: bool,
+        pub exclude_paths: Vec<String>,
+        pub roots: Vec<String>,
+    }
+
+    /// The policy the desktop scanned under (short or ``repo_scan_*`` long keys both accepted).
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct RepoDiscoveryPolicyParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub exclude_paths: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub repo_scan_enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub repo_scan_exclude_paths: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub repo_scan_roots: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub roots: Option<Vec<String>>,
+    }
+
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct RequestCancelPayload {
         pub id: String,
@@ -2665,6 +4382,51 @@ pub mod types {
         pub metadata: Option<serde_json::Value>,
         pub prompt: String,
         pub session_id: String,
+    }
+
+    /// ``gateway/session_usage.py::account_usage``: the account blocks of ``/usage``. ``lines``: the
+    /// route's provider plan limits. ``nous_lines``: the Nous balance whenever Nous is signed in on the
+    /// profile, after them (headed as a separate account off a Nous route). ``nous_route``: the route is
+    /// Nous inference, so the ``/topup`` CTA applies. ``nous_usage``: on a Nous route, the same account
+    /// read's dollar model, so the CLI draws its two bars without reading the account again.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SessionAccountUsage {
+        pub lines: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub nous_lines: Option<Vec<String>>,
+        pub nous_route: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub nous_usage: Option<NousUsageDollars>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SessionAccountUsageParams {
+        pub session_id: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SessionContextBreakdownParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub session_id: String,
+    }
+
+    /// ``agent.context_breakdown.compute_session_context_breakdown`` (empty categories before the agent builds)
+    /// plus the per-file context manifest (empty until the agent exists).
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SessionContextBreakdownResult {
+        pub categories: Vec<ContextCategory>,
+        pub context_estimated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub context_files: Option<Vec<ContextFileSource>>,
+        pub context_max: i64,
+        pub context_percent: i64,
+        pub context_source: String,
+        pub context_used: i64,
+        pub estimated_total: i64,
+        pub model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub prompt_cache: Option<PromptCacheWindow>,
     }
 
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2787,6 +4549,22 @@ pub mod types {
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
+    /// Any method addressed at one live session.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SessionParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub session_id: String,
+    }
+
+    /// Handlers that look a live session up with ``_sessions.get(params.get("session_id"))``: an
+    /// absent / unknown id falls back to the launch profile's config, so it is never required.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SessionScoped {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+    }
+
     /// ``prompt_turn._invoke_agent`` ``_on_session_title`` hook.
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct SessionTitlePayload {
@@ -2863,12 +4641,391 @@ pub mod types {
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum SetupBeat {
+        #[serde(rename = "name")]
+        Name,
+        #[serde(rename = "theme")]
+        Theme,
+        #[serde(rename = "layout")]
+        Layout,
+        #[serde(rename = "connectors")]
+        Connectors,
+        #[serde(rename = "plugins")]
+        Plugins,
+        #[serde(rename = "tour")]
+        Tour,
+        #[serde(rename = "build")]
+        Build,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
+    /// ``card`` is the beat's data (``agent/onboarding_flow.py::BEATS``): name, theme, connectors and
+    /// plugins have their own shape; layout, tour and build carry ``options``. ``tool_call_id`` is the
+    /// setup_beat call the card belongs to: only that transcript row draws it.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupBeatRequestParams {
+        pub beat: SetupBeat,
+        pub card: SetupBeatRequestParamsCard,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub question: Option<String>,
+        pub session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_call_id: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[serde(untagged)]
+    pub enum SetupBeatRequestParamsCard {
+        SetupConnectorsCard(SetupConnectorsCard),
+        SetupOptionsCard(SetupOptionsCard),
+        SetupPluginsCard(SetupPluginsCard),
+        SetupThemeCard(SetupThemeCard),
+        SetupNameCard(SetupNameCard),
+        /// A shape this client does not know yet.
+        Other(serde_json::Value),
+    }
+
+    /// ``answer`` holds the shown beat's picks; ids must be one of the card's options (the backend
+    /// rejects any other answer). ``said`` is composer text typed while the name card waited: the name.
+    /// ``wrote_instead``: the user sent a message instead of answering; the backend ends the turn and the
+    /// client sends that message as the next one. A response with none of these, or none within 300 s,
+    /// closes the card unanswered.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SetupBeatResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub answer: Option<SetupBeatResultAnswer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub said: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub wrote_instead: Option<bool>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[serde(untagged)]
+    pub enum SetupBeatResultAnswer {
+        SetupBuildAnswer(SetupBuildAnswer),
+        SetupConnectorsAnswer(SetupConnectorsAnswer),
+        SetupLayoutAnswer(SetupLayoutAnswer),
+        SetupNameAnswer(SetupNameAnswer),
+        SetupPluginsAnswer(SetupPluginsAnswer),
+        SetupTourAnswer(SetupTourAnswer),
+        SetupThemeAnswer(SetupThemeAnswer),
+        /// A shape this client does not know yet.
+        Other(serde_json::Value),
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupBuildAnswer {
+        pub build: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupConnectorsAnswer {
+        pub connected: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub newly_connected: Option<Vec<String>>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupConnectorsCard {
+        pub suggested: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupLayoutAnswer {
+        pub layout: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupNameAnswer {
+        pub name: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SetupNameCard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub suggested: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupOption {
+        pub id: String,
+        pub label: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupOptionsCard {
+        pub options: Vec<SetupOption>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupPluginsAnswer {
+        pub installed: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupPluginsCard {
+        pub plugins: Vec<String>,
+    }
+
+    /// ``hermes_cli/free_tier_bootstrap.py::SetupRecord.as_payload``.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupReadyPayload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error_code: Option<String>,
+        pub finished_at: f64,
+        pub free_tier_account: bool,
+        pub free_tier_route: bool,
+        pub has_identity: bool,
+        pub inference_provider: String,
+        pub other_providers: bool,
+        pub provider_configured: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retry_after: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retryable: Option<bool>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SetupRuntimeCheckParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub provider: Option<String>,
+    }
+
+    /// ``ok=False`` + ``error`` when the resolved model can't be served; ``free_tier_route`` says the
+    /// selected route is the welcome host.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupRuntimeCheckResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub free_tier_route: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<String>,
+        pub ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub source: Option<String>,
+    }
+
+    /// ``provider_configured`` is the loose answer; the boot record's fields (``ready``,
+    /// ``free_tier_account``, ``free_tier_route``, ``other_providers``, ``inference_provider``) ride along
+    /// on the launch profile. An unknown ``profile`` answers ``ok=False`` + ``error``.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SetupStatusResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub free_tier_account: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub free_tier_route: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub inference_provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ok: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub other_providers: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub provider_configured: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ready: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retry_after: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retryable: Option<bool>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SetupThemeAnswer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub accent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mode: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupThemeCard {
+        pub picker: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SetupTourAnswer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+        pub tour: String,
+    }
+
+    /// ``hermes_cli.skills_hub.browse_skills`` row.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SkillBrowseItem {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub identifier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub trust: Option<String>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
     #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
     pub struct SkillCatalogEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub origin: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub usage: Option<i64>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SkillCommandRef {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        pub name: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SkillHubHit {
+        pub description: String,
+        pub name: String,
+    }
+
+    /// ``hermes_cli.skills_hub.inspect_skill``; ``{}`` when the identifier resolves nowhere.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SkillInspectInfo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub identifier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub skill_md_preview: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tags: Option<Vec<String>>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum SkillsAction {
+        #[serde(rename = "list")]
+        List,
+        #[serde(rename = "search")]
+        Search,
+        #[serde(rename = "install")]
+        Install,
+        #[serde(rename = "browse")]
+        Browse,
+        #[serde(rename = "inspect")]
+        Inspect,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
+    /// ``query`` is the search text / hub identifier / browse page (digits); ``page`` / ``page_size``
+    /// apply to ``browse``.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SkillsManageParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub action: Option<SkillsAction>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub page: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub page_size: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub query: Option<String>,
+    }
+
+    /// Shape follows the action: ``list`` → ``skills`` (category → names); ``search`` → ``results``;
+    /// ``install`` → ``installed`` + ``name``; ``browse`` → ``items`` + paging; ``inspect`` → ``info``.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SkillsManageResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub info: Option<SkillInspectInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub installed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub items: Option<Vec<SkillBrowseItem>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub page: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub results: Option<Vec<SkillHubHit>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub skills: Option<std::collections::BTreeMap<String, Vec<String>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub total: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub total_pages: Option<i64>,
+    }
+
+    /// ``agent.skill_commands.reload_skills``.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SkillsReloadDiff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub added: Option<Vec<SkillCommandRef>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub commands: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub removed: Option<Vec<SkillCommandRef>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub total: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub unchanged: Option<Vec<String>>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    /// ``session_id`` binds the rescan to that session's profile and workspace (project skills);
+    /// ``profile`` scopes a session-less rescan.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SkillsReloadParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SkillsReloadResult {
+        pub output: String,
+        pub result: SkillsReloadDiff,
     }
 
     /// ``tui_gateway/change_watcher.py::resolve_skin`` — the resolved active skin (``HermesSkin``).
@@ -2916,6 +5073,17 @@ pub mod types {
         /// Keys the schema does not declare (an open model).
         #[serde(flatten)]
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum SteerStatus {
+        #[serde(rename = "queued")]
+        Queued,
+        #[serde(rename = "rejected")]
+        Rejected,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
     }
 
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -3029,6 +5197,186 @@ pub mod types {
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
+    /// ``tool_progress._progress_subagent`` — every ``subagent.*`` frame; identity fields are optional
+    /// because older emitters omit them and the TUI spawn tree falls back to flat rendering.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SubagentEventPayload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub api_calls: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub child_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub delegation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub depth: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub duration_seconds: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub files_read: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub files_written: Option<Vec<String>>,
+        pub goal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub input_tokens: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub output_tail: Option<Vec<SubagentOutputTailEntry>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub output_tokens: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub parent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reasoning_tokens: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub status: Option<SubagentStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub subagent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub summary: Option<String>,
+        pub task_count: i64,
+        pub task_index: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_count: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_preview: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub toolsets: Option<Vec<String>>,
+        /// Keys the schema does not declare (an open model).
+        #[serde(flatten)]
+        pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SubagentIdParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub session_id: String,
+        pub subagent_id: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SubagentInterruptResult {
+        pub found: bool,
+        pub subagent_id: String,
+    }
+
+    /// ``delegations``: recently failed async delegation tasks for the session (durable store), newest first.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SubagentListResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub delegations: Option<Vec<FailedDelegation>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub subagents: Option<Vec<SubagentSnapshot>>,
+    }
+
+    /// ``tools/delegate_tool_results.py::_extract_output_tail`` row.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SubagentOutputTailEntry {
+        pub is_error: bool,
+        pub preview: String,
+        pub tool: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SubagentRosterEntry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub background: Option<i64>,
+        pub session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub subagents: Option<i64>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct SubagentRosterResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub sessions: Option<Vec<SubagentRosterEntry>>,
+    }
+
+    /// ``methods_subagents._SUBAGENT_SNAPSHOT_FIELDS`` projection of one live child record.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SubagentSnapshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub accepting_steer: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub child_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub delegation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub depth: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub goal: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub last_tool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub parent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub started_at: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub status: Option<SubagentStatus>,
+        pub subagent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_count: Option<i64>,
+    }
+
+    /// Lifecycle of one delegated child (``tools/delegate_tool_child_run.py``); ``failed`` /
+    /// ``error`` / ``timeout`` / ``interrupted`` / ``completed`` are terminal.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum SubagentStatus {
+        #[serde(rename = "queued")]
+        Queued,
+        #[serde(rename = "running")]
+        Running,
+        #[serde(rename = "completed")]
+        Completed,
+        #[serde(rename = "failed")]
+        Failed,
+        #[serde(rename = "error")]
+        Error,
+        #[serde(rename = "timeout")]
+        Timeout,
+        #[serde(rename = "interrupted")]
+        Interrupted,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SubagentSteerParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub session_id: String,
+        pub subagent_id: String,
+        pub text: String,
+    }
+
+    /// ``queued`` is not ``delivered``: a child past its final tool batch surfaces ``missed_steer``.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SubagentSteerResult {
+        pub status: SteerStatus,
+        pub subagent_id: String,
+        pub text: String,
+    }
+
+    /// ``available`` is false while the child has no live transcript yet (or it was cleaned up).
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SubagentTailResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub available: Option<bool>,
+        pub subagent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub truncated: Option<bool>,
+    }
+
     /// Original command, redacted server-side before any password-injection rewrite.
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct SudoRequestParams {
@@ -3140,6 +5488,18 @@ pub mod types {
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ToolShowRow {
+        pub description: String,
+        pub name: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ToolShowSection {
+        pub name: String,
+        pub tools: Vec<ToolShowRow>,
+    }
+
     /// ``tool_progress._on_tool_start`` (+ ``agent_callbacks._mirror_subagent_to_child`` rows with
     /// ``preview`` and empty ``args``). ``todos``/``revision`` are NOT set by the emitter; kept optional
     /// because tool.start rows may pass through connector redaction unchanged.
@@ -3160,6 +5520,76 @@ pub mod types {
         /// Keys the schema does not declare (an open model).
         #[serde(flatten)]
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum ToolsAction {
+        #[serde(rename = "enable")]
+        Enable,
+        #[serde(rename = "disable")]
+        Disable,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
+    /// ``names`` are toolset keys or ``server:tool`` MCP targets; with ``session_id`` the live session's
+    /// profile is authoritative and its agent is rebuilt.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ToolsConfigureParams {
+        pub action: ToolsAction,
+        pub names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ToolsConfigureResult {
+        pub changed: Vec<String>,
+        pub enabled_toolsets: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub info: Option<SessionLiveInfo>,
+        pub missing_servers: Vec<String>,
+        pub reset: bool,
+        pub unknown: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ToolsShowResult {
+        pub sections: Vec<ToolShowSection>,
+        pub total: i64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ToolsetEntry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_count: Option<i64>,
+    }
+
+    /// One row of ``methods_tools._toolset_rows``; ``tools`` only when the caller asked for them
+    /// (``tools.list``).
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ToolsetRow {
+        pub description: String,
+        pub enabled: bool,
+        pub name: String,
+        pub tool_count: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tools: Option<Vec<String>>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct ToolsetsListResult {
+        pub toolsets: Vec<ToolsetRow>,
     }
 
     /// One transcript row as the gateway PROJECTS it for renderers (``session_history._project_history``):
@@ -3210,6 +5640,14 @@ pub mod types {
         /// A value this client does not know yet (a newer gateway), kept verbatim.
         #[serde(untagged)]
         Unrecognized(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct UiMetaConflict {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub actual: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub expected: Option<serde_json::Value>,
     }
 
     /// ``tui_gateway/server.py::_get_usage`` + ``agent/context_breakdown.py::context_usage_fields``.
@@ -3270,6 +5708,29 @@ pub mod types {
         pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     }
 
+    /// ``_serialize_usage_bar``: one bar, magnitudes pre-formatted; ``pct_used`` only for ``plan``.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct UsageBar {
+        pub fill_fraction: f64,
+        pub kind: UsageBarKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pct_used: Option<i64>,
+        pub remaining_display: String,
+        pub spent_display: String,
+        pub total_display: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum UsageBarKind {
+        #[serde(rename = "plan")]
+        Plan,
+        #[serde(rename = "topup")]
+        Topup,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
     /// ``agent/plan_limits.py::LimitHit`` — a usage-window plan's limit: what ran out, when it resets, and
     /// the one-click ways on (switch to a recommended model, use / add credits).
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -3305,10 +5766,222 @@ pub mod types {
         pub provider: Option<String>,
     }
 
+    /// ``_serialize_usage_model`` — also embedded as ``usage`` in the billing / subscription states,
+    /// where the fail-open form is a bare ``{available: false}`` (no ``ok``).
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct UsageModel {
+        pub available: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub has_topup: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ok: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plan_bar: Option<UsageBar>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plan_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub renews_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub renews_display: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub subscription_remaining_display: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub topup_bar: Option<UsageBar>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub topup_remaining_display: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub total_spendable_display: Option<String>,
+    }
+
     /// The answer to any one-string prompt (sudo, secret, vault prompts, desktop bridges):
     /// ``''`` means skipped / declined.
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct ValueResult {
         pub value: String,
+    }
+
+    /// ``secret`` goes straight into the encrypted store; the result carries only the new id.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct VaultAddParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub kind: Option<VaultKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub origin: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub secret: Option<serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct VaultAddResult {
+        pub id: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct VaultCodeRequestParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub hint: Option<String>,
+        pub session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub site: Option<String>,
+    }
+
+    /// Metadata-only view (``VaultItemMeta.to_dict`` + ``backend``); never a secret.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct VaultItem {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub allowed_origins: Option<Vec<String>>,
+        pub backend: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub created_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub has_otp: Option<bool>,
+        pub id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub identifier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub identifier_type: Option<String>,
+        pub kind: String,
+        pub label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub origin: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    pub enum VaultKind {
+        #[serde(rename = "login")]
+        Login,
+        #[serde(rename = "payment")]
+        Payment,
+        #[serde(rename = "address")]
+        Address,
+        /// A value this client does not know yet (a newer gateway), kept verbatim.
+        #[serde(untagged)]
+        Unrecognized(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct VaultListResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub items: Option<Vec<VaultItem>>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct VaultLockParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct VaultLockResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub locked: Option<bool>,
+    }
+
+    /// ``target`` is the opaque binding the renderer minted for one in-app browser tab.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct VaultPreviewFillParams {
+        pub handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+        pub target: String,
+    }
+
+    /// Counts and the page origin only: never a secret.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct VaultPreviewFillResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub filled_fields: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub origin: Option<String>,
+        pub success: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct VaultRemoveParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct VaultRemoveResult {
+        pub removed: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct VaultSaveLoginRequestParams {
+        pub origin: String,
+        pub session_id: String,
+        pub site: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct VaultSource {
+        pub display_name: String,
+        pub enabled: bool,
+        pub installed: bool,
+        pub name: String,
+        pub needs_unlock: bool,
+        pub unlocked: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct VaultSourceSetParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct VaultSourceSetResult {
+        pub enabled: bool,
+        pub name: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct VaultSourcesResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub sources: Option<Vec<VaultSource>>,
+    }
+
+    /// The master password is consumed by the manager CLI and never stored or logged.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    pub struct VaultUnlockParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub password: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct VaultUnlockRequestParams {
+        pub backend: String,
+        pub display_name: String,
+        pub session_id: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct VaultUnlockResult {
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub unlocked: Option<bool>,
     }
 }

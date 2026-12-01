@@ -38,6 +38,7 @@ fn conn(epoch: u64) -> Conn {
         driver: Driver::new(tx),
         inputs: rx,
         tags: HashMap::new(),
+        rest: HashMap::new(),
     }
 }
 
@@ -255,4 +256,266 @@ fn an_attached_file_is_read_whole_unless_it_is_too_big_missing_or_not_a_file() {
     let not_a_file = read_capped(dir.to_str().expect("path"), 1024).expect_err("a directory");
     assert!(not_a_file.contains("is not a file"), "{not_a_file}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ── REST ────────────────────────────────────────────────────────────────────────────────────
+
+/// One request as the fake gateway read it.
+#[derive(Clone, Debug)]
+struct Seen {
+    method: String,
+    path: String,
+    /// Lower-cased header lines.
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Seen {
+    fn header(&self, name: &str) -> Option<&str> {
+        let prefix = format!("{name}:");
+        self.head.lines().find_map(|l| l.strip_prefix(prefix.as_str())).map(str::trim)
+    }
+}
+
+/// A gateway's HTTP side for the tests: `/api/t/<status>` answers with that status (a JSON body,
+/// except `200`, which answers what the test asked for in the path's tail), `/api/t/slow` never
+/// answers, `/api/t/html` is the single-page fallback, `/api/t/moved` redirects. Anything else
+/// (the WebSocket the connection also tries) is refused with 404. Every request it reads is kept.
+struct FakeGateway {
+    origin: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl FakeGateway {
+    fn start() -> FakeGateway {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let Ok(mut tcp) = tcp else { return };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let end = loop {
+                        let Ok(n) = tcp.read(&mut chunk) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                    let mut body = buf[end..].to_vec();
+                    while body.len() < len {
+                        let Ok(n) = tcp.read(&mut chunk) else { return };
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk[..n]);
+                    }
+                    let mut first = head.lines().next().unwrap_or_default().split(' ');
+                    let (method, path) =
+                        (first.next().unwrap_or_default().to_owned(), first.next().unwrap_or_default().to_owned());
+                    let reply = match path.split('?').next().unwrap_or_default() {
+                        "/api/t/slow" => {
+                            log.lock().unwrap_or_else(PoisonError::into_inner).push(Seen { method, path, head, body });
+                            std::thread::sleep(Duration::from_secs(5));
+                            return;
+                        }
+                        "/api/t/html" => reply(200, "text/html", "<!doctype html><html></html>", &[]),
+                        "/api/t/moved" => reply(302, "application/json", "", &[("Location", "http://127.0.0.1:1/x")]),
+                        "/api/t/200" => reply(200, "application/json", r#"{"ok":true,"n":1}"#, &[]),
+                        "/api/t/401" => reply(401, "application/json", r#"{"detail":"Unauthorized"}"#, &[]),
+                        "/api/t/403" => reply(403, "application/json", r#"{"detail":"profile_scope_mismatch"}"#, &[]),
+                        "/api/t/404" => reply(404, "application/json", r#"{"detail":"Not Found"}"#, &[]),
+                        "/api/t/500" => reply(500, "application/json", r#"{"detail":"boom"}"#, &[]),
+                        "/api/t/503" => reply(503, "application/json", r#"{"detail":"draining"}"#, &[]),
+                        _ => reply(404, "application/json", r#"{"detail":"Not Found"}"#, &[]),
+                    };
+                    log.lock().unwrap_or_else(PoisonError::into_inner).push(Seen { method, path, head, body });
+                    let _ = tcp.write_all(reply.as_bytes());
+                });
+            }
+        });
+        FakeGateway { origin, seen }
+    }
+
+    /// The requests that reached `path`, in order.
+    fn hits(&self, path: &str) -> Vec<Seen> {
+        let all = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        all.iter().filter(|s| s.path.split('?').next() == Some(path)).cloned().collect()
+    }
+}
+
+fn reply(status: u16, content_type: &str, body: &str, extra: &[(&str, &str)]) -> String {
+    let extra: String = extra.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A bridge connected (epoch 5) to a saved remote gateway in token mode at `origin`, with an extra
+/// header the connection carries.
+fn bridge_to(root: &TempRoot, origin: &str) -> Bridge {
+    save_registry(
+        root,
+        json!([{"id": "lab", "kind": "remote", "label": "Lab", "url": origin, "token": "tok-0123456789",
+            "headers": {"X-Edge-Key": "edge-1"}}]),
+    );
+    let bridge = Bridge::start(config(root), || {}).expect("started");
+    wait_for(&bridge, |e| e.iter().any(|e| matches!(e, Event::ConnectionsLoaded { .. })));
+    bridge.send([Command::Connect { epoch: 5, connection_id: Some("lab".into()), remember: false }]);
+    bridge
+}
+
+fn rest_tag(epoch: u64, generation: u64, slot: &str) -> hermes_model::RestTag {
+    hermes_model::RestTag { epoch, generation, slot: hermes_model::RestSlot::new(slot) }
+}
+
+/// Ask `request` and wait for its answer.
+fn rest(bridge: &Bridge, generation: u64, request: hermes_gateway::RestRequest) -> hermes_model::RestOutcome {
+    let tag = rest_tag(5, generation, "t");
+    bridge.send([Command::Rest { tag: tag.clone(), request }]);
+    let seen = wait_for(bridge, |e| e.iter().any(|e| matches!(e, Event::RestAnswered { .. })));
+    let answered: Vec<_> = seen
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::RestAnswered { tag, result } => Some((tag, result)),
+            _ => None,
+        })
+        .collect();
+    let [(got, result)] = &answered[..] else { panic!("one answer expected: {answered:?}") };
+    assert_eq!(*got, tag, "the answer carries the tag it was asked with");
+    result.clone()
+}
+
+#[test]
+fn a_rest_call_carries_the_connections_credentials_and_answers_with_its_tag() {
+    let root = TempRoot::new("rest-ok");
+    let gateway = FakeGateway::start();
+    let bridge = bridge_to(&root, &gateway.origin);
+    let ok = rest(&bridge, 1, hermes_gateway::RestRequest::get("/api/t/200?profile=work")).expect("answered");
+    assert_eq!(ok.0, json!({"ok": true, "n": 1}));
+    let hits = gateway.hits("/api/t/200");
+    assert_eq!(hits.len(), 1, "sent once");
+    let seen = &hits[0];
+    assert_eq!((seen.method.as_str(), seen.path.as_str()), ("get", "/api/t/200?profile=work"));
+    assert_eq!(seen.header("x-hermes-session-token"), Some("tok-0123456789"), "{}", seen.head);
+    assert_eq!(seen.header("x-edge-key"), Some("edge-1"), "the connection's extra headers go along");
+    assert!(seen.header("x-hermes-gateway-ticket").is_none(), "tickets are for local gateways: {}", seen.head);
+    assert!(seen.header("origin").is_none(), "{}", seen.head);
+
+    // A write carries its JSON body, and is sent once.
+    let body = json!({"key": "OPENAI_API_KEY"});
+    let write =
+        hermes_gateway::RestRequest::new(hermes_platform::HttpMethod::Post, "/api/t/200").with_body(body.clone());
+    rest(&bridge, 2, write).expect("answered");
+    let hits = gateway.hits("/api/t/200");
+    assert_eq!(hits.len(), 2);
+    assert_eq!(serde_json::from_slice::<Value>(&hits[1].body).expect("json"), body);
+    drop(bridge);
+}
+
+#[test]
+fn every_way_a_gateway_can_answer_comes_back_as_a_failure_the_page_can_act_on() {
+    use hermes_model::RestFailureKind as Kind;
+    let root = TempRoot::new("rest-failures");
+    let gateway = FakeGateway::start();
+    let bridge = bridge_to(&root, &gateway.origin);
+    let mut generation = 0;
+    let mut failure = |path: &str| {
+        generation += 1;
+        rest(&bridge, generation, hermes_gateway::RestRequest::get(path)).expect_err(path)
+    };
+
+    for (status, message) in [(401, "401: Unauthorized"), (403, "403: profile_scope_mismatch"), (404, "404: Not Found")]
+    {
+        let f = failure(&format!("/api/t/{status}"));
+        assert_eq!((f.kind, f.status, f.message.as_str()), (Kind::Status, Some(status), message));
+    }
+    assert!(failure("/api/t/401").is_refused() && failure("/api/t/403").is_refused());
+    assert!(failure("/api/t/404").is_unserved(), "a route this gateway lacks hides its feature");
+    let server = failure("/api/t/500");
+    assert_eq!((server.kind, server.status, server.message.as_str()), (Kind::Status, Some(500), "500: boom"));
+
+    let html = failure("/api/t/html");
+    assert_eq!((html.kind, html.is_unserved()), (Kind::NotServed, true), "the SPA's fallback page");
+    let moved = failure("/api/t/moved");
+    assert_eq!((moved.kind, moved.status), (Kind::Redirected, Some(302)), "never followed");
+
+    // A status is never retried: the gateway saw each request once.
+    for path in ["/api/t/401", "/api/t/403", "/api/t/404", "/api/t/500", "/api/t/html", "/api/t/moved"] {
+        let expected = if matches!(path, "/api/t/401" | "/api/t/403" | "/api/t/404") { 2 } else { 1 };
+        assert_eq!(gateway.hits(path).len(), expected, "{path} asked {expected} time(s)");
+    }
+    drop(bridge);
+}
+
+#[test]
+fn a_call_with_no_answer_in_time_fails_once_and_is_never_sent_again() {
+    let root = TempRoot::new("rest-timeout");
+    let gateway = FakeGateway::start();
+    let bridge = bridge_to(&root, &gateway.origin);
+    let mut slow = hermes_gateway::RestRequest::new(hermes_platform::HttpMethod::Post, "/api/t/slow");
+    slow.timeout_ms = Some(300);
+    let started = std::time::Instant::now();
+    let f = rest(&bridge, 1, slow).expect_err("no answer");
+    assert_eq!(f.kind, hermes_model::RestFailureKind::TimedOut, "{f:?}");
+    assert!(started.elapsed() < Duration::from_secs(4), "the deadline is the call's own");
+    // It may have run: not sent a second time (not even a read is replayed after a timeout).
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(gateway.hits("/api/t/slow").len(), 1);
+    drop(bridge);
+}
+
+#[test]
+fn a_call_asked_under_another_epoch_or_with_no_connection_is_refused_unsent() {
+    use hermes_model::RestFailureKind as Kind;
+    let root = TempRoot::new("rest-epoch");
+    let gateway = FakeGateway::start();
+    let bridge = bridge_to(&root, &gateway.origin);
+    // The user moved to another gateway (epoch 6) while a write meant for the old one was queued.
+    let stale = rest_tag(4, 1, "t");
+    bridge.send([Command::Rest {
+        tag: stale.clone(),
+        request: hermes_gateway::RestRequest::new(hermes_platform::HttpMethod::Post, "/api/t/200")
+            .with_body(json!({"key": "meant for another gateway"})),
+    }]);
+    let seen = wait_for(&bridge, |e| e.iter().any(|e| matches!(e, Event::RestAnswered { .. })));
+    let answered = seen.iter().find_map(|e| match e {
+        Event::RestAnswered { tag, result } => Some((tag.clone(), result.clone())),
+        _ => None,
+    });
+    let (tag, result) = answered.expect("answered");
+    assert_eq!(tag, stale);
+    assert_eq!(result.expect_err("refused").kind, Kind::NotConnected);
+    assert!(gateway.hits("/api/t/200").is_empty(), "it never left this app");
+    drop(bridge);
+
+    // No connection at all: the model still hears back, so nothing waits.
+    let root = TempRoot::new("rest-none");
+    let bridge = Bridge::start(config(&root), || {}).expect("started");
+    wait_for(&bridge, |e| e.iter().any(|e| matches!(e, Event::ConnectionsLoaded { .. })));
+    bridge.send([Command::Connect { epoch: 1, connection_id: Some("gone".into()), remember: false }]);
+    wait_for(&bridge, |e| !statuses(e).is_empty());
+    let tag = rest_tag(1, 1, "t");
+    bridge.send([Command::Rest { tag: tag.clone(), request: hermes_gateway::RestRequest::get("/api/status") }]);
+    let seen = wait_for(&bridge, |e| e.iter().any(|e| matches!(e, Event::RestAnswered { .. })));
+    assert!(
+        seen.iter().any(|e| matches!(e, Event::RestAnswered { tag: t, result: Err(f) }
+            if *t == tag && f.kind == Kind::NotConnected)),
+        "{seen:?}"
+    );
+    drop(bridge);
 }
