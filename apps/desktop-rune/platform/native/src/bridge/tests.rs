@@ -188,6 +188,7 @@ fn config(root: &TempRoot) -> BridgeConfig {
         facts: LocalFacts::from_process(root.0.join("home")),
         kv_root: None,
         ssh_control_dir: root.0.join("ssh"),
+        browser: None,
     }
 }
 
@@ -373,10 +374,15 @@ impl FakeGateway {
         let origin = format!("http://{}", listener.local_addr().expect("addr"));
         let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
         let log = seen.clone();
+        // How many times the sign-in of the mock OAuth provider was polled.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let device = format!(
+            r#"{{"session_id":"mock-sess","flow":"device_code","user_code":"MOCK-CODE","verification_url":"{origin}/device","expires_in":600,"poll_interval":5}}"#
+        );
         std::thread::spawn(move || {
             for tcp in listener.incoming() {
                 let Ok(mut tcp) = tcp else { return };
-                let log = log.clone();
+                let (log, polls, device) = (log.clone(), polls.clone(), device.clone());
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -425,6 +431,27 @@ impl FakeGateway {
                         "/api/t/404" => reply(404, "application/json", r#"{"detail":"Not Found"}"#, &[]),
                         "/api/t/500" => reply(500, "application/json", r#"{"detail":"boom"}"#, &[]),
                         "/api/t/503" => reply(503, "application/json", r#"{"detail":"draining"}"#, &[]),
+                        // A mock account provider: a device-code sign-in that is pending once and
+                        // then approved, as the gateway's `oauth.py` answers.
+                        "/api/providers/oauth" => reply(
+                            200,
+                            "application/json",
+                            r#"{"providers":[{"id":"mock","name":"Mock","flow":"device_code","cli_command":"","status":{"logged_in":false}}]}"#,
+                            &[],
+                        ),
+                        "/api/providers/oauth/mock/start" => reply(200, "application/json", &device, &[]),
+                        "/api/providers/oauth/mock/poll/mock-sess" => {
+                            let status = if polls.fetch_add(1, Ordering::SeqCst) == 0 { "pending" } else { "approved" };
+                            reply(
+                                200,
+                                "application/json",
+                                &format!(r#"{{"session_id":"mock-sess","status":"{status}"}}"#),
+                                &[],
+                            )
+                        }
+                        "/api/providers/oauth/sessions/mock-sess" => {
+                            reply(200, "application/json", r#"{"ok":true,"session_id":"mock-sess"}"#, &[])
+                        }
                         _ => reply(404, "application/json", r#"{"detail":"Not Found"}"#, &[]),
                     };
                     log.lock().unwrap_or_else(PoisonError::into_inner).push(Seen { method, path, head, body });
@@ -677,4 +704,149 @@ fn a_connection_dialed_again_under_the_same_epoch_answers_what_it_still_owed() {
             if *tag == slot && f.kind == Kind::NotConnected)),
         "the slot: {owed:?}"
     );
+}
+
+/// The page's model and the bridge, wired as the app does: what the bridge says goes through
+/// `step`, and what `step` asks goes to the bridge.
+struct Wired {
+    bridge: Bridge,
+    state: hermes_model::State,
+}
+
+impl Wired {
+    fn to(bridge: Bridge) -> Wired {
+        Wired { bridge, state: hermes_model::State::default() }
+    }
+
+    fn page(&mut self, event: hermes_model::PageEvent) {
+        let commands = hermes_model::step(&mut self.state, Event::Page(event));
+        self.bridge.send(commands);
+    }
+
+    /// Run until `done` holds of the state (what the bridge says is fed to the model meanwhile).
+    fn until(&mut self, what: &str, mut done: impl FnMut(&hermes_model::State) -> bool) {
+        for _ in 0..800 {
+            for event in self.bridge.drain() {
+                let commands = hermes_model::step(&mut self.state, event);
+                self.bridge.send(commands);
+            }
+            if done(&self.state) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never: {what}; {:?}", self.state);
+    }
+}
+
+fn recording_browser(opened: &Arc<Mutex<Vec<String>>>) -> crate::BrowserOpener {
+    let opened = opened.clone();
+    Arc::new(move |url: String| {
+        opened.lock().unwrap_or_else(PoisonError::into_inner).push(url);
+        Box::pin(async { Ok(()) })
+    })
+}
+
+#[test]
+fn a_provider_sign_in_runs_against_a_mock_oauth_server_and_ends_when_it_approves() {
+    let root = TempRoot::new("oauth-mock");
+    let gateway = FakeGateway::start();
+    save_registry(
+        &root,
+        json!([{"id": "lab", "kind": "remote", "label": "Lab", "url": gateway.origin, "token": "tok-0123456789"}]),
+    );
+    let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut config = config(&root);
+    config.browser = Some(recording_browser(&opened));
+    let mut wired = Wired::to(Bridge::start(config, || {}).expect("started"));
+    wired.until("the saved connections loaded", |s| s.connected);
+    // The user's gateway is the saved one, and the Models page is open.
+    let commands = hermes_model::step(&mut wired.state, Event::SelectConnection { connection_id: Some("lab".into()) });
+    wired.bridge.send(commands);
+    let route = hermes_model::Route::Settings(hermes_model::SettingsPage::Models);
+    let commands = hermes_model::step(&mut wired.state, Event::Navigate { route });
+    wired.bridge.send(commands);
+    wired.until("the account providers were listed", |s| !hermes_model::models::accounts(s).is_empty());
+
+    wired.page(hermes_model::PageEvent::StartProviderLogin { id: "mock".into() });
+    wired.until("the sign-in waits on the provider", |s| {
+        s.models_page
+            .login
+            .as_ref()
+            .is_some_and(|l| matches!(l.stage, hermes_model::models::LoginStage::Waiting { .. }))
+    });
+    wired
+        .until("the provider's page was opened", |_| !opened.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+    assert_eq!(*opened.lock().unwrap_or_else(PoisonError::into_inner), [format!("{}/device", gateway.origin)]);
+    // The first poll is pending, the next (after the gap) approves it.
+    wired.until("the provider approved", |s| s.models_page.login.is_none());
+    assert_eq!(wired.state.models_page.outcomes.get("mock"), Some(&hermes_model::models::Outcome::SignedIn));
+    let polls = gateway.hits("/api/providers/oauth/mock/poll/mock-sess");
+    assert_eq!(polls.len(), 2, "pending once, then approved");
+    assert!(polls[0].path.contains("wait=25"), "{}", polls[0].path);
+    assert_eq!(polls[0].header("x-hermes-session-token"), Some("tok-0123456789"));
+    assert!(gateway.hits("/api/providers/oauth/sessions/mock-sess").is_empty(), "nothing was cancelled");
+    let printed = format!("{:?}", wired.state);
+    assert!(!printed.contains("MOCK-CODE"), "the code reached a Debug");
+}
+
+#[test]
+fn cancelling_a_sign_in_closes_its_session_on_the_server_and_stops_asking() {
+    let root = TempRoot::new("oauth-cancel");
+    let gateway = FakeGateway::start();
+    save_registry(
+        &root,
+        json!([{"id": "lab", "kind": "remote", "label": "Lab", "url": gateway.origin, "token": "tok-0123456789"}]),
+    );
+    let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut config = config(&root);
+    config.browser = Some(recording_browser(&opened));
+    let mut wired = Wired::to(Bridge::start(config, || {}).expect("started"));
+    wired.until("the saved connections loaded", |s| s.connected);
+    let commands = hermes_model::step(&mut wired.state, Event::SelectConnection { connection_id: Some("lab".into()) });
+    wired.bridge.send(commands);
+    wired.page(hermes_model::PageEvent::StartProviderLogin { id: "mock".into() });
+    wired.until("the sign-in waits on the provider", |s| {
+        s.models_page
+            .login
+            .as_ref()
+            .is_some_and(|l| matches!(l.stage, hermes_model::models::LoginStage::Waiting { .. }))
+    });
+    wired.page(hermes_model::PageEvent::CancelProviderLogin);
+    wired.until("the server was told", |_| !gateway.hits("/api/providers/oauth/sessions/mock-sess").is_empty());
+    assert_eq!(gateway.hits("/api/providers/oauth/sessions/mock-sess")[0].method, "delete");
+    // Whatever poll was out answers now: nothing is signed in by it, and nothing polls again.
+    std::thread::sleep(Duration::from_millis(1_500));
+    wired.until("quiet", |_| true);
+    assert!(wired.state.models_page.login.is_none() && wired.state.models_page.outcomes.is_empty());
+    assert!(gateway.hits("/api/providers/oauth/mock/poll/mock-sess").len() <= 1, "no poll after the cancel");
+}
+
+#[test]
+fn the_browser_is_asked_only_for_web_pages_and_a_timer_wakes_the_model_once() {
+    let root = TempRoot::new("open-url");
+    let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut config = config(&root);
+    config.browser = Some(recording_browser(&opened));
+    let bridge = Bridge::start(config, || {}).expect("started");
+    wait_for(&bridge, |e| e.iter().any(|e| matches!(e, Event::ConnectionsLoaded { .. })));
+    bridge.send([
+        Command::OpenUrl { epoch: 0, serial: 1, url: "file:///etc/passwd".into() },
+        Command::OpenUrl { epoch: 0, serial: 2, url: "HTTPS://provider.example/device".into() },
+        Command::After { epoch: 0, id: 9, millis: 30 },
+    ]);
+    let seen = wait_for(&bridge, |e| {
+        e.iter().filter(|e| matches!(e, Event::Page(hermes_model::PageEvent::UrlOpened { .. }))).count() == 2
+            && e.iter().any(|e| matches!(e, Event::Page(hermes_model::PageEvent::Elapsed { id: 9, .. })))
+    });
+    assert_eq!(*opened.lock().unwrap_or_else(PoisonError::into_inner), ["HTTPS://provider.example/device"]);
+    let results: Vec<(u64, bool)> = seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Page(hermes_model::PageEvent::UrlOpened { serial, result, .. }) => Some((*serial, result.is_ok())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results.contains(&(1, false)) && results.contains(&(2, true)), "{results:?}");
 }

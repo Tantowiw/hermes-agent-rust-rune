@@ -1,7 +1,7 @@
 //! The main pane: the open session, or what to do when none is.
 
 use crate::widgets::{button, dot, link};
-use crate::{App, Menu, composer, connection, model_menu, transcript};
+use crate::{App, composer, connection, model_menu, transcript};
 use hermes_gateway::Status;
 use hermes_model::edits::{Edit, EditState};
 use hermes_model::{Event, OpenSession};
@@ -32,9 +32,6 @@ fn session_pane(s: &App, open: &OpenSession, cx: &mut Cx<App>) -> El {
     }
     for banner in banners(s, open) {
         out = out.child(banner);
-    }
-    if s.menu == Menu::Model {
-        out = out.child(model_menu::panel(s, cx));
     }
     if let Some(confirm) = model_menu::confirm_panel(s) {
         out = out.child(confirm);
@@ -159,6 +156,12 @@ fn banners(s: &App, open: &OpenSession) -> Vec<El> {
                     Edit::Rename { .. } => t!(s, "chat.saving_title").to_owned(),
                     Edit::Archive { .. } => t!(s, "chat.archiving").to_owned(),
                     Edit::Model { model, .. } => tf!(s, "chat.switching", model = model),
+                    Edit::Reasoning { effort } => {
+                        tf!(s, "chat.setting_effort", effort = s.say(&hermes_model::models::effort_text(effort)))
+                    }
+                    Edit::Speed { tier } => {
+                        tf!(s, "chat.setting_speed", tier = s.say(&hermes_model::models::tier_text(tier)))
+                    }
                 };
                 out.push(banner("edit-working", &what, s.dark, tok::accent(3, s.dark), None));
             }

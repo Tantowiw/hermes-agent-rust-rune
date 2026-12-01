@@ -44,6 +44,7 @@ fn config_at(root: &Path) -> BridgeConfig {
         facts: LocalFacts::from_process(root.join("home")),
         kv_root: None,
         ssh_control_dir: root.join("ctl"),
+        browser: None,
     }
 }
 

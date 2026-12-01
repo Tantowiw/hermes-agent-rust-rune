@@ -203,6 +203,7 @@ fn app(
         facts,
         kv_root: Some(root.join("kv")),
         ssh_control_dir: root.join("ssh"),
+        browser: None,
     };
     let woken = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let w = woken.clone();
@@ -394,6 +395,7 @@ fn app(
     if prompts {
         answer_prompts(&mut rt, &mut seen, &frame, &sid)?;
     } else {
+        providers_and_profiles(&mut rt, &mut seen, &frame, &home, &sid)?;
         operate(&mut rt, &mut seen, &frame, &sid)?;
     }
     // One wake per batch: far fewer than the frames drawn, never one per event.
@@ -500,6 +502,288 @@ fn rest_through_the_app(
             return Err(format!("a missing route should be unserved, got {other:?} {words:?}"));
         }
     }
+    Ok(())
+}
+
+/// The Models page, the presets and the profiles, as a user drives them, against the isolated
+/// gateway: a fake API key saved and removed (`.env` of the temporary home is read back), the
+/// account providers listed (no sign-in is started: that would reach a real provider), the main
+/// model written, a session's reasoning and speed set, a profile created, looked at (its session
+/// list is its own and the connection is the same), edited, renamed and deleted (its folder is
+/// read back). Nothing outside the temporary home is touched.
+fn providers_and_profiles(
+    rt: &mut Runtime<App>,
+    seen: &mut Vec<String>,
+    frame: &dyn Fn(&mut Runtime<App>, &mut Vec<String>),
+    home: &std::path::Path,
+    sid: &str,
+) -> R<()> {
+    use hermes_model::models::{self, Auth, Outcome};
+    use hermes_model::{PageEvent, SettingsPage};
+    let env_text = || std::fs::read_to_string(home.join(".env")).unwrap_or_default();
+
+    // ---- the Models page ----
+    rt.update(|s, _| s.open_settings(SettingsPage::Models));
+    until(rt, seen, frame, "the Models page reads", |s| {
+        let page = &s.model.models_page;
+        (page.catalog.options.is_some() || page.catalog.error.is_some())
+            && s.model.rest.slot(&hermes_model::RestSlot::new("oauth-list")).is_some_and(|slot| !slot.loading)
+    })?;
+    if let Some(why) = &rt.state.model.models_page.catalog.error {
+        return Err(format!("model.options (include_unconfigured): {}", why.english()));
+    }
+    let rows = models::rows(&rt.state.model);
+    let key_provider = rows
+        .iter()
+        .find(|r| r.auth == Auth::ApiKey && !r.connected && r.key_env.is_some())
+        .cloned()
+        .ok_or("the gateway lists no API-key provider that is not connected")?;
+    let accounts = models::accounts(&rt.state.model);
+    ok(
+        "the Models page reads providers",
+        format!("{} providers, {} account providers, {} to key", rows.len(), accounts.len(), key_provider.slug),
+    );
+    if accounts.is_empty() {
+        return Err(format!("/api/providers/oauth listed nothing: {:?}", models::accounts_failure(&rt.state.model)));
+    }
+
+    let fake_key = "sk-f2-FAKE-key-not-real-0000";
+    let env_var = key_provider.key_env.clone().unwrap_or_default();
+    let slug = key_provider.slug.clone();
+    rt.update({
+        let slug = slug.clone();
+        move |s, _| {
+            let mut typed = rune::TextEdit::default().secure();
+            typed.replace_text(fake_key);
+            s.models_ui.keys.insert(slug.clone(), typed);
+            s.save_provider_key(&slug);
+        }
+    });
+    until(rt, seen, frame, "the key is saved", |s| s.model.models_page.outcomes.contains_key(&slug))?;
+    match rt.state.model.models_page.outcomes.get(&slug) {
+        Some(Outcome::Saved) => {}
+        other => return Err(format!("saving the fake key for {slug} came to {other:?}")),
+    }
+    if !env_text().contains(&format!("{env_var}={fake_key}")) {
+        return Err(format!("{env_var} is not in the isolated .env after the save"));
+    }
+    if rt.state.models_ui.keys.get(&slug).is_some_and(|typed| !typed.text.is_empty()) {
+        return Err("the typed key stays in the field after it was saved".into());
+    }
+    if !models::rows(&rt.state.model).iter().any(|r| r.slug == slug && r.connected) {
+        return Err(format!("{slug} is not connected after its key was saved"));
+    }
+    ok("a fake API key is saved (model.save_key)", format!("{env_var} in the isolated .env"));
+
+    // Disconnect: the question, then its yes.
+    rt.update({
+        let slug = slug.clone();
+        move |s, _| {
+            s.dispatch(Event::Page(PageEvent::AskDisconnectProvider { slug: slug.clone() }));
+            s.dispatch(Event::Page(PageEvent::DisconnectProvider { slug }));
+        }
+    });
+    until(rt, seen, frame, "the provider is disconnected", |s| {
+        matches!(s.model.models_page.outcomes.get(&slug), Some(Outcome::Disconnected | Outcome::Failed(_)))
+    })?;
+    if let Some(Outcome::Failed(why)) = rt.state.model.models_page.outcomes.get(&slug) {
+        return Err(format!("model.disconnect: {}", why.english()));
+    }
+    if env_text().contains(fake_key) {
+        return Err("the fake key is still in the isolated .env after the disconnect".into());
+    }
+    ok("the provider is disconnected (model.disconnect)", "the key is gone from the isolated .env");
+
+    // The main model, the same one: written for the profile, asked about first when guarded.
+    if let Some((model, provider)) = models::main_model(&rt.state.model) {
+        rt.update({
+            let (model, provider) = (model.clone(), provider.clone());
+            move |s, _| s.dispatch(Event::Page(PageEvent::SetMainModel { provider, model }))
+        });
+        until(rt, seen, frame, "the main model is answered", |s| {
+            let main = &s.model.models_page.main;
+            main.working.is_none() && (main.applied.is_some() || main.error.is_some() || main.confirm.is_some())
+        })?;
+        if rt.state.model.models_page.main.confirm.is_some() {
+            rt.update(|s, _| s.dispatch(Event::Page(PageEvent::ConfirmMainModel)));
+            until(rt, seen, frame, "the confirmed main model is answered", |s| {
+                let main = &s.model.models_page.main;
+                main.working.is_none() && (main.applied.is_some() || main.error.is_some())
+            })?;
+        }
+        if let Some(why) = &rt.state.model.models_page.main.error {
+            return Err(format!("POST /api/model/set: {}", why.english()));
+        }
+        ok("the main model is written", format!("{model} ({provider})"));
+    }
+
+    // ---- the presets of the session ----
+    let id = sid.to_owned();
+    rt.update(move |s, _| s.open_session(&id));
+    until(rt, seen, frame, "the session reads", |s| s.active().is_some_and(|o| o.revision.is_some()))?;
+    let id = sid.to_owned();
+    rt.update(move |s, _| s.set_reasoning(&id, "high"));
+    until(rt, seen, frame, "the reasoning pick is answered", |s| {
+        s.active().is_some_and(|o| o.edit.as_ref().is_none_or(|e| e.state != hermes_model::edits::EditState::Working))
+    })?;
+    let outcome = rt.state.active().and_then(|o| o.edit.as_ref().map(|e| format!("{:?}", e.state)));
+    let effort = rt.state.active().map(|o| models::effort_of(&o.info)).unwrap_or_default();
+    match (&outcome, effort.as_str()) {
+        (None, "high") => ok("the reasoning effort is set (session.mutate)", "applied, session.info says high"),
+        (Some(deferred), _) if deferred.contains("Deferred") => {
+            ok("the reasoning effort is set (session.mutate)", "deferred to the next turn")
+        }
+        _ => return Err(format!("setting the reasoning effort came to {outcome:?}, effort {effort:?}")),
+    }
+    // The mock model has no fast mode: the gateway refuses, and the refusal is shown in words.
+    let id = sid.to_owned();
+    rt.update(move |s, _| s.set_speed(&id, "fast"));
+    let t = Instant::now();
+    while rt
+        .state
+        .active()
+        .is_some_and(|o| o.edit.as_ref().is_some_and(|e| e.state == hermes_model::edits::EditState::Working))
+    {
+        if t.elapsed() > Duration::from_secs(60) {
+            return Err("the speed pick was never answered".into());
+        }
+        frame(rt, seen);
+    }
+    match rt.state.active().and_then(|o| o.edit.as_ref().map(|e| e.state.clone())) {
+        Some(hermes_model::edits::EditState::Failed(why)) if why.name() == Some("edit.fast_unavailable") => {
+            ok("the speed pick is refused for a model with no fast mode (config.set fast)", why.english());
+        }
+        None => ok("the speed is set (config.set fast)", "applied"),
+        other => return Err(format!("the speed pick came to {other:?}")),
+    }
+    rt.update(|s, _| {
+        if let Some(id) = s.model.active_session.clone() {
+            s.dispatch(Event::DismissEdit { session_id: id });
+        }
+    });
+
+    // ---- profiles ----
+    let listed = |s: &App, name: &str| s.model.profiles.list.rows.iter().any(|r| r.name == name);
+    rt.update(|s, _| s.open_settings(SettingsPage::Profiles));
+    until(rt, seen, frame, "the profiles are listed", |s| s.model.profiles.list.loaded)?;
+    let epoch = rt.state.model.epoch();
+    rt.update(|s, _| {
+        s.dispatch(Event::Page(PageEvent::OpenProfileDialog { kind: hermes_model::profiles::DialogKind::Create }));
+        let serial = s.model.profiles.dialog.as_ref().map_or(0, |d| d.serial);
+        s.dispatch(Event::Page(PageEvent::SubmitProfileDialog {
+            serial,
+            name: "f2-work".into(),
+            description: "made by f2-bridge".into(),
+            clone_from: None,
+        }));
+    });
+    until(rt, seen, frame, "the profile is created", |s| {
+        s.model.profiles.dialog.as_ref().is_none_or(|d| d.error.is_some()) && listed(s, "f2-work")
+            || s.model.profiles.dialog.as_ref().is_some_and(|d| d.error.is_some())
+    })?;
+    if let Some(why) = rt.state.model.profiles.dialog.as_ref().and_then(|d| d.error.as_ref()) {
+        return Err(format!("POST /api/profiles: {}", why.english()));
+    }
+    if !home.join("profiles").join("f2-work").is_dir() {
+        return Err("the profile's folder is not in the isolated home".into());
+    }
+    ok("a profile is created (native-profile-create)", "the folder is in the isolated home");
+
+    // Looking at it: the connection stays, the session list is the profile's own.
+    rt.update(|s, _| s.select_profile("f2-work"));
+    until(rt, seen, frame, "the profile's own session list", |s| s.model.sessions.loaded)?;
+    if rt.state.model.epoch() != epoch || rt.state.model.status != Some(Status::Ready) {
+        return Err("looking at another profile redialed the connection".into());
+    }
+    if rt.state.model.sessions.rows.iter().any(|r| r.session_id == sid) {
+        return Err("the new profile's session list shows the default profile's session".into());
+    }
+    ok("looking at the profile keeps the connection", "its session list does not hold the default's session");
+    rt.update(|s, _| s.select_profile("default"));
+    until(rt, seen, frame, "the default's list is back", |s| {
+        s.model.sessions.loaded && s.model.sessions.rows.iter().any(|r| r.session_id == sid)
+    })?;
+    ok("looking at the default again lists its session", "same connection");
+
+    // The editor.
+    rt.update(|s, _| s.dispatch(Event::Page(PageEvent::OpenProfileDetail { name: "f2-work".into() })));
+    until(rt, seen, frame, "the editor reads", |s| {
+        s.model.profiles.detail.as_ref().is_some_and(|d| d.described.is_some() || d.error.is_some())
+    })?;
+    let described =
+        rt.state.model.profiles.detail.as_ref().and_then(|d| d.described.clone()).ok_or("profiles.describe failed")?;
+    if described.description != "made by f2-bridge" {
+        return Err(format!("the description read back is {:?}", described.description));
+    }
+    rt.update(|s, _| {
+        let serial = s.model.profiles.detail.as_ref().map_or(0, |d| d.serial);
+        s.dispatch(Event::Page(PageEvent::SaveProfileDetail { serial, description: "edited".into(), pin: None }));
+    });
+    until(rt, seen, frame, "the editor saves", |s| {
+        s.model.profiles.detail.as_ref().is_some_and(|d| !d.saving && d.saved.is_some())
+    })?;
+    if !matches!(rt.state.model.profiles.detail.as_ref().and_then(|d| d.saved.clone()), Some(Ok(()))) {
+        return Err("profiles.configure did not apply the description".into());
+    }
+    let yaml = std::fs::read_to_string(home.join("profiles").join("f2-work").join("profile.yaml")).unwrap_or_default();
+    if !yaml.contains("edited") {
+        return Err(format!("profile.yaml does not hold the description: {yaml:?}"));
+    }
+    rt.update(|s, _| s.dispatch(Event::Page(PageEvent::CloseProfileDetail)));
+    ok("the profile is edited (profiles.describe / configure)", "profile.yaml holds the description");
+
+    // Rename, then delete (native-profile-registry).
+    rt.update(|s, _| {
+        s.dispatch(Event::Page(PageEvent::OpenProfileDialog {
+            kind: hermes_model::profiles::DialogKind::Rename { from: "f2-work".into() },
+        }));
+        let serial = s.model.profiles.dialog.as_ref().map_or(0, |d| d.serial);
+        s.dispatch(Event::Page(PageEvent::SubmitProfileDialog {
+            serial,
+            name: "f2-work2".into(),
+            description: String::new(),
+            clone_from: None,
+        }));
+    });
+    until(rt, seen, frame, "the profile is renamed", |s| {
+        s.model.profiles.dialog.is_none() && listed(s, "f2-work2") && !listed(s, "f2-work")
+            || s.model.profiles.dialog.as_ref().is_some_and(|d| d.error.is_some())
+    })?;
+    if let Some(why) = rt.state.model.profiles.dialog.as_ref().and_then(|d| d.error.as_ref()) {
+        return Err(format!("PATCH /api/profiles: {}", why.english()));
+    }
+    if !home.join("profiles").join("f2-work2").is_dir() || home.join("profiles").join("f2-work").exists() {
+        return Err("the renamed profile's folder is not where it should be".into());
+    }
+    ok("the profile is renamed (native-profile-registry)", "the folder moved");
+    rt.update(|s, _| {
+        s.dispatch(Event::Page(PageEvent::OpenProfileDialog {
+            kind: hermes_model::profiles::DialogKind::Delete { name: "f2-work2".into() },
+        }));
+        let serial = s.model.profiles.dialog.as_ref().map_or(0, |d| d.serial);
+        s.dispatch(Event::Page(PageEvent::SubmitProfileDialog {
+            serial,
+            name: String::new(),
+            description: String::new(),
+            clone_from: None,
+        }));
+    });
+    until(rt, seen, frame, "the profile is deleted", |s| {
+        s.model.profiles.dialog.is_none() && !listed(s, "f2-work2")
+            || s.model.profiles.dialog.as_ref().is_some_and(|d| d.error.is_some())
+    })?;
+    if let Some(why) = rt.state.model.profiles.dialog.as_ref().and_then(|d| d.error.as_ref()) {
+        return Err(format!("DELETE /api/profiles: {}", why.english()));
+    }
+    if home.join("profiles").join("f2-work2").exists() {
+        return Err("the deleted profile's folder is still there".into());
+    }
+    ok("the profile is deleted", "its folder is gone");
+    // A fake key never reaches anything printed.
+    if seen.iter().any(|line| line.contains("FAKE")) {
+        return Err("the fake key reached the status log".into());
+    }
+    rt.update(|s, _| s.navigate(hermes_model::Route::Chat));
     Ok(())
 }
 

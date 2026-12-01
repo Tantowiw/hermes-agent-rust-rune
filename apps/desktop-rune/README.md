@@ -4,7 +4,7 @@ A native Hermes client in Rust on [Rune](https://github.com/anomalyco/rune), wit
 no webview. It talks to an unchanged Hermes gateway (local, over SSH, or by URL). The plan, the
 phases and the open decisions are in [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md).
 
-Status: **Fase 2b** (full chat: REST, i18n, connection manager so far; Fase 3, Bot Mode, is next, see the plan) on top of **Fase 2a** (a daily-use chat: sessions, transcript, composer, prompts), whose dogfooding and signed release are still open.
+Status: **Fase 2b** (full chat: REST, i18n, connection manager, models/providers and profiles so far; Fase 3, Bot Mode, is next, see the plan) on top of **Fase 2a** (a daily-use chat: sessions, transcript, composer, prompts), whose dogfooding and signed release are still open.
 
 ## Layout
 

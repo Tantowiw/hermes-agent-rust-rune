@@ -301,7 +301,7 @@ fn opening_a_session_reads_it_then_watches_it_and_a_failed_read_says_why() {
     // Watched from its cursor, and its busy-input mode asked for.
     assert_eq!(out.len(), 2);
     call_tag(&out, "config.get");
-    assert!(out.contains(&Command::Watch { session_id: "s1".into(), cursor: Some((7, "e1".into())) }));
+    assert!(out.contains(&Command::Watch { session_id: "s1".into(), profile: None, cursor: Some((7, "e1".into())) }));
     let open = state.session("s1").expect("open");
     assert_eq!((open.title(), open.revision, open.transcript.rows.len()), (Some("Sapa"), Some(4), 1));
     assert!(step(&mut state, Event::OpenSession { session_id: "s1".into() }).is_empty(), "open already");
@@ -579,7 +579,10 @@ fn events_after_the_snapshot_survive_its_late_answer() {
     step(&mut state, stamped("approval.request", 14, Some("a1"), Some(1), ask));
     let snapshot = json!({"messages": [], "running": false, "last_sequence": 10, "replay_epoch": "e1", "prompts": []});
     let out = step(&mut state, Event::Answered { tag, result: Ok(snapshot) });
-    assert_eq!(out.last(), Some(&Command::Watch { session_id: "s1".into(), cursor: Some((10, "e1".into())) }));
+    assert_eq!(
+        out.last(),
+        Some(&Command::Watch { session_id: "s1".into(), profile: None, cursor: Some((10, "e1".into())) })
+    );
     let open = state.session("s1").expect("open");
     assert!(open.running && open.transcript.live.is_some());
     assert_eq!(open.prompts.len(), 1, "the approval the turn waits on stays");

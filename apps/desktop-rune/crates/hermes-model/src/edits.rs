@@ -18,6 +18,12 @@
 //! - **A guarded model** (cost, data policy, large context) answers `confirmation_required` with
 //!   a one-time token and writes nothing; the user's confirmation resends it with the token
 //!   (`payload.confirm`). A resend that is asked to confirm again is a failure, never a loop.
+//! - **Presets** are the model's reasoning effort and speed. The effort is the `reasoning`
+//!   operation of the same mutation (`payload.effort`, fenced like a model pick: re-applying a
+//!   level is harmless, so it too is retried once at the fences a refusal names). The speed has
+//!   no mutation: it is `config.set key=fast` on the session (`applyModelPreset` in
+//!   `store/model-presets.ts`), answered once, with no revision to fence; the newest pick of a
+//!   session is the only one whose answer counts.
 //!
 //! The model has no ids of its own: the app supplies each edit's request id, and the one
 //! automatic retry derives its own from it.
@@ -30,9 +36,25 @@ use serde_json::{Value, json};
 /// What the user changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
-    Rename { title: String },
-    Archive { archived: bool },
-    Model { model: String, provider: String },
+    Rename {
+        title: String,
+    },
+    Archive {
+        archived: bool,
+    },
+    Model {
+        model: String,
+        provider: String,
+    },
+    /// The reasoning effort (`none` turns thinking off; `reset` gives the level back to the
+    /// profile).
+    Reasoning {
+        effort: String,
+    },
+    /// The speed tier (`normal`, `fast`, `ultrafast`): not a mutation, see the module docs.
+    Speed {
+        tier: String,
+    },
 }
 
 impl Edit {
@@ -41,7 +63,21 @@ impl Edit {
             Edit::Rename { .. } => "rename",
             Edit::Archive { .. } => "archive",
             Edit::Model { .. } => "model",
+            Edit::Reasoning { .. } => "reasoning",
+            // Never sent as a mutation (`start` answers it as `config.set`).
+            Edit::Speed { .. } => "speed",
         }
+    }
+
+    /// Re-applying it is harmless, so the owner's fence refusal is retried once at fresh fences.
+    fn is_value_pick(&self) -> bool {
+        matches!(self, Edit::Model { .. } | Edit::Reasoning { .. })
+    }
+
+    /// Whether the owner fences it on the execution generation too (a pick that changes what the
+    /// next turn runs with).
+    fn fences_generation(&self) -> bool {
+        self.is_value_pick()
     }
 
     fn payload(&self) -> Value {
@@ -49,6 +85,8 @@ impl Edit {
             Edit::Rename { title } => json!({"title": title}),
             Edit::Archive { archived } => json!({"archived": archived}),
             Edit::Model { model, provider } => json!({"model": model, "provider": provider}),
+            Edit::Reasoning { effort } => json!({"effort": effort}),
+            Edit::Speed { tier } => json!({"tier": tier}),
         }
     }
 }
@@ -150,6 +188,13 @@ pub struct ModelCatalog {
     pub(crate) generation: u64,
 }
 
+impl ModelCatalog {
+    /// Nothing read (another profile's catalog is another catalog); the generation keeps moving.
+    pub(crate) fn reset(&mut self) {
+        *self = ModelCatalog { generation: self.generation + 1, ..ModelCatalog::default() };
+    }
+}
+
 /// Ask for the catalog (for `session_id`'s own selection when given).
 pub(crate) fn load_options(state: &mut State, session_id: Option<String>, out: &mut Vec<Command>) {
     let epoch = state.epoch();
@@ -188,10 +233,13 @@ pub(crate) fn start(state: &mut State, session_id: &str, edit: Edit, request_id:
         open.edit = Some(PendingEdit { edit: edit.clone(), state: EditState::Failed(why.into()) });
         open.version += 1;
     };
+    if let Edit::Speed { tier } = &edit {
+        return speed(open, epoch, session_id, tier, request_id, out);
+    }
     let Some(revision) = open.revision else {
         return fail(open, msg!("edit.loading"));
     };
-    let generation = matches!(edit, Edit::Model { .. }).then_some(open.execution_generation);
+    let generation = edit.fences_generation().then_some(open.execution_generation);
     if generation == Some(None) {
         return fail(open, msg!("edit.not_connected"));
     }
@@ -288,7 +336,7 @@ pub(crate) fn answered(
             let has_fresh = data.as_ref().is_some_and(|d| d.get("revision").is_some());
             // Only the pick the view still shows may retry: a newer pick replaced it.
             let current = open.edit.as_ref().is_some_and(|p| p.edit == retained.edit);
-            if fenced && has_fresh && !retained.retried && current && matches!(retained.edit, Edit::Model { .. }) {
+            if fenced && has_fresh && !retained.retried && current && retained.edit.is_value_pick() {
                 // Re-applying the same model is harmless: once, at the fences the owner named.
                 let (Some(revision), generation) = (open.revision, open.execution_generation) else { return };
                 let again = Retained {
@@ -321,6 +369,53 @@ pub(crate) fn answered(
                 let why: Text = msg!("edit.no_answer", message = failure.text()).into();
                 open.edit = Some(PendingEdit { edit, state: EditState::Failed(why) });
             }
+        }
+    }
+}
+
+/// The speed tier as `config.set key=fast` takes it: `priority` is its `fast`.
+fn speed_value(tier: &str) -> &str {
+    if tier == "priority" { "fast" } else { tier }
+}
+
+/// A speed pick: one call, no revision to fence. The pick the view shows when the answer comes is
+/// the only one it settles.
+fn speed(open: &mut OpenSession, epoch: u64, session_id: &str, tier: &str, request_id: String, out: &mut Vec<Command>) {
+    open.edit = Some(PendingEdit { edit: Edit::Speed { tier: tier.to_owned() }, state: EditState::Working });
+    open.version += 1;
+    open.speed_request = Some(request_id.clone());
+    let tag = Tag::Speed { epoch, session_id: session_id.to_owned(), request_id };
+    let params = json!({"session_id": session_id, "key": "fast", "value": speed_value(tier)});
+    out.push(Command::Call { tag, method: "config.set", params });
+}
+
+/// The answer to a speed pick.
+pub(crate) fn speed_answered(state: &mut State, session_id: &str, request_id: &str, result: Result<Value, Failure>) {
+    let Some(open) = state.open.get_mut(session_id) else { return };
+    let Some(PendingEdit { edit: edit @ Edit::Speed { .. }, .. }) = open.edit.clone() else { return };
+    // Only the newest pick's answer counts: the id of the call it sent is the id it is shown under.
+    if open.speed_request.as_deref() != Some(request_id) {
+        return;
+    }
+    open.version += 1;
+    let Edit::Speed { tier } = &edit else { return };
+    match result {
+        Ok(_) => {
+            open.info.insert("service_tier".into(), json!(if tier == "normal" { "" } else { tier.as_str() }));
+            open.info.insert("fast".into(), json!(tier != "normal"));
+            open.edit = None;
+        }
+        Err(failure) => {
+            // The gateway refused it (its words, but for the code it uses when the model has no
+            // fast mode), or no answer came.
+            let why: Text = if failure.message == "fast_unavailable" {
+                msg!("edit.fast_unavailable").into()
+            } else if failure.code.is_some() && !failure.message.is_empty() {
+                Text::raw(failure.message)
+            } else {
+                msg!("edit.no_answer", message = failure.text()).into()
+            };
+            open.edit = Some(PendingEdit { edit, state: EditState::Failed(why) });
         }
     }
 }
@@ -374,6 +469,21 @@ fn applied(state: &mut State, session_id: &str, retained: Retained, answer: &Val
             }
         }
         Edit::Archive { archived: false } => {}
+        Edit::Reasoning { effort } => match answer.get("status").and_then(Value::as_str) {
+            // Picked during a turn: it is committed at the turn's boundary (`apply_pending_reasoning`).
+            Some("deferred") if shown => {
+                let note: Text = msg!("edit.reasoning_deferred", effort = crate::models::effort_text(&effort)).into();
+                open.edit = Some(PendingEdit { edit: Edit::Reasoning { effort }, state: EditState::Deferred(note) });
+            }
+            Some("deferred") => {}
+            _ => {
+                open.info.insert("reasoning_effort".into(), json!(effort));
+                // The route's own level is unknown until the next `session.info` says it.
+                open.info.insert("reasoning_effort_wire".into(), json!(""));
+            }
+        },
+        // Answered by `speed_answered`, never as a mutation.
+        Edit::Speed { .. } => {}
         Edit::Model { model, provider } => match answer.get("status").and_then(Value::as_str) {
             // The answer to a pick a newer one replaced: confirming or waiting on it would undo
             // the newer pick.

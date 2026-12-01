@@ -31,7 +31,7 @@ app chat/pane | phase 2b P12 | Pane mirroring between windows.
 app chat/perf | unscheduled | Perf probe (developer tool).
 app chat/pr | phase 6 | Pull-request tag (git).
 app chat/preview | phase 6 | Web preview tiles (D1: not in-app).
-app chat/profile | phase 2b P5 | Profile tag on a session.
+app chat/profile | phase 2b P5 | Profile of a session: OpenSession.profile, carried by every call and the watch (done in P5).
 app chat/resume | done 2a | Resume-exhausted overlay: the gateway reconnect/replay of Fase 1–2a.
 app chat/reuse | phase 2b P12 | Reuse a draft tab.
 app chat/right-rail | phase 2b P10 | Right rail of the chat (subagents, todos, usage).
@@ -61,14 +61,14 @@ app layout-constants | done 2a | Layout constants.
 app learning | unscheduled | Learning.
 app master-detail | phase 2b P3 | Master/detail layout of Settings.
 app messaging | out | Messaging platform setup: via Webapp (§4.1).
-app model-picker-overlay | phase 2b P5 | Model picker as an overlay.
-app model-visibility-overlay | phase 2b P5 | Model visibility.
+app model-picker-overlay | phase 2b P5 | Model picker as an overlay with a filter (done in P5).
+app model-visibility-overlay | phase 2b P5 | Model visibility (hide models in the picker): not built, remaining of P5.
 app open-session | phase 2b P12 | Open a session (window/route).
 app overlays | phase 2b P12 | Overlay host.
 app page-search-shell | out | Find in page (§8).
 app pet-generate | phase 8 | Pets (generate).
 app pet-overlay | phase 8 | Pet overlay (§8: out of scope until Fase 8).
-app profiles | phase 2b P5 | Profiles: list, create, rename, delete.
+app profiles | phase 2b P5 | Profiles: list, create, rename, delete, switcher (done in P5; export/import/soul/setup-command remain).
 app quick-entry | unscheduled | Quick entry window.
 app retirement-view | unscheduled | Retirement view (old engine).
 app right-sidebar/file | phase 6 | File actions.
@@ -107,12 +107,12 @@ app settings/hud | out | HUD modifier (§8).
 app settings/index | phase 2b P4 | Settings page shell.
 app settings/keybind | phase 2b P12 | Keybindings.
 app settings/keychain | unscheduled | Keychain encryption of secrets (the store keeps plain; sealed envelopes are read-only).
-app settings/keys | phase 2b P5 | Provider keys.
+app settings/keys | phase 2b P5 | Provider keys: model.save_key / model.disconnect (done in P5; the generic env page is P4).
 app settings/local | unscheduled | Local models.
 app settings/managed | phase 7 | Managed updates (auto-update).
 app settings/memory | unscheduled | Memory providers.
 app settings/minimize | phase 7 | Minimize to tray.
-app settings/model | phase 2b P5 | Model settings.
+app settings/model | phase 2b P5 | Model settings: main model done in P5; MoA, context length and the speed/effort defaults remain.
 app settings/moved | phase 2b P4 | Moved-setting notices.
 app settings/notifications | unscheduled | Notifications.
 app settings/onboarding | phase 2b P7 | Onboarding settings: resume from Settings.
@@ -120,8 +120,8 @@ app settings/other | phase 2b P4 | Other config subpages.
 app settings/pet | phase 8 | Pet settings.
 app settings/plugin | out | Plugin settings (D2).
 app settings/primitives | phase 2b P3 | Settings primitives.
-app settings/profile | phase 2b P5 | Profile settings.
-app settings/providers | phase 2b P5 | Providers.
+app settings/profile | phase 2b P5 | Profile editor: description and model pin done in P5 (soul, skills, toolsets, MCP: F3-3 / P6).
+app settings/providers | phase 2b P5 | Providers: keys, accounts (device-code sign-in in the system browser), disconnect (done in P5).
 app settings/quick | unscheduled | Quick entry settings.
 app settings/screenshot | unscheduled | Screenshot settings.
 app settings/searchable | phase 2b P4 | Searchable settings index.
@@ -149,7 +149,7 @@ app shell/gateway | done 2a | Gateway menu panel: the connection picker.
 app shell/group | out | Group chat setter (legacy engine, §8).
 app shell/hooks | phase 2b P8 | use-change-workspace, use-compact-conversation, use-context-breakdown (Prompt 8); use-statusbar-items (Prompt 10).
 app shell/local | phase 2b P7 | Local setup menu row (offer to install).
-app shell/model | phase 2b P5 | Model menu: catalog, edit, reasoning.
+app shell/model | phase 2b P5 | Model menu: catalog, filter, reasoning and speed presets (done in P5; per-model remembered presets and Daybreak remain).
 app shell/prompt | phase 2b P10 | Prompt-cache status bar.
 app shell/reasoning | phase 2b P5 | Reasoning menu.
 app shell/sidebar | done 2a | Sidebar label.
@@ -157,7 +157,7 @@ app shell/statusbar | phase 2b P10 | Statusbar controls.
 app shell/system | phase 2b P10 | System resources statusbar.
 app shell/terms | unscheduled | Terms butterbar.
 app shell/titlebar | phase 2b P3 | Titlebar.
-app shell/use | phase 2b P5 | Model menu controller.
+app shell/use | phase 2b P5 | Model menu controller: edits.rs fences (done in P5).
 app shell/wslg | phase 7 | WSLg window controls.
 app starmap | unscheduled | Starmap.
 app types | done 2a | Shared types.

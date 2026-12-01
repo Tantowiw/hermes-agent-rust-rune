@@ -68,7 +68,7 @@ Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halam
 | `chat/perf` | Belum dijadwalkan | 1 file(s) | Perf probe (developer tool). |
 | `chat/pr` | Fase 6 | 1 file(s) | Pull-request tag (git). |
 | `chat/preview` | Fase 6 | 1 file(s) | Web preview tiles (D1: not in-app). |
-| `chat/profile` | Fase 2b · Prompt 5 | 1 file(s) | Profile tag on a session. |
+| `chat/profile` | Fase 2b · Prompt 5 | 1 file(s) | Profile of a session: OpenSession.profile, carried by every call and the watch (done in P5). |
 | `chat/resume` | Selesai (Fase 2a) | 1 file(s) | Resume-exhausted overlay: the gateway reconnect/replay of Fase 1–2a. |
 | `chat/reuse` | Fase 2b · Prompt 12 | 1 file(s) | Reuse a draft tab. |
 | `chat/right-rail` | Fase 2b · Prompt 10 | 30 file(s) | Right rail of the chat (subagents, todos, usage). |
@@ -98,14 +98,14 @@ Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halam
 | `learning` | Belum dijadwalkan | 1 file(s) | Learning. |
 | `master-detail` | Fase 2b · Prompt 3 | 1 file(s) | Master/detail layout of Settings. |
 | `messaging` | Di luar cakupan | 7 file(s) | Messaging platform setup: via Webapp (§4.1). |
-| `model-picker-overlay` | Fase 2b · Prompt 5 | 1 file(s) | Model picker as an overlay. |
-| `model-visibility-overlay` | Fase 2b · Prompt 5 | 1 file(s) | Model visibility. |
+| `model-picker-overlay` | Fase 2b · Prompt 5 | 1 file(s) | Model picker as an overlay with a filter (done in P5). |
+| `model-visibility-overlay` | Fase 2b · Prompt 5 | 1 file(s) | Model visibility (hide models in the picker): not built, remaining of P5. |
 | `open-session` | Fase 2b · Prompt 12 | 1 file(s) | Open a session (window/route). |
 | `overlays` | Fase 2b · Prompt 12 | 5 file(s) | Overlay host. |
 | `page-search-shell` | Di luar cakupan | 1 file(s) | Find in page (§8). |
 | `pet-generate` | Fase 8 | 11 file(s) | Pets (generate). |
 | `pet-overlay` | Fase 8 | 2 file(s) | Pet overlay (§8: out of scope until Fase 8). |
-| `profiles` | Fase 2b · Prompt 5 | 4 file(s) | Profiles: list, create, rename, delete. |
+| `profiles` | Fase 2b · Prompt 5 | 4 file(s) | Profiles: list, create, rename, delete, switcher (done in P5; export/import/soul/setup-command remain). |
 | `quick-entry` | Belum dijadwalkan | 2 file(s) | Quick entry window. |
 | `retirement-view` | Belum dijadwalkan | 1 file(s) | Retirement view (old engine). |
 | `right-sidebar/file` | Fase 6 | 1 file(s) | File actions. |
@@ -144,12 +144,12 @@ Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halam
 | `settings/index` | Fase 2b · Prompt 4 | 1 file(s) | Settings page shell. |
 | `settings/keybind` | Fase 2b · Prompt 12 | 1 file(s) | Keybindings. |
 | `settings/keychain` | Belum dijadwalkan | 1 file(s) | Keychain encryption of secrets (the store keeps plain; sealed envelopes are read-only). |
-| `settings/keys` | Fase 2b · Prompt 5 | 1 file(s) | Provider keys. |
+| `settings/keys` | Fase 2b · Prompt 5 | 1 file(s) | Provider keys: model.save_key / model.disconnect (done in P5; the generic env page is P4). |
 | `settings/local` | Belum dijadwalkan | 10 file(s) | Local models. |
 | `settings/managed` | Fase 7 | 1 file(s) | Managed updates (auto-update). |
 | `settings/memory` | Belum dijadwalkan | 5 file(s) | Memory providers. |
 | `settings/minimize` | Fase 7 | 1 file(s) | Minimize to tray. |
-| `settings/model` | Fase 2b · Prompt 5 | 2 file(s) | Model settings. |
+| `settings/model` | Fase 2b · Prompt 5 | 2 file(s) | Model settings: main model done in P5; MoA, context length and the speed/effort defaults remain. |
 | `settings/moved` | Fase 2b · Prompt 4 | 1 file(s) | Moved-setting notices. |
 | `settings/notifications` | Belum dijadwalkan | 1 file(s) | Notifications. |
 | `settings/onboarding` | Fase 2b · Prompt 7 | 1 file(s) | Onboarding settings: resume from Settings. |
@@ -157,8 +157,8 @@ Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halam
 | `settings/pet` | Fase 8 | 1 file(s) | Pet settings. |
 | `settings/plugin` | Di luar cakupan | 5 file(s) | Plugin settings (D2). |
 | `settings/primitives` | Fase 2b · Prompt 3 | 1 file(s) | Settings primitives. |
-| `settings/profile` | Fase 2b · Prompt 5 | 1 file(s) | Profile settings. |
-| `settings/providers` | Fase 2b · Prompt 5 | 1 file(s) | Providers. |
+| `settings/profile` | Fase 2b · Prompt 5 | 1 file(s) | Profile editor: description and model pin done in P5 (soul, skills, toolsets, MCP: F3-3 / P6). |
+| `settings/providers` | Fase 2b · Prompt 5 | 1 file(s) | Providers: keys, accounts (device-code sign-in in the system browser), disconnect (done in P5). |
 | `settings/quick` | Belum dijadwalkan | 1 file(s) | Quick entry settings. |
 | `settings/screenshot` | Belum dijadwalkan | 1 file(s) | Screenshot settings. |
 | `settings/searchable` | Fase 2b · Prompt 4 | 1 file(s) | Searchable settings index. |
@@ -186,7 +186,7 @@ Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halam
 | `shell/group` | Di luar cakupan | 1 file(s) | Group chat setter (legacy engine, §8). |
 | `shell/hooks` | Fase 2b · Prompt 8 | 8 file(s) | use-change-workspace, use-compact-conversation, use-context-breakdown (Prompt 8); use-statusbar-items (Prompt 10). |
 | `shell/local` | Fase 2b · Prompt 7 | 1 file(s) | Local setup menu row (offer to install). |
-| `shell/model` | Fase 2b · Prompt 5 | 4 file(s) | Model menu: catalog, edit, reasoning. |
+| `shell/model` | Fase 2b · Prompt 5 | 4 file(s) | Model menu: catalog, filter, reasoning and speed presets (done in P5; per-model remembered presets and Daybreak remain). |
 | `shell/prompt` | Fase 2b · Prompt 10 | 1 file(s) | Prompt-cache status bar. |
 | `shell/reasoning` | Fase 2b · Prompt 5 | 1 file(s) | Reasoning menu. |
 | `shell/sidebar` | Selesai (Fase 2a) | 1 file(s) | Sidebar label. |
@@ -194,7 +194,7 @@ Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halam
 | `shell/system` | Fase 2b · Prompt 10 | 1 file(s) | System resources statusbar. |
 | `shell/terms` | Belum dijadwalkan | 1 file(s) | Terms butterbar. |
 | `shell/titlebar` | Fase 2b · Prompt 3 | 3 file(s) | Titlebar. |
-| `shell/use` | Fase 2b · Prompt 5 | 2 file(s) | Model menu controller. |
+| `shell/use` | Fase 2b · Prompt 5 | 2 file(s) | Model menu controller: edits.rs fences (done in P5). |
 | `shell/wslg` | Fase 7 | 1 file(s) | WSLg window controls. |
 | `starmap` | Belum dijadwalkan | 16 file(s) | Starmap. |
 | `types` | Selesai (Fase 2a) | 1 file(s) | Shared types. |

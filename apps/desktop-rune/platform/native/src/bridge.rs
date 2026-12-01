@@ -65,6 +65,9 @@ pub struct BridgeConfig {
     pub kv_root: Option<PathBuf>,
     /// Where SSH control sockets live (short: `sun_path` is 104 bytes on macOS).
     pub ssh_control_dir: PathBuf,
+    /// How a web page is opened (a provider's sign-in page): the system browser when `None`. A
+    /// test supplies its own, so nothing opens on the machine running it.
+    pub browser: Option<crate::BrowserOpener>,
 }
 
 /// Events for the UI, waking it once per batch: a push onto an empty queue wakes it; pushes onto
@@ -510,6 +513,32 @@ impl Worker {
                 });
                 return;
             }
+            Command::OpenUrl { epoch, serial, url } => {
+                // The sign-in page is opened by the browser the config names, and only a web page
+                // is: whatever the model asks for, the opener refuses anything else.
+                let queue = self.queue.clone();
+                let open = self.config.browser.clone().unwrap_or_else(crate::browser::system_browser);
+                tokio::spawn(async move {
+                    // Whatever the model asks for, only a web page is opened (the system opener
+                    // checks too, but the opener a config supplies need not).
+                    let result = if crate::browser::is_web_url(&url) {
+                        open(url).await
+                    } else {
+                        Err("only http(s) pages are opened".to_owned())
+                    };
+                    let result = result.map_err(Text::raw);
+                    queue.push_all([Event::Page(hermes_model::PageEvent::UrlOpened { epoch, serial, result })]);
+                });
+                return;
+            }
+            Command::After { epoch, id, millis } => {
+                let queue = self.queue.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+                    queue.push_all([Event::Page(hermes_model::PageEvent::Elapsed { epoch, id })]);
+                });
+                return;
+            }
             Command::ReadFile { session_id, id, path, max_bytes } => {
                 // Disk, not the gateway: it needs no connection, and never blocks the loop.
                 let queue = self.queue.clone();
@@ -603,6 +632,8 @@ impl Worker {
             | Command::ReadFile { .. }
             | Command::OpenSettings { .. }
             | Command::CheckUpdate
+            | Command::OpenUrl { .. }
+            | Command::After { .. }
             | Command::OpenDownload { .. } => return,
             Command::Call { tag, method, params } => {
                 let (id, out) = conn.gateway.call(now, method, params, Timeout::Default);
@@ -622,10 +653,11 @@ impl Worker {
                 conn.rest.insert(id, tag);
                 out
             }
-            Command::Watch { session_id, cursor } => {
-                conn.gateway.watch(&session_id, None, cursor);
+            Command::Watch { session_id, profile, cursor } => {
+                conn.gateway.watch(&session_id, profile.as_deref(), cursor);
                 return;
             }
+            Command::Unwatch { session_id } => conn.gateway.unwatch(now, &session_id),
             Command::Submit { input_id, params } => conn.gateway.submit(now, &input_id, params),
             Command::RetryInput { input_id } => conn.gateway.retry_submission(now, &input_id).1,
             Command::DiscardInput { input_id } => conn.gateway.discard_submission(now, &input_id).1,

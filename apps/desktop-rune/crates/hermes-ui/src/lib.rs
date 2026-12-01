@@ -49,6 +49,8 @@ pub mod composer;
 pub mod connection;
 pub mod forms;
 pub mod model_menu;
+pub mod models_page;
+pub mod profiles_page;
 pub mod prompts;
 pub mod scenes;
 pub mod settings;
@@ -89,7 +91,12 @@ pub const COMPACT_WIDTH: f32 = 720.0;
 pub enum Menu {
     #[default]
     Closed,
+    /// The model of the session on screen.
     Model,
+    /// The main model of the profile in view (the Models page).
+    MainModel,
+    /// The model pinned to a profile (the profile editor).
+    ProfilePin,
 }
 
 /// The title being typed.
@@ -149,6 +156,14 @@ pub struct App {
     pub settings_nav: bool,
     /// The form dropdown currently expanded (`forms::dropdown`).
     pub dropdown_open: Option<String>,
+    /// The model picker's filter.
+    pub model_filter: TextEdit,
+    /// The keys typed on the Models page.
+    pub models_ui: models_page::ModelsUi,
+    /// The fields of the profile dialogs and the editor.
+    pub profiles_ui: profiles_page::ProfilesUi,
+    /// The sidebar's profile switcher is open.
+    pub profile_menu_open: bool,
     /// The title last handed to the window shell.
     pub window_title: String,
     /// The app's clock in seconds (what [`App::tick`] was last given) and the card at the front
@@ -157,6 +172,8 @@ pub struct App {
     pub front_card: Option<prompts::FrontCard>,
     /// Since when (on the app's clock) the confirmation dialog has been up.
     pub dialog_since: Option<f64>,
+    /// Which dialog `dialog_since` is of: another one coming up starts the wait again.
+    dialog_id: Option<String>,
     /// A focused field is going away: the next [`App::drive`] drops the focus.
     pub(crate) blur_wanted: bool,
     markdown: [MarkdownStyle; 2],
@@ -187,10 +204,15 @@ impl Default for App {
             connection_form: ConnectionFormUi::default(),
             settings_nav: true,
             dropdown_open: None,
+            model_filter: TextEdit::default(),
+            models_ui: models_page::ModelsUi::default(),
+            profiles_ui: profiles_page::ProfilesUi::default(),
+            profile_menu_open: false,
             window_title: String::new(),
             clock: 0.0,
             front_card: None,
             dialog_since: None,
+            dialog_id: None,
             blur_wanted: false,
             markdown: [MarkdownStyle::neutral(false), MarkdownStyle::neutral(true)],
             outbox: Vec::new(),
@@ -251,10 +273,39 @@ impl App {
         self.prune_prompt_ui();
         self.note_front();
         self.sync_connection_form();
-        let dialog = self.model.connection_center.confirm_remove.is_some();
-        if dialog != self.dialog_since.is_some() {
-            self.dialog_since = dialog.then_some(self.clock);
+        self.models_ui.sync(&self.model);
+        self.profiles_ui.sync(&self.model);
+        // A destructive question: the one up now, or none.
+        let dialog = self.confirming();
+        if dialog != self.dialog_id {
+            self.dialog_since = dialog.is_some().then_some(self.clock);
+            self.dialog_id = dialog;
         }
+    }
+
+    /// The question on screen whose yes the user must not give by accident, by what it is about: a
+    /// destructive one, or the consent to a guarded (costly) model.
+    fn confirming(&self) -> Option<String> {
+        if let Some(id) = &self.model.connection_center.confirm_remove {
+            return Some(format!("connection:{id}"));
+        }
+        if let Some(ask) = &self.model.models_page.disconnect {
+            return Some(format!("provider:{}", ask.slug));
+        }
+        if let Some(ask) = &self.model.models_page.main.confirm {
+            return Some(format!("main-model:{}:{}", ask.provider, ask.model));
+        }
+        if let Some(detail) = self.model.profiles.detail.as_ref().filter(|d| d.confirm.is_some()) {
+            return Some(format!("pin:{}", detail.serial));
+        }
+        if let Some(open) = self.active()
+            && let Some(ask) = &open.model_confirm
+        {
+            return Some(format!("model:{}:{}", open.session_id, ask.model));
+        }
+        let dialog = self.model.profiles.dialog.as_ref()?;
+        matches!(dialog.kind, hermes_model::profiles::DialogKind::Delete { .. })
+            .then(|| format!("profile:{}", dialog.serial))
     }
 
     /// The confirmation dialog has been up long enough for its destructive choice to be pressed
@@ -352,7 +403,8 @@ impl App {
     pub fn navigate(&mut self, route: Route) {
         self.picker_open = false;
         self.dropdown_open = None;
-        self.menu = Menu::Closed;
+        self.profile_menu_open = false;
+        self.close_model_menu();
         self.dispatch(Event::Navigate { route });
     }
 
@@ -527,17 +579,70 @@ impl App {
         self.dispatch(Event::ArchiveSession { session_id, archived: true, request_id });
     }
 
-    /// Open the model menu (reading the catalog the first time).
+    /// Open or close the chat's model picker (reading the catalog the first time).
     pub fn toggle_model_menu(&mut self) {
-        self.menu = if self.menu == Menu::Model { Menu::Closed } else { Menu::Model };
-        if self.menu == Menu::Model && self.model.models.options.is_none() && !self.model.models.loading {
-            let session_id = self.model.active_session.clone();
-            self.dispatch(Event::LoadModelOptions { session_id });
+        if self.menu == Menu::Model {
+            self.close_model_menu();
+        } else {
+            self.open_model_menu(Menu::Model);
         }
     }
 
-    pub fn select_model(&mut self, model: &str, provider: &str) {
+    /// Open the picker for `menu`, reading the catalog it shows when it has not been read.
+    pub fn open_model_menu(&mut self, menu: Menu) {
+        self.menu = menu;
+        self.model_filter = TextEdit::default();
+        match menu {
+            Menu::Model if self.model.models.options.is_none() && !self.model.models.loading => {
+                let session_id = self.model.active_session.clone();
+                self.dispatch(Event::LoadModelOptions { session_id });
+            }
+            Menu::MainModel
+                if self.model.models_page.catalog.options.is_none() && !self.model.models_page.catalog.loading =>
+            {
+                self.dispatch(Event::Page(hermes_model::PageEvent::RefreshModels));
+            }
+            Menu::ProfilePin
+                if self
+                    .model
+                    .profiles
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.catalog.options.is_none() && !d.catalog.loading) =>
+            {
+                self.dispatch(Event::Page(hermes_model::PageEvent::LoadPinCatalog));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn close_model_menu(&mut self) {
         self.menu = Menu::Closed;
+        self.model_filter = TextEdit::default();
+    }
+
+    /// Set the reasoning effort of `session_id` (`level` is one of the picker's).
+    pub fn set_reasoning(&mut self, session_id: &str, level: &str) {
+        let request_id = self.new_id();
+        self.dispatch(Event::Page(hermes_model::PageEvent::SetReasoning {
+            session_id: session_id.to_owned(),
+            effort: level.to_owned(),
+            request_id,
+        }));
+    }
+
+    /// Set the speed of `session_id` (`normal`, `fast` or `ultrafast`).
+    pub fn set_speed(&mut self, session_id: &str, tier: &str) {
+        let request_id = self.new_id();
+        self.dispatch(Event::Page(hermes_model::PageEvent::SetSpeed {
+            session_id: session_id.to_owned(),
+            tier: tier.to_owned(),
+            request_id,
+        }));
+    }
+
+    pub fn select_model(&mut self, model: &str, provider: &str) {
+        self.close_model_menu();
         let Some(session_id) = self.model.active_session.clone() else { return };
         let request_id = self.new_id();
         self.dispatch(Event::SelectModel {
@@ -590,6 +695,7 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
         .fill(t.card)
         .child(text(t!(s, "app.name")).font(tok::type_::TITLE).color(t.text))
         .child(connection::picker(s, cx))
+        .children(profiles_page::switcher(s))
         .child(sidebar::session_list(s, cx))
         .child(sidebar::settings(s));
     let sidebar = if list_only { sidebar.w_full() } else { sidebar.w(280.0) };
@@ -616,7 +722,16 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(popover) = composer::popover(s, cx) {
         root = root.child(popover);
     }
-    if let Some(dialog) = settings::confirm_remove_overlay(s) {
+    // The destructive questions, and the dialogs of the profile pages.
+    for dialog in [
+        settings::confirm_remove_overlay(s),
+        models_page::disconnect_overlay(s),
+        profiles_page::dialog_overlay(s),
+        model_menu::overlay(s, cx),
+    ]
+    .into_iter()
+    .flatten()
+    {
         root = root.child(dialog);
     }
     root

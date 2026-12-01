@@ -33,9 +33,15 @@
 pub mod composer;
 pub mod connections;
 pub mod edits;
+pub mod models;
+pub mod pages;
+pub mod profiles;
 pub mod prompts;
 pub mod rest;
+mod scope;
 pub mod sessions;
+#[cfg(test)]
+mod support;
 pub mod transcript;
 pub mod update;
 
@@ -48,6 +54,7 @@ use edits::{Edit, ModelCatalog, ModelConfirm, PendingEdit, Retained};
 use hermes_gateway::{GatewayEvent, RestRequest, Status, SubmissionEvent};
 pub use hermes_text::{Msg, Text};
 use hermes_wire::EventFrame;
+pub use pages::PageEvent;
 pub use rest::{RestFailure, RestFailureKind, RestOutcome, RestSlot, RestState, RestTag};
 use serde_json::{Map, Value, json};
 pub use sessions::{ListPage, SessionList};
@@ -160,6 +167,11 @@ pub struct OpenSession {
     pub model_confirm: Option<ModelConfirm>,
     /// Why the last stop, cancel or steer failed (cleared by the next one that starts).
     pub control_error: Option<Text>,
+    /// The profile this session lives in (`None`: the gateway's launch profile): what its calls
+    /// and its watch carry. Fixed when the session is opened.
+    pub profile: Option<String>,
+    /// The request id of the newest speed pick (its answer is the only one that counts).
+    pub(crate) speed_request: Option<String>,
     /// Edits sent and not settled, for an exact retry.
     retained: Vec<Retained>,
     /// The generation of the latest read; older answers are stale.
@@ -249,6 +261,37 @@ pub enum Tag {
         epoch: u64,
         generation: u64,
     },
+    /// `model.options` for the Models page (its own catalog, with the unconfigured providers).
+    ProviderCatalog {
+        epoch: u64,
+        generation: u64,
+    },
+    /// `model.save_key` / `model.disconnect` (`serial` names the operation).
+    ProviderKey {
+        epoch: u64,
+        serial: u64,
+    },
+    /// `profiles.list`.
+    Profiles {
+        epoch: u64,
+        generation: u64,
+    },
+    /// `model.options` for the pin picker of the editor `serial`.
+    PinCatalog {
+        epoch: u64,
+        serial: u64,
+        generation: u64,
+    },
+    /// `profiles.describe` for the editor `serial`.
+    ProfileDescribe {
+        epoch: u64,
+        serial: u64,
+    },
+    /// `profiles.configure` for the editor `serial`.
+    ProfileConfigure {
+        epoch: u64,
+        serial: u64,
+    },
     /// `session.mutate` of one edit (`request_id` names it).
     Mutate {
         epoch: u64,
@@ -290,6 +333,12 @@ pub enum Tag {
         session_id: String,
         what: Control,
     },
+    /// `config.set key=fast`: a speed pick (`request_id` names it).
+    Speed {
+        epoch: u64,
+        session_id: String,
+        request_id: String,
+    },
     /// `session.steer` / `session.redirect` of a message sent while a turn runs.
     Steer {
         epoch: u64,
@@ -305,7 +354,14 @@ impl Tag {
         match self {
             Tag::ListSessions { epoch, .. }
             | Tag::ModelOptions { epoch, .. }
+            | Tag::ProviderCatalog { epoch, .. }
+            | Tag::ProviderKey { epoch, .. }
+            | Tag::Profiles { epoch, .. }
+            | Tag::PinCatalog { epoch, .. }
+            | Tag::ProfileDescribe { epoch, .. }
+            | Tag::ProfileConfigure { epoch, .. }
             | Tag::Mutate { epoch, .. }
+            | Tag::Speed { epoch, .. }
             | Tag::ReadSession { epoch, .. }
             | Tag::AnswerPrompt { epoch, .. }
             | Tag::BusyMode { epoch, .. }
@@ -341,9 +397,29 @@ pub enum Command {
         request: RestRequest,
     },
     /// Keep this session subscribed across reconnects (`Gateway::watch`), from this cursor.
+    /// `profile`: the profile it lives in (`None`: the gateway's launch profile); added by the
+    /// model's [`scope`](crate::scope).
     Watch {
         session_id: String,
+        profile: Option<String>,
         cursor: Option<(u64, String)>,
+    },
+    /// Stop tracking this session (`Gateway::unwatch`): it is no longer open.
+    Unwatch {
+        session_id: String,
+    },
+    /// Open a web page in the system browser (the sign-in page of a provider); the answer is
+    /// [`Event::UrlOpened`].
+    OpenUrl {
+        epoch: u64,
+        serial: u64,
+        url: String,
+    },
+    /// Wake the model in `millis`: [`Event::Elapsed`] with this `id` (the model has no clock).
+    After {
+        epoch: u64,
+        id: u64,
+        millis: u64,
     },
     /// Journal and send an input (`Gateway::submit`).
     Submit {
@@ -689,6 +765,8 @@ pub enum Event {
     ConnectionDialChanged {
         id: String,
     },
+    /// The Models and Profiles pages, the profile switcher and the model overlay.
+    Page(PageEvent),
 }
 
 /// Where "Open Settings" stands.
@@ -753,6 +831,13 @@ pub struct State {
     pub connections_registry: Option<Value>,
     /// Managing connections in Settings.
     pub connection_center: ConnectionCenter,
+    /// The profile the window looks at (`None`: the gateway's launch profile). The connection is
+    /// the same whichever it is ([`profiles`]).
+    pub profile: Option<String>,
+    /// The profiles the gateway lists, and what the user is doing to them.
+    pub profiles: profiles::ProfileCenter,
+    /// The Models page.
+    pub models_page: models::ModelsCenter,
 }
 
 impl State {
@@ -819,8 +904,20 @@ impl fmt::Debug for Command {
             Command::Rest { tag, request } => {
                 f.debug_struct("Rest").field("tag", tag).field("request", request).finish()
             }
-            Command::Watch { session_id, cursor } => {
-                f.debug_struct("Watch").field("session_id", session_id).field("cursor", cursor).finish()
+            Command::Unwatch { session_id } => f.debug_struct("Unwatch").field("session_id", session_id).finish(),
+            Command::Watch { session_id, profile, cursor } => f
+                .debug_struct("Watch")
+                .field("session_id", session_id)
+                .field("profile", profile)
+                .field("cursor", cursor)
+                .finish(),
+            // The page of a sign-in carries the user's code in its URL on some providers: it is
+            // never printed, only its length.
+            Command::OpenUrl { epoch, serial, url } => {
+                f.debug_struct("OpenUrl").field("epoch", epoch).field("serial", serial).field("url", &Len(url)).finish()
+            }
+            Command::After { epoch, id, millis } => {
+                f.debug_struct("After").field("epoch", epoch).field("id", id).field("millis", millis).finish()
             }
             Command::Submit { input_id, params } => {
                 f.debug_struct("Submit").field("input_id", input_id).field("params", &Shape(params)).finish()
@@ -1061,6 +1158,7 @@ impl fmt::Debug for Event {
                 .finish(),
             Event::OAuthCancel { id } => f.debug_struct("OAuthCancel").field("id", id).finish(),
             Event::ConnectionDialChanged { id } => f.debug_struct("ConnectionDialChanged").field("id", id).finish(),
+            Event::Page(event) => f.debug_tuple("Page").field(event).finish(),
         }
     }
 }
@@ -1127,15 +1225,36 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         Event::AskRest { slot, request } => rest::ask(state, slot, request, &mut out),
         Event::ForgetRest { slot } => rest::forget(state, &slot),
         Event::RestAnswered { tag, result } => {
-            if tag.epoch == state.epoch {
-                rest::answered(state, &tag, result);
+            if tag.epoch == state.epoch && rest::answered(state, &tag, result) {
+                // The pages whose writes and sign-ins these slots are act on what came.
+                models::settled(state, &tag.slot, &mut out);
+                profiles::settled(state, &tag.slot, &mut out);
             }
+        }
+        Event::Page(event) => pages::step(state, event, &mut out),
+        Event::Navigate { route } => {
+            connections::step(state, Event::Navigate { route }, &mut out);
+            pages::navigated(state, &mut out);
         }
         Event::OpenSession { session_id } => {
             state.active_session = Some(session_id.clone());
+            // The same id in another profile is another session, but the window holds one by id: the
+            // one open is closed and this is read under the profile in view (its messages must go
+            // to the session the user sees).
+            if state.open.get(&session_id).is_some_and(|o| o.profile != state.profile) {
+                let active = state.active_session.take();
+                forget_session(state, &session_id);
+                state.active_session = active;
+                out.push(Command::Unwatch { session_id: session_id.clone() });
+            }
             match state.open.get(&session_id) {
                 None => {
-                    let open = OpenSession { session_id: session_id.clone(), ..OpenSession::default() };
+                    // It lives in the profile the window looks at now, whatever it looks at later.
+                    let open = OpenSession {
+                        session_id: session_id.clone(),
+                        profile: state.profile.clone(),
+                        ..OpenSession::default()
+                    };
                     state.open.insert(session_id.clone(), open);
                     read_session(state, &session_id, &mut out);
                 }
@@ -1257,6 +1376,7 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         }
         event => connections::step(state, event, &mut out),
     }
+    scope::apply(state, &mut out);
     out
 }
 
@@ -1328,6 +1448,18 @@ fn read_session(state: &mut State, session_id: &str, out: &mut Vec<Command>) {
     out.push(Command::Call { tag, method: "session.resume", params });
 }
 
+/// A session is gone (the gateway says so, or its profile was deleted): nothing of it stays open.
+pub(crate) fn forget_session(state: &mut State, session_id: &str) {
+    state.open.remove(session_id);
+    state.composers.remove(session_id);
+    state.busy_modes.remove(session_id);
+    if state.active_session.as_deref() == Some(session_id) {
+        state.active_session = None;
+    }
+    state.sessions.remove(session_id);
+    state.requests.retain(|r| r.session_id.as_deref() != Some(session_id));
+}
+
 fn gateway(state: &mut State, event: GatewayEvent, out: &mut Vec<Command>) {
     match event {
         GatewayEvent::Status(status) => {
@@ -1336,6 +1468,10 @@ fn gateway(state: &mut State, event: GatewayEvent, out: &mut Vec<Command>) {
             state.status = Some(status);
             if ready {
                 sessions::refresh(state, out);
+                // The switcher lists the profiles, and the page on screen reads its data.
+                profiles::refresh(state, out);
+                profiles::ask_launch(state, out);
+                pages::load_open_page(state, out);
                 // Sessions opened before the gateway came up are read now (watched ones the
                 // gateway re-subscribes by itself).
                 let unread: Vec<String> = state
@@ -1378,16 +1514,7 @@ fn gateway(state: &mut State, event: GatewayEvent, out: &mut Vec<Command>) {
                 read_session(state, &session_id, out);
             }
         }
-        GatewayEvent::SessionGone { session_id } => {
-            state.open.remove(&session_id);
-            state.composers.remove(&session_id);
-            state.busy_modes.remove(&session_id);
-            if state.active_session.as_deref() == Some(&session_id) {
-                state.active_session = None;
-            }
-            state.sessions.remove(&session_id);
-            state.requests.retain(|r| r.session_id.as_deref() != Some(session_id.as_str()));
-        }
+        GatewayEvent::SessionGone { session_id } => forget_session(state, &session_id),
         GatewayEvent::ServerRequest { id, method, params, .. } => {
             if !state.requests.iter().any(|r| r.id == id) {
                 // `display.install.sudo` is app-level: its empty `session_id` names no session.
@@ -1545,7 +1672,14 @@ fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &m
     match tag {
         Tag::ListSessions { generation, page, .. } => sessions::answered(state, page, generation, result, out),
         Tag::ModelOptions { generation, .. } => edits::options_answered(state, generation, result),
+        Tag::ProviderCatalog { generation, .. } => models::catalog_answered(state, generation, result),
+        Tag::ProviderKey { serial, .. } => models::key_answered(state, serial, result, out),
+        Tag::Profiles { generation, .. } => profiles::list_answered(state, generation, result),
+        Tag::ProfileDescribe { serial, .. } => profiles::describe_answered(state, serial, result),
+        Tag::PinCatalog { serial, generation, .. } => profiles::pin_catalog_answered(state, serial, generation, result),
+        Tag::ProfileConfigure { serial, .. } => profiles::configure_answered(state, serial, result, out),
         Tag::Mutate { session_id, request_id, .. } => edits::answered(state, &session_id, &request_id, result, out),
+        Tag::Speed { session_id, request_id, .. } => edits::speed_answered(state, &session_id, &request_id, result),
         Tag::ReadSession { session_id, generation, .. } => {
             let Some(open) = state.open.get_mut(&session_id) else { return };
             if generation != open.generation {
@@ -1575,7 +1709,7 @@ fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &m
                     }
                     let cursor = seq.zip(epoch);
                     composer::load_busy_mode(state, &session_id, out);
-                    out.push(Command::Watch { session_id, cursor });
+                    out.push(Command::Watch { session_id, profile: None, cursor });
                 }
                 Err(e) => open.read_error = Some(e.text()),
             }

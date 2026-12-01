@@ -122,6 +122,7 @@ fn setup(app: &mut App, waker: Waker) {
         local: HermesCommand::new("hermes"),
         facts: LocalFacts::from_process(home),
         kv_root: kv::app_data_dir("hermes-desktop-rune"),
+        browser: None,
     };
     match Bridge::start(config, move || waker()) {
         Ok(bridge) => {

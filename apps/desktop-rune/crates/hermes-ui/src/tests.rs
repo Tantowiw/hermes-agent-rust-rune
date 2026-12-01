@@ -162,10 +162,15 @@ fn the_ports_events_reach_the_model_and_its_commands_reach_the_port() {
     let epoch = app.model.epoch();
     fake.events.borrow_mut().push(Event::Gateway { epoch, event: GatewayEvent::Status(Status::Ready) });
     assert!(app.poll());
-    // The live feed and the first stored page are read together.
+    // The live feed and the first stored page are read together, and the profiles the switcher lists.
     assert!(matches!(
         &fake.sent.borrow()[..],
-        [Command::Call { method: "session.list", .. }, Command::Call { method: "session.list", .. }]
+        [
+            Command::Call { method: "session.list", .. },
+            Command::Call { method: "session.list", .. },
+            Command::Call { method: "profiles.list", .. },
+            Command::Rest { .. }
+        ]
     ));
     assert!(!app.poll(), "nothing new");
 }
@@ -422,6 +427,7 @@ fn a_guarded_model_asks_in_the_window_and_the_choice_reaches_the_gateway() {
     let (mut rt, fake) = scene(scenes::model_confirm);
     rt.frame(0.0);
     assert!(rt.find("model-confirm").is_some());
+    settle_card(&mut rt);
     press(&mut rt, "model-confirm-yes");
     let params = mutate(&sent(&mut rt, &fake));
     assert_eq!(params["payload"], json!({"model": "claude-opus", "provider": "anthropic", "confirm": "token"}));
@@ -1566,4 +1572,6 @@ fn every_button_says_what_it_is_by_role_and_name() {
 }
 
 mod languages;
+mod models;
+mod profiles;
 mod settings;

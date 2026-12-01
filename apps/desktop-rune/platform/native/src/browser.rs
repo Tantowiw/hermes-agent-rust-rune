@@ -20,8 +20,14 @@ pub fn system_browser() -> BrowserOpener {
     Arc::new(|url: String| Box::pin(open_system(url)))
 }
 
+/// Whether `url` is a web address (the scheme in any case, and no control character or space).
+pub fn is_web_url(url: &str) -> bool {
+    let scheme = |s: &str| url.get(..s.len()).is_some_and(|head| head.eq_ignore_ascii_case(s));
+    (scheme("https://") || scheme("http://")) && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 async fn open_system(url: String) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    if !is_web_url(&url) {
         return Err("only http(s) URLs are opened".into());
     }
     let (program, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
@@ -48,7 +54,7 @@ async fn open_system(url: String) -> Result<(), String> {
 mod tests {
     #[tokio::test]
     async fn only_web_urls_are_handed_to_the_opener() {
-        for url in ["file:///etc/passwd", "-a Calculator", "javascript:alert(1)"] {
+        for url in ["file:///etc/passwd", "-a Calculator", "javascript:alert(1)", "https://x/\u{1b}[2J"] {
             assert!(super::system_browser()(url.to_owned()).await.is_err(), "{url}");
         }
     }

@@ -228,17 +228,25 @@ pub(crate) fn ask(state: &mut State, slot: RestSlot, request: RestRequest, out: 
     out.push(Command::Rest { tag: RestTag { epoch: state.epoch, generation, slot }, request });
 }
 
-/// The answer to an ask; one to an older ask of its slot changes nothing.
-pub(crate) fn answered(state: &mut State, tag: &RestTag, outcome: RestOutcome) {
-    let Some(entry) = state.rest.slots.get_mut(&tag.slot) else { return };
+/// The answer to an ask; one to an older ask of its slot changes nothing. Whether it was applied
+/// (the page that asked is told so, and only then).
+pub(crate) fn answered(state: &mut State, tag: &RestTag, outcome: RestOutcome) -> bool {
+    let Some(entry) = state.rest.slots.get_mut(&tag.slot) else { return false };
     if entry.generation != tag.generation {
-        return;
+        return false;
     }
     entry.loading = false;
     match outcome {
         Ok(value) => entry.value = Some(value),
         Err(failure) => entry.failure = Some(failure),
     }
+    true
+}
+
+/// Forget every slot whose name starts with `prefix` (a page whose data belongs to what the user
+/// has left: another profile).
+pub(crate) fn forget_prefix(state: &mut State, prefix: &str) {
+    state.rest.slots.retain(|slot, _| !slot.name().starts_with(prefix));
 }
 
 /// A page is done with `slot`: its value (a revealed credential, say) leaves the state, and an

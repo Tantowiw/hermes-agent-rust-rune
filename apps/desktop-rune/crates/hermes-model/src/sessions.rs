@@ -77,6 +77,12 @@ pub struct SessionList {
 }
 
 impl SessionList {
+    /// Nothing read (another profile's list is another list). The generation keeps moving, so the
+    /// answer of a read still on its way for the profile left is older than the next one.
+    pub(crate) fn reset(&mut self) {
+        *self = SessionList { generation: self.generation + 1, ..SessionList::default() };
+    }
+
     /// The row for `session_id`.
     pub fn row(&self, session_id: &str) -> Option<&CanonicalSessionListRow> {
         self.rows.iter().find(|r| r.session_id == session_id)

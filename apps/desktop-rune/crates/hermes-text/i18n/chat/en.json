@@ -19,5 +19,7 @@
   "chat.archiving": "Archiving…",
   "chat.switching": "Switching to {{model}}…",
   "chat.dismiss": "Dismiss",
-  "chat.plan": "Plan"
+  "chat.plan": "Plan",
+  "chat.setting_effort": "Setting the reasoning level to {{effort}}…",
+  "chat.setting_speed": "Setting the speed to {{tier}}…"
 }

@@ -6,19 +6,19 @@ use super::*;
 use hermes_model::{EditorKind, OAuthWork};
 use rune::Ime;
 
-fn element(rt: &Runtime<App>, key: &str) -> Option<rune::runtime::ElementInfo> {
+pub(super) fn element(rt: &Runtime<App>, key: &str) -> Option<rune::runtime::ElementInfo> {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
 }
 
 /// The accessibility node keyed `key`.
-fn a11y_node(rt: &Runtime<App>, key: &str) -> Option<serde_json::Value> {
+pub(super) fn a11y_node(rt: &Runtime<App>, key: &str) -> Option<serde_json::Value> {
     let tree = rt.accessibility_json();
     let mut nodes = Vec::new();
     a11y_nodes(tree.get("accessibility").unwrap_or(&tree), &mut nodes);
     nodes.into_iter().find(|n| n["key"] == key).cloned()
 }
 
-fn sized(size: (f32, f32), build: impl FnOnce(&mut App)) -> (Runtime<App>, Fake) {
+pub(super) fn sized(size: (f32, f32), build: impl FnOnce(&mut App)) -> (Runtime<App>, Fake) {
     let fake = Fake::default();
     let mut app = App::default();
     app.set_port(Box::new(fake.clone()));
@@ -38,14 +38,14 @@ fn removes(commands: &[Command]) -> Vec<String> {
         .collect()
 }
 
-fn click(rt: &mut Runtime<App>, (x, y): (f32, f32)) {
+pub(super) fn click(rt: &mut Runtime<App>, (x, y): (f32, f32)) {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
 }
 
 /// Tab until `key` has the focus.
-fn tab_to(rt: &mut Runtime<App>, key_name: &str) {
+pub(super) fn tab_to(rt: &mut Runtime<App>, key_name: &str) {
     for _ in 0..80 {
         if rt.presented_focus_key() == Some(key_name) {
             return;
@@ -56,7 +56,7 @@ fn tab_to(rt: &mut Runtime<App>, key_name: &str) {
 }
 
 /// The app's clock moves on by `seconds` (what the window's loop does every frame).
-fn clock(rt: &mut Runtime<App>, seconds: f64) {
+pub(super) fn clock(rt: &mut Runtime<App>, seconds: f64) {
     let now = rt.state.clock + seconds;
     rt.update(move |s, tx| {
         s.drive(now, tx);

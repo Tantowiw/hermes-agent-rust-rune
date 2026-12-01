@@ -24,6 +24,7 @@ const NARROW: &[&str] = &[
     "streaming",
     "tools",
     "model-picker",
+    "model-picker-applying",
     "model-confirm",
     "composer",
     "composer-busy",
@@ -40,6 +41,16 @@ const NARROW: &[&str] = &[
     "settings-new-ssh",
     "settings-edit-headers",
     "settings-delete-confirm",
+    "settings-models",
+    "settings-models-login",
+    "settings-models-disconnect",
+    "settings-models-main-confirm",
+    "settings-profiles",
+    "settings-profile-create",
+    "settings-profile-create-error",
+    "settings-profile-delete",
+    "settings-profile-edit",
+    "profile-switcher",
 ];
 
 pub fn golden(args: &[String]) -> ExitCode {

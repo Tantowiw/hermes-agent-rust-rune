@@ -236,7 +236,8 @@ pub fn model_picker(app: &mut App) {
     app.toggle_model_menu();
     let asked = take(app);
     let catalog = json!({"model": "claude-sonnet", "provider": "anthropic", "providers": [
-        {"slug": "anthropic", "name": "Anthropic", "models": ["claude-opus", "claude-sonnet", "claude-haiku"], "authenticated": true},
+        {"slug": "anthropic", "name": "Anthropic", "models": ["claude-opus", "claude-sonnet", "claude-haiku"], "authenticated": true,
+         "capabilities": {"claude-sonnet": {"reasoning": true, "fast": true, "ultrafast": false, "can_disable_reasoning": true}}},
         {"slug": "openrouter", "name": "OpenRouter", "models": ["deepseek-r1", "llama-4-maverick"], "authenticated": true},
         {"slug": "nous", "name": "Nous Portal", "models": ["hermes-4"], "authenticated": false}]});
     for command in asked {
@@ -244,6 +245,25 @@ pub fn model_picker(app: &mut App) {
             app.dispatch(Event::Answered { tag, result: Ok(catalog.clone()) });
         }
     }
+    take(app);
+}
+
+/// The picker with a word typed in its filter.
+pub fn model_picker_filtered(app: &mut App) {
+    model_picker(app);
+    app.model_filter.replace_text("deep");
+}
+
+/// The picker with a filter nothing matches.
+pub fn model_picker_empty(app: &mut App) {
+    model_picker(app);
+    app.model_filter.replace_text("zzz");
+}
+
+/// The picker's presets while one is being applied.
+pub fn model_picker_applying(app: &mut App) {
+    model_picker(app);
+    app.set_reasoning(SESSION, "high");
     take(app);
 }
 
@@ -635,6 +655,203 @@ pub fn settings_narrow_nav(app: &mut App) {
     app.settings_nav = true;
 }
 
+// ---- the Models page, the Profiles page and the profile switcher ----
+
+/// The providers the Models page lists: one signed in, a key one, an account one, a terminal one.
+fn providers_catalog() -> Value {
+    json!({"model": "claude-sonnet", "provider": "anthropic", "providers": [
+        {"slug": "anthropic", "name": "Anthropic", "models": ["claude-opus", "claude-sonnet", "claude-haiku"],
+         "authenticated": true, "is_current": true},
+        {"slug": "openrouter", "name": "OpenRouter", "models": [], "authenticated": false, "auth_type": "api_key",
+         "key_env": "OPENROUTER_API_KEY"},
+        {"slug": "nous", "name": "Nous Portal", "models": [], "authenticated": false, "auth_type": "oauth_device_code"},
+        {"slug": "bedrock", "name": "AWS Bedrock", "models": [], "authenticated": false, "auth_type": "aws_sdk"}]})
+}
+
+/// What `/api/providers/oauth` lists.
+fn accounts_list() -> Value {
+    json!({"providers": [
+        {"id": "nous", "name": "Nous Portal", "flow": "device_code", "cli_command": "hermes auth add nous",
+         "status": {"logged_in": false}}]})
+}
+
+/// Answer the Models page's reads in a fixture that has just opened it.
+fn answer_models_page(app: &mut App) {
+    for command in take(app) {
+        match command {
+            Command::Call { tag: tag @ Tag::ProviderCatalog { .. }, .. } => {
+                app.dispatch(Event::Answered { tag, result: Ok(providers_catalog()) });
+            }
+            Command::Rest { tag, .. } => {
+                app.dispatch(Event::RestAnswered { tag, result: Ok(hermes_platform::Sensitive(accounts_list())) });
+            }
+            _ => {}
+        }
+    }
+    take(app);
+}
+
+/// A connected app on Settings → Models.
+pub fn settings_models(app: &mut App) {
+    connected(app, 4, false);
+    answer_profiles(app, &["default", "work", "research"]);
+    app.open_settings(SettingsPage::Models);
+    answer_models_page(app);
+}
+
+/// A key typed (it shows as dots) and a provider's last save.
+pub fn settings_models_key(app: &mut App) {
+    settings_models(app);
+    let mut typed = rune::TextEdit::default();
+    typed.replace_text("sk-or-not-a-real-key");
+    app.models_ui.keys.insert("openrouter".into(), typed);
+}
+
+/// A key the gateway refused, said on its provider.
+pub fn settings_models_outcomes(app: &mut App) {
+    settings_models(app);
+    app.dispatch(Event::Page(hermes_model::PageEvent::SaveProviderKey {
+        slug: "anthropic".into(),
+        key: hermes_platform::Sensitive("sk-ant-not-a-real-key".into()),
+    }));
+    let key = take(app).into_iter().find_map(|c| match c {
+        Command::Call { tag: tag @ Tag::ProviderKey { .. }, .. } => Some(tag),
+        _ => None,
+    });
+    if let Some(tag) = key {
+        let refusal = hermes_model::Failure {
+            code: Some(4006),
+            message: "managed install — credentials are read-only".into(),
+            data: None,
+            local: None,
+        };
+        app.dispatch(Event::Answered { tag, result: Err(refusal) });
+    }
+}
+
+/// A sign-in under way: the code, the page, and how to cancel.
+pub fn settings_models_login(app: &mut App) {
+    settings_models(app);
+    app.dispatch(Event::Page(hermes_model::PageEvent::StartProviderLogin { id: "nous".into() }));
+    for command in take(app) {
+        if let Command::Rest { tag, .. } = command {
+            let device = json!({"session_id": "sess-1", "flow": "device_code", "user_code": "ABCD-EFGH",
+                "verification_url": "https://portal.example/device?user_code=ABCD-EFGH&state=0123456789abcdef0123456789abcdef", "expires_in": 600, "poll_interval": 5});
+            app.dispatch(Event::RestAnswered { tag, result: Ok(hermes_platform::Sensitive(device)) });
+        }
+    }
+    take(app);
+}
+
+/// The question before a provider's credentials are removed.
+pub fn settings_models_disconnect(app: &mut App) {
+    settings_models(app);
+    app.dispatch(Event::Page(hermes_model::PageEvent::AskDisconnectProvider { slug: "anthropic".into() }));
+}
+
+/// A guarded main model asking to be confirmed.
+pub fn settings_models_main_confirm(app: &mut App) {
+    settings_models(app);
+    app.dispatch(Event::Page(hermes_model::PageEvent::SetMainModel {
+        provider: "anthropic".into(),
+        model: "claude-opus".into(),
+    }));
+    for command in take(app) {
+        if let Command::Rest { tag, .. } = command {
+            let ask = json!({"ok": false, "confirm_required": true,
+                "confirm_message": "claude-opus costs about 5x more per token than claude-sonnet."});
+            app.dispatch(Event::RestAnswered { tag, result: Ok(hermes_platform::Sensitive(ask)) });
+        }
+    }
+    take(app);
+}
+
+fn profile_rows_json(names: &[&str]) -> Value {
+    let rows: Vec<Value> = names
+        .iter()
+        .map(|n| {
+            json!({"name": n, "path": format!("/home/u/.hermes/profiles/{n}"), "is_default": *n == "default",
+                "model": "claude-sonnet", "provider": "anthropic", "skill_count": 24,
+                "description": if *n == "research" { "Reads papers and keeps notes" } else { "" }})
+        })
+        .collect();
+    json!({"profiles": rows})
+}
+
+/// Read the profile list and answer it with `names`.
+fn answer_profiles(app: &mut App, names: &[&str]) {
+    app.dispatch(Event::Page(hermes_model::PageEvent::RefreshProfiles));
+    for command in take(app) {
+        if let Command::Call { tag: tag @ Tag::Profiles { .. }, .. } = command {
+            app.dispatch(Event::Answered { tag, result: Ok(profile_rows_json(names)) });
+        }
+    }
+    take(app);
+}
+
+/// Settings → Profiles with three profiles, `work` in view.
+pub fn settings_profiles(app: &mut App) {
+    connected(app, 4, false);
+    app.open_settings(SettingsPage::Profiles);
+    // The last name is as long as a profile's name may be (64 characters).
+    let long = "a-profile-named-with-all-of-the-sixty-four-characters-allowed-0123";
+    answer_profiles(app, &["default", "work", "research", long]);
+    app.dispatch(Event::Page(hermes_model::PageEvent::SelectProfile { name: "work".into() }));
+    take(app);
+}
+
+/// The create dialog.
+pub fn settings_profile_create(app: &mut App) {
+    settings_profiles(app);
+    app.dispatch(Event::Page(hermes_model::PageEvent::OpenProfileDialog {
+        kind: hermes_model::profiles::DialogKind::Create,
+    }));
+}
+
+/// The create dialog refusing a name.
+pub fn settings_profile_create_error(app: &mut App) {
+    settings_profile_create(app);
+    let serial = app.model.profiles.dialog.as_ref().map_or(0, |d| d.serial);
+    app.profiles_ui.name.replace_text("Has Caps");
+    app.dispatch(Event::Page(hermes_model::PageEvent::SubmitProfileDialog {
+        serial,
+        name: "Has Caps".into(),
+        description: String::new(),
+        clone_from: None,
+    }));
+}
+
+/// The destructive question before a profile is deleted.
+pub fn settings_profile_delete(app: &mut App) {
+    settings_profiles(app);
+    app.dispatch(Event::Page(hermes_model::PageEvent::OpenProfileDialog {
+        kind: hermes_model::profiles::DialogKind::Delete { name: "research".into() },
+    }));
+}
+
+/// The editor of a profile.
+pub fn settings_profile_edit(app: &mut App) {
+    settings_profiles(app);
+    app.dispatch(Event::Page(hermes_model::PageEvent::OpenProfileDetail { name: "research".into() }));
+    for command in take(app) {
+        if let Command::Call { tag: tag @ Tag::ProfileDescribe { .. }, .. } = command {
+            let described = json!({"name": "research", "description": "Reads papers and keeps notes", "soul": "Be brief.",
+                "model": {"provider": "anthropic", "default": "claude-opus"},
+                "skills": [{"name": "arxiv", "enabled": true}, {"name": "notes", "enabled": true}],
+                "toolsets": [{"name": "web"}], "mcp_servers": []});
+            app.dispatch(Event::Answered { tag, result: Ok(described) });
+        }
+    }
+    take(app);
+}
+
+/// The sidebar's profile switcher, open, with chat on screen.
+pub fn profile_switcher(app: &mut App) {
+    connected(app, 8, false);
+    answer_profiles(app, &["default", "work", "research"]);
+    app.profile_menu_open = true;
+}
+
 pub const SCENES: &[Scene] = &[
     ("light", |s| s.dark = false),
     ("dark", |s| s.dark = true),
@@ -669,6 +886,9 @@ pub const SCENES: &[Scene] = &[
     ("tools", tools),
     ("replay-gap", replay_gap),
     ("model-picker", model_picker),
+    ("model-picker-filtered", model_picker_filtered),
+    ("model-picker-empty", model_picker_empty),
+    ("model-picker-applying", model_picker_applying),
     ("model-confirm", model_confirm),
     ("composer", composer),
     ("composer-busy", composer_busy),
@@ -696,6 +916,18 @@ pub const SCENES: &[Scene] = &[
     ("settings-test-failed", settings_test_failed),
     ("settings-delete-confirm", settings_delete_confirm),
     ("settings-fallback", settings_fallback),
+    ("settings-models", settings_models),
+    ("settings-models-key", settings_models_key),
+    ("settings-models-outcomes", settings_models_outcomes),
+    ("settings-models-login", settings_models_login),
+    ("settings-models-disconnect", settings_models_disconnect),
+    ("settings-models-main-confirm", settings_models_main_confirm),
+    ("settings-profiles", settings_profiles),
+    ("settings-profile-create", settings_profile_create),
+    ("settings-profile-create-error", settings_profile_create_error),
+    ("settings-profile-delete", settings_profile_delete),
+    ("settings-profile-edit", settings_profile_edit),
+    ("profile-switcher", profile_switcher),
     ("settings-narrow-nav", settings_narrow_nav),
     ("streaming-dark", |s| {
         s.dark = true;

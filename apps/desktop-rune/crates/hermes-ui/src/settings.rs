@@ -56,6 +56,8 @@ pub fn main_pane(s: &App, cx: &mut Cx<App>) -> El {
     let nav = nav_list(s, page);
     let content = match page {
         SettingsPage::Connections => connections_page(s, cx),
+        SettingsPage::Models => crate::models_page::view(s, cx),
+        SettingsPage::Profiles => crate::profiles_page::view(s, cx),
         other => fallback_page(s, other),
     };
     if compact {
