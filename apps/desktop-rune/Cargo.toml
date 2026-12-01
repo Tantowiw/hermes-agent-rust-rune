@@ -57,6 +57,15 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48e
 [profile.dev]
 debug = "line-tables-only"
 
+# What `cargo xtask package-macos` ships. LTO and one codegen unit take the binary from 44.5 MB to
+# 35.5 MB (macOS arm64, measured) but build far slower, so `--release` (dogfooding, the CI frame
+# budget) stays as it was. Not `panic = "abort"`: the bridge relies on a panicking task or
+# `spawn_blocking` closure being recovered at its boundary (platform/native/src/logging.rs).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

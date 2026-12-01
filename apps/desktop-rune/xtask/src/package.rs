@@ -69,15 +69,26 @@ pub fn package_macos(args: &[String]) -> ExitCode {
     }
 }
 
+/// The shipped binary's Cargo profile (`[profile.dist]` in the workspace manifest): the release
+/// profile plus link-time optimisation, which `cargo build --release` leaves out to stay fast.
+const DIST_PROFILE: &str = "dist";
+
 fn build(root: &Path, out: &Path) -> Result<(), String> {
     let version = version(root)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     run(
-        Command::new(&cargo).current_dir(root).args(["build", "--release", "--locked", "-p", "hermes-desktop"]),
+        Command::new(&cargo).current_dir(root).args([
+            "build",
+            "--profile",
+            DIST_PROFILE,
+            "--locked",
+            "-p",
+            "hermes-desktop",
+        ]),
         "release build",
     )?;
     let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
-    let binary = target.join("release/hermes-desktop");
+    let binary = target.join(DIST_PROFILE).join("hermes-desktop");
     let packaging = root.join("apps/hermes-desktop/packaging");
 
     let _ = std::fs::remove_dir_all(out);
