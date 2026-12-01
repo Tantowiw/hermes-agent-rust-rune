@@ -299,7 +299,7 @@ impl Worker {
                 _ = registry_poll.tick() => self.refresh_connections().await,
             }
         }
-        self.disconnect();
+        self.disconnect(None);
     }
 
     /// Read the saved connections when the file changed since the last good read (the first tick
@@ -495,8 +495,12 @@ impl Worker {
 
     /// Leave the current gateway and dial the wanted connection (`None`: the local one).
     async fn connect(&mut self) {
-        self.disconnect();
-        let Some(Wanted { epoch, connection_id, .. }) = self.wanted.clone() else { return };
+        let Some(Wanted { epoch, connection_id, .. }) = self.wanted.clone() else {
+            self.disconnect(None);
+            return;
+        };
+        let owed = self.disconnect(Some(epoch));
+        self.queue.push_all(owed);
         let id = connection_id.clone().unwrap_or_else(|| registry::LOCAL_CONNECTION_ID.to_owned());
         let (tx, rx) = mpsc::unbounded_channel();
         let built = match connection_id {
@@ -529,15 +533,28 @@ impl Worker {
         self.queue.push_all(events);
     }
 
-    fn disconnect(&mut self) {
-        if let Some(mut conn) = self.conn.take() {
-            let now = conn.driver.now();
-            let out = conn.gateway.stop(now);
-            for effect in out.effects {
-                conn.driver.execute(effect);
-            }
-            // Its events are the old epoch's: the model has left it.
+    /// Leave the current gateway. `rebuilding`: the epoch the same connection is dialed again
+    /// under (the model still holds it): what the old gateway still owed is answered, so no call
+    /// or slot waits for good. Under another epoch the model has left it and hears nothing.
+    fn disconnect(&mut self, rebuilding: Option<u64>) -> Vec<Event> {
+        let Some(mut conn) = self.conn.take() else { return Vec::new() };
+        let now = conn.driver.now();
+        let out = conn.gateway.stop(now);
+        for effect in out.effects {
+            conn.driver.execute(effect);
         }
+        if rebuilding != Some(conn.epoch) {
+            return Vec::new();
+        }
+        let mut events: Vec<Event> = out.events.into_iter().filter_map(|event| conn.event(event)).collect();
+        for (_, tag) in conn.tags.drain() {
+            events.push(Event::Answered { tag, result: Err(Failure::new("the connection was rebuilt")) });
+        }
+        for (_, tag) in conn.rest.drain() {
+            let failure = RestFailure::new(RestFailureKind::NotConnected, "the connection was rebuilt");
+            events.push(Event::RestAnswered { tag, result: Err(failure) });
+        }
+        events
     }
 
     fn config(&self) -> GatewayConfig {

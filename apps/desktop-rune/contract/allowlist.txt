@@ -132,8 +132,9 @@ legacy insights.get
 legacy session.context_breakdown
 canonical session.account_usage
 # Branch, compress, rewind and workspace are operations of `session.mutate` (typed above): the
-# session authority answers -32601 to `session.branch`, `.branch_whole`, `.branch_stored`,
-# `.compress`, `.cwd.set` and `.workspace.move` (recorded, crates/hermes-wire/tests/recorded_2b.rs);
+# session authority answers -32601 to `session.branch`, `.branch_whole`, `.compress`, `.cwd.set`
+# and `.workspace.move` (recorded, crates/hermes-wire/tests/recorded_2b.rs); `.branch_stored` is
+# not among its handlers either (gateway/session_controls.py, by reading);
 # Electron rewrites those names into mutations too (apps/desktop/src/api/canonical-protocol.ts).
 
 # Events of those prompts

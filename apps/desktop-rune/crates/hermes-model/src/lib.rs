@@ -377,6 +377,11 @@ pub enum Event {
         slot: RestSlot,
         request: RestRequest,
     },
+    /// A page is done with this slot: its value leaves the state (a revealed credential must not
+    /// outlive its page) and an answer still on its way is ignored.
+    ForgetRest {
+        slot: RestSlot,
+    },
     /// The answer to a [`Command::Rest`].
     RestAnswered {
         tag: RestTag,
@@ -708,6 +713,7 @@ impl fmt::Debug for Event {
             Event::AskRest { slot, request } => {
                 f.debug_struct("AskRest").field("slot", slot).field("request", request).finish()
             }
+            Event::ForgetRest { slot } => f.debug_struct("ForgetRest").field("slot", slot).finish(),
             Event::RestAnswered { tag, result } => f
                 .debug_struct("RestAnswered")
                 .field("tag", tag)
@@ -902,6 +908,7 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
             }
         }
         Event::AskRest { slot, request } => rest::ask(state, slot, request, &mut out),
+        Event::ForgetRest { slot } => rest::forget(state, &slot),
         Event::RestAnswered { tag, result } => {
             if tag.epoch == state.epoch {
                 rest::answered(state, &tag, result);

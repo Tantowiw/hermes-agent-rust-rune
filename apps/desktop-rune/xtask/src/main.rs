@@ -54,14 +54,20 @@ const RECORDED_REST: &str = "crates/hermes-wire/tests/fixtures/recorded-rest.jso
 fn record_fixtures(args: &[String]) -> ExitCode {
     let root = portable::workspace_root();
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    // `--part 2b` is this task's own flag; the rest (`--hermes PATH`) goes to the recorder.
-    let part_2b = args.windows(2).any(|w| w[0] == "--part" && w[1] == "2b");
-    let extra: Vec<&String> = args
-        .iter()
-        .enumerate()
-        .filter(|(i, a)| *a != "--part" && !(*i > 0 && args[*i - 1] == "--part"))
-        .map(|(_, a)| a)
-        .collect();
+    // `--part 2b` is this task's own flag; `--hermes PATH` goes to the recorder. Nothing else is
+    // accepted: a flag silently dropped would re-record the wrong fixture.
+    let (mut part_2b, mut extra) = (false, Vec::new());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match (arg.as_str(), it.next()) {
+            ("--part", Some(part)) if part == "2b" => part_2b = true,
+            ("--hermes", Some(path)) => extra.extend(["--hermes".to_owned(), path.clone()]),
+            _ => {
+                eprintln!("record-fixtures: bad argument {arg:?} (usage: record-fixtures [--part 2b] [--hermes PATH])");
+                return ExitCode::from(2);
+            }
+        }
+    }
     let mut command = std::process::Command::new(cargo);
     command.current_dir(&root).args(["run", "--quiet", "-p", "spike-gate", "--bin", "f1-record", "--", "--out"]);
     if part_2b {

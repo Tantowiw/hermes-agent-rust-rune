@@ -10,199 +10,243 @@ Pemetaan awal dibuat 2026-12-01 oleh agen: pemilik fork meninjaunya.
 
 | Jenis | Selesai | Dijadwalkan | Di luar cakupan | Belum dijadwalkan | Hanya server | Total |
 |---|---:|---:|---:|---:|---:|---:|
-| Electron app (`apps/desktop/src/app`) | 25 | 98 | 15 | 23 | 0 | 161 |
-| Bundled plugins (`plugins/`) | 0 | 0 | 1 | 2 | 14 | 17 |
-| Gateway method families (OpenRPC) | 11 | 33 | 7 | 17 | 0 | 68 |
-| Server requests | 5 | 0 | 0 | 11 | 0 | 16 |
-| REST routers (`hermes_cli/web_routers`) | 6 | 16 | 10 | 7 | 0 | 39 |
+| Electron app (`apps/desktop/src/app`) | 19 | 99 | 16 | 26 | 0 | 160 |
+| Plugins bundled with the app (`apps/desktop/src/plugins`) | 0 | 35 | 1 | 2 | 0 | 38 |
+| Server plugins (`plugins/`) | 0 | 0 | 1 | 2 | 14 | 17 |
+| Gateway method families (OpenRPC) | 10 | 35 | 7 | 20 | 0 | 72 |
+| Gateway event families (OpenRPC notifications) | 14 | 17 | 5 | 8 | 0 | 44 |
+| Server requests | 3 | 4 | 2 | 7 | 0 | 16 |
+| REST routers (`hermes_cli/web_routers`) | 5 | 17 | 10 | 7 | 0 | 39 |
 
 ## Fase 2b per prompt
 
 | Prompt | Area |
 |---|---|
-| 1 | rest `status` (selesai) |
+| 1 | (tanpa area di buku ini) |
 | 2 | method `i18n` |
-| 3 | app `capabilities/primitives`, app `capabilities/ui`, app `gateway`, app `master-detail`, app `routes`, app `settings/combobox`, app `settings/connections`, app `settings/gateway`, app `settings/primitives`, app `settings/ssh`, app `shell/titlebar`, method `connection`, rest `gateway_connections_reach` |
-| 4 | app `settings/appearance`, app `settings/chat`, app `settings/config`, app `settings/constants`, app `settings/credential`, app `settings/env`, app `settings/field`, app `settings/helpers`, app `settings/index`, app `settings/moved`, app `settings/other`, app `settings/searchable`, app `settings/settings`, app `settings/shared`, app `settings/stale`, app `settings/subpage`, app `settings/subpages`, app `settings/test`, app `settings/types`, app `settings/use`, rest `config_env` |
+| 3 | app `capabilities/primitives`, app `capabilities/ui`, app `gateway`, app `master-detail`, app `routes`, app `settings/combobox`, app `settings/connections`, app `settings/gateway`, app `settings/primitives`, app `settings/ssh`, app `shell/titlebar`, method `connection`, event `connection`, rest `gateway_connections_reach` |
+| 4 | app `hooks`, app `settings/appearance`, app `settings/chat`, app `settings/config`, app `settings/constants`, app `settings/credential`, app `settings/env`, app `settings/field`, app `settings/helpers`, app `settings/index`, app `settings/moved`, app `settings/other`, app `settings/searchable`, app `settings/settings`, app `settings/stale`, app `settings/subpage`, app `settings/subpages`, app `settings/types`, app `settings/use`, method `config`, event `skin`, rest `config_env`, rest `status` |
 | 5 | app `chat/profile`, app `model-picker-overlay`, app `model-visibility-overlay`, app `profiles`, app `settings/aux`, app `settings/custom`, app `settings/delegation`, app `settings/fallback`, app `settings/keys`, app `settings/model`, app `settings/profile`, app `settings/providers`, app `shell/model`, app `shell/reasoning`, app `shell/use`, method `delegation`, method `model`, method `profiles`, rest `delegation`, rest `models`, rest `oauth`, rest `profiles` |
-| 6 | app `capabilities/index`, app `capabilities/mcp`, app `capabilities/scope`, app `capabilities/skills`, app `capabilities/toolsets`, app `settings/toolset`, app `settings/vault`, method `mcp`, method `reload`, method `skills`, method `tools`, method `toolsets`, method `vault`, rest `mcp`, rest `skills`, rest `tools` |
-| 7 | app `settings/onboarding`, app `shell/local`, method `onboarding`, method `setup` |
-| 8 | app `chat/session`, app `context-menu`, app `session`, method `session`, rest `chat_workspaces` |
-| 9 | app `chat/composer`, app `chat/history`, method `command`, method `commands`, method `paste`, method `pdf`, method `slash` |
-| 10 | app `chat/right-rail`, app `right-sidebar/index`, app `right-sidebar/store`, app `shell/context`, app `shell/prompt`, app `shell/statusbar`, app `shell/system`, method `insights`, method `spawn_tree`, method `subagent`, method `usage` |
-| 11 | app `chat/sidebar`, app `settings/sessions`, method `project`, method `projects`, rest `sessions` |
-| 12 | app `chat/new`, app `chat/pane`, app `chat/reuse`, app `chat/route`, app `chat/tile`, app `command-palette`, app `open-session`, app `overlays`, app `session-picker-overlay`, app `session-switcher`, app `settings/keybind` |
+| 6 | app `capabilities/index`, app `capabilities/mcp`, app `capabilities/scope`, app `capabilities/skills`, app `capabilities/toolsets`, app `settings/toolset`, app `settings/vault`, method `mcp`, method `reload`, method `skills`, method `tools`, method `toolsets`, method `vault`, event `skills`, request `vault.code`, request `vault.save_login`, request `vault.unlock_prompt`, rest `mcp`, rest `skills`, rest `tools` |
+| 7 | app `settings/onboarding`, app `shell/local`, method `onboarding`, method `setup`, event `onboarding`, event `setup`, request `setup_beat` |
+| 8 | app `chat/close`, app `chat/session`, app `context-menu`, app `session`, app `shell/hooks`, method `session`, rest `chat_workspaces` |
+| 9 | app `chat/composer`, app `chat/history`, method `command`, method `commands`, method `paste`, method `pdf`, method `prompt`, method `slash` |
+| 10 | app `chat/right-rail`, app `right-sidebar/index`, app `right-sidebar/store`, app `shell/context`, app `shell/prompt`, app `shell/statusbar`, app `shell/system`, method `insights`, method `spawn_tree`, method `subagent`, method `usage`, event `subagent` |
+| 11 | app `chat/sidebar`, app `settings/sessions`, method `project`, method `projects`, event `projects`, rest `sessions` |
+| 12 | app `chat/new`, app `chat/pane`, app `chat/reuse`, app `chat/route`, app `chat/tile`, app `command-palette`, app `open-session`, app `overlays`, app `session-picker-overlay`, app `session-switcher`, app `settings/keybind`, event `pane` |
 | 13 | (tanpa area di buku ini) |
 
-Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halaman di Webapp tetap dijangkau lewat tombol "Buka Settings", dan hanya untuk area ini: app `capabilities/catalog`, app `capabilities/connectors`, app `capabilities/plugins`, app `contrib`, app `floating-hud`, app `hud`, app `messaging`, app `page-search-shell`, app `settings/backup`, app `settings/billing`, app `settings/cloud`, app `settings/hud`, app `settings/plugin`, app `shell/group`, app `wake-indicator`, rest `backend_migration`, rest `dashboard_ui`, rest `desktop_plugins`, rest `gateway_connections`, rest `messaging`, rest `messaging_relay`, rest `peer`, rest `status_public`, rest `transfer`, rest `webapp_relay_proxy`
+Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halaman di Webapp tetap dijangkau lewat tombol "Buka Settings", dan hanya untuk area ini: app `capabilities/catalog`, app `capabilities/connectors`, app `capabilities/plugins`, app `contrib`, app `floating-hud`, app `hud`, app `messaging`, app `page-search-shell`, app `settings/backup`, app `settings/billing`, app `settings/cloud`, app `settings/hud`, app `settings/plugin`, app `shell/group`, app `update-error-report`, app `wake-indicator`, rest `backend_migration`, rest `dashboard_ui`, rest `desktop_plugins`, rest `gateway_connections`, rest `messaging`, rest `messaging_relay`, rest `peer`, rest `status_public`, rest `transfer`, rest `webapp_relay_proxy`
 
 ## Electron app (`apps/desktop/src/app`)
 
 | Area | Status | Pemindaian | Catatan |
 |---|---|---|---|
-| `agents` | Belum dijadwalkan |  | Agents surface (agents.*). |
-| `artifacts` | Fase 8 |  | Artifacts (§4.1: Fase 6–8). |
-| `capabilities/catalog` | Di luar cakupan |  | Marketplace catalog: via Webapp (Prompt 6 records it as remaining). |
-| `capabilities/connectors` | Di luar cakupan |  | Connectors beyond MCP: via Webapp. |
-| `capabilities/index` | Fase 2b · Prompt 6 |  | Capabilities page shell, per profile. |
-| `capabilities/mcp` | Fase 2b · Prompt 6 |  | MCP servers: list/add/remove/test/status/OAuth. |
-| `capabilities/plugins` | Di luar cakupan |  | Third-party/JS plugins (D2): not supported. |
-| `capabilities/primitives` | Fase 2b · Prompt 3 |  | Form/list primitives: the form kit. |
-| `capabilities/scope` | Fase 2b · Prompt 6 |  | Profile scope selector. |
-| `capabilities/skills` | Fase 2b · Prompt 6 |  | Skills: list, enable, manage, reload. |
-| `capabilities/toolsets` | Fase 2b · Prompt 6 |  | Toolsets and tools. |
-| `capabilities/ui` | Fase 2b · Prompt 3 |  | Shared UI of the capabilities pages: the form kit. |
-| `chat/browser` | Fase 6 |  | Browser pop-out and preview handoff. |
-| `chat/built` | Belum dijadwalkan |  | Built-in tour. |
-| `chat/chat` | Selesai (Fase 2a) |  | Chat surface state. |
-| `chat/close` | Selesai (Fase 2a) |  | Closing a session tab (Command::Unwatch: Prompt 8). |
-| `chat/composer` | Fase 2b · Prompt 9 |  | Composer: 2a base done; the rest (file dialog, large paste, history, queue edit) is Prompt 9. |
-| `chat/history` | Fase 2b · Prompt 9 |  | Input history window. |
-| `chat/hooks` | Selesai (Fase 2a) |  | Chat hooks (transcript, runtime). |
-| `chat/index` | Selesai (Fase 2a) |  | Chat page. |
-| `chat/intro` | Belum dijadwalkan |  | Intro visibility. |
-| `chat/new` | Fase 2b · Prompt 12 |  | New-session tab/drag; multi-window belongs to Prompt 12. |
-| `chat/pane` | Fase 2b · Prompt 12 |  | Pane mirroring between windows. |
-| `chat/perf` | Belum dijadwalkan |  | Perf probe (developer tool). |
-| `chat/pr` | Fase 6 |  | Pull-request tag (git). |
-| `chat/preview` | Fase 6 |  | Web preview tiles (D1: not in-app). |
-| `chat/profile` | Fase 2b · Prompt 5 |  | Profile tag on a session. |
-| `chat/resume` | Selesai (Fase 2a) |  | Resume-exhausted overlay: the gateway reconnect/replay of Fase 1–2a. |
-| `chat/reuse` | Fase 2b · Prompt 12 |  | Reuse a draft tab. |
-| `chat/right-rail` | Fase 2b · Prompt 10 |  | Right rail of the chat (subagents, todos, usage). |
-| `chat/route` | Fase 2b · Prompt 12 |  | Route/tile state of sessions in windows. |
-| `chat/runtime` | Selesai (Fase 2a) |  | Runtime repository: hermes-model. |
-| `chat/scroll` | Selesai (Fase 2a) |  | Scroll-to-bottom. |
-| `chat/session` | Fase 2b · Prompt 8 |  | Session tile actions (branch, rewind, workspace, pin). |
-| `chat/short` | Belum dijadwalkan |  | Repro harness. |
-| `chat/sidebar` | Fase 2b · Prompt 11 |  | Sidebar: grouping, search, filter, pins. |
-| `chat/surface` | Selesai (Fase 2a) |  | Surface variables. |
-| `chat/thread` | Selesai (Fase 2a) |  | Thread loading. |
-| `chat/tile` | Fase 2b · Prompt 12 |  | Tile zone host (split windows). |
-| `chat/tour` | Belum dijadwalkan |  | Tour marker. |
-| `chat/transcript` | Selesai (Fase 2a) |  | Transcript backfill, fold identity, receipt turns. |
-| `chat/use` | Selesai (Fase 2a) |  | Composer submit and chat hooks. |
-| `command-center` | Belum dijadwalkan |  | Command center (§4.1). |
-| `command-palette` | Fase 2b · Prompt 12 |  | Command palette (⌘K). |
-| `context-menu` | Fase 2b · Prompt 8 |  | Context menus: message and session actions. |
-| `contrib` | Di luar cakupan |  | Plugin contribution surfaces (D2); host panes arrive with the feature that needs one. |
-| `cron` | Fase 3 |  | Cron / routines. |
-| `floating-hud` | Di luar cakupan |  | HUD overlay (§8). |
-| `gateway` | Fase 2b · Prompt 3 |  | Gateway/connection UI. |
-| `hooks` | Selesai (Fase 2a) |  | Shared hooks. |
-| `hud` | Di luar cakupan |  | HUD overlay (§8). |
-| `index` | Selesai (Fase 2a) |  | App root. |
-| `layout-constants` | Selesai (Fase 2a) |  | Layout constants. |
-| `learning` | Belum dijadwalkan |  | Learning. |
-| `master-detail` | Fase 2b · Prompt 3 |  | Master/detail layout of Settings. |
-| `messaging` | Di luar cakupan |  | Messaging platform setup: via Webapp (§4.1). |
-| `model-picker-overlay` | Fase 2b · Prompt 5 |  | Model picker as an overlay. |
-| `model-visibility-overlay` | Fase 2b · Prompt 5 |  | Model visibility. |
-| `open-session` | Fase 2b · Prompt 12 |  | Open a session (window/route). |
-| `overlays` | Fase 2b · Prompt 12 |  | Overlay host. |
-| `page-search-shell` | Di luar cakupan |  | Find in page (§8). |
-| `pet-generate` | Fase 8 |  | Pets (generate). |
-| `pet-overlay` | Fase 8 |  | Pet overlay (§8: out of scope until Fase 8). |
-| `profiles` | Fase 2b · Prompt 5 |  | Profiles: list, create, rename, delete. |
-| `quick-entry` | Belum dijadwalkan |  | Quick entry window. |
-| `retirement-view` | Belum dijadwalkan |  | Retirement view (old engine). |
-| `right-sidebar/file` | Fase 6 |  | File actions. |
-| `right-sidebar/files` | Fase 6 |  | File browser. |
-| `right-sidebar/index` | Fase 2b · Prompt 10 |  | Right sidebar shell. |
-| `right-sidebar/review` | Fase 6 |  | Git review. |
-| `right-sidebar/store` | Fase 2b · Prompt 10 |  | Right sidebar state. |
-| `right-sidebar/terminal` | Fase 5 |  | Terminal. |
-| `routes` | Fase 2b · Prompt 3 |  | Routes: Route in hermes-model. |
-| `session` | Fase 2b · Prompt 8 |  | Session state cache and workspace target. |
-| `session-import` | Fase 8 |  | Session import (§4.1). |
-| `session-picker-overlay` | Fase 2b · Prompt 12 |  | Session picker overlay. |
-| `session-switcher` | Fase 2b · Prompt 12 |  | Session switcher (shortcuts). |
-| `settings/about` | Selesai (Fase 2a) |  | About: version and update check. |
-| `settings/appearance` | Fase 2b · Prompt 4 |  | Appearance: theme, chat font, locale. |
-| `settings/aux` | Fase 2b · Prompt 5 |  | Aux task rows (remaining of Prompt 5 if time is short). |
-| `settings/backup` | Di luar cakupan |  | Backup/transfer: via Webapp. |
-| `settings/billing` | Di luar cakupan |  | Billing: via Webapp. |
-| `settings/browser` | Belum dijadwalkan |  | Browser real-profile panel. |
-| `settings/chat` | Fase 2b · Prompt 4 |  | Chat font. |
-| `settings/cloud` | Di luar cakupan |  | Hermes Cloud (not used). |
-| `settings/combobox` | Fase 2b · Prompt 3 |  | Combobox of the form kit. |
-| `settings/computer` | Belum dijadwalkan |  | Computer-use panel. |
-| `settings/config` | Fase 2b · Prompt 4 |  | Config + schema forms. |
-| `settings/connections` | Fase 2b · Prompt 3 |  | Connections registry. |
-| `settings/constants` | Fase 2b · Prompt 4 |  | Settings constants. |
-| `settings/credential` | Fase 2b · Prompt 4 |  | Credential key UI. |
-| `settings/custom` | Fase 2b · Prompt 5 |  | Custom endpoints. |
-| `settings/delegation` | Fase 2b · Prompt 5 |  | Delegation routing (remaining if time is short). |
-| `settings/env` | Fase 2b · Prompt 4 |  | Env credentials. |
-| `settings/fallback` | Fase 2b · Prompt 5 |  | Fallback models. |
-| `settings/field` | Fase 2b · Prompt 4 |  | Field copy. |
-| `settings/gateway` | Fase 2b · Prompt 3 |  | Gateway settings (SSH hosts, launch mode). |
-| `settings/helpers` | Fase 2b · Prompt 4 |  | Settings helpers. |
-| `settings/hud` | Di luar cakupan |  | HUD modifier (§8). |
-| `settings/index` | Fase 2b · Prompt 4 |  | Settings page shell. |
-| `settings/keybind` | Fase 2b · Prompt 12 |  | Keybindings. |
-| `settings/keychain` | Belum dijadwalkan |  | Keychain encryption of secrets (the store keeps plain; sealed envelopes are read-only). |
-| `settings/keys` | Fase 2b · Prompt 5 |  | Provider keys. |
-| `settings/local` | Belum dijadwalkan |  | Local models. |
-| `settings/managed` | Fase 7 |  | Managed updates (auto-update). |
-| `settings/memory` | Belum dijadwalkan |  | Memory providers. |
-| `settings/minimize` | Fase 7 |  | Minimize to tray. |
-| `settings/model` | Fase 2b · Prompt 5 |  | Model settings. |
-| `settings/moved` | Fase 2b · Prompt 4 |  | Moved-setting notices. |
-| `settings/notifications` | Belum dijadwalkan |  | Notifications. |
-| `settings/onboarding` | Fase 2b · Prompt 7 |  | Onboarding settings: resume from Settings. |
-| `settings/other` | Fase 2b · Prompt 4 |  | Other config subpages. |
-| `settings/pet` | Fase 8 |  | Pet settings. |
-| `settings/plugin` | Di luar cakupan |  | Plugin settings (D2). |
-| `settings/primitives` | Fase 2b · Prompt 3 |  | Settings primitives. |
-| `settings/profile` | Fase 2b · Prompt 5 |  | Profile settings. |
-| `settings/providers` | Fase 2b · Prompt 5 |  | Providers. |
-| `settings/quick` | Belum dijadwalkan |  | Quick entry settings. |
-| `settings/screenshot` | Belum dijadwalkan |  | Screenshot settings. |
-| `settings/searchable` | Fase 2b · Prompt 4 |  | Searchable settings index. |
-| `settings/sessions` | Fase 2b · Prompt 11 |  | Sessions settings. |
-| `settings/settings` | Fase 2b · Prompt 4 |  | Settings common. |
-| `settings/shared` | Fase 2b · Prompt 4 |  | Shared settings pieces. |
-| `settings/ssh` | Fase 2b · Prompt 3 |  | SSH host settings. |
-| `settings/stale` | Fase 2b · Prompt 4 |  | Stale settings notices. |
-| `settings/subpage` | Fase 2b · Prompt 4 |  | Settings subpages. |
-| `settings/subpages` | Fase 2b · Prompt 4 |  | Settings subpages. |
-| `settings/terminal` | Fase 5 |  | Terminal settings. |
-| `settings/test` | Fase 2b · Prompt 4 |  | Test helpers. |
-| `settings/toolset` | Fase 2b · Prompt 6 |  | Toolset settings. |
-| `settings/types` | Fase 2b · Prompt 4 |  | Settings types. |
-| `settings/uninstall` | Belum dijadwalkan |  | Uninstall. |
-| `settings/update` | Selesai (Fase 2a) |  | Update settings: the manual check. |
-| `settings/use` | Fase 2b · Prompt 4 |  | Settings hooks. |
-| `settings/vault` | Fase 2b · Prompt 6 |  | Vault. |
-| `settings/voice` | Fase 6 |  | Voice settings. |
-| `settings/web` | Belum dijadwalkan |  | Web search settings. |
-| `settings/webapp` | Selesai (Fase 2a) |  | Webapp access: the 'Open Settings' fallback. |
-| `shell/approval` | Selesai (Fase 2a) |  | Approval mode menu. |
-| `shell/butterbar` | Selesai (Fase 2a) |  | Butterbar notices. |
-| `shell/context` | Fase 2b · Prompt 10 |  | Context usage panel. |
-| `shell/gateway` | Selesai (Fase 2a) |  | Gateway menu panel: the connection picker. |
-| `shell/group` | Di luar cakupan |  | Group chat setter (legacy engine, §8). |
-| `shell/hooks` | Selesai (Fase 2a) |  | Shell hooks. |
-| `shell/local` | Fase 2b · Prompt 7 |  | Local setup menu row (offer to install). |
-| `shell/model` | Fase 2b · Prompt 5 |  | Model menu: catalog, edit, reasoning. |
-| `shell/prompt` | Fase 2b · Prompt 10 |  | Prompt-cache status bar. |
-| `shell/reasoning` | Fase 2b · Prompt 5 |  | Reasoning menu. |
-| `shell/sidebar` | Selesai (Fase 2a) |  | Sidebar label. |
-| `shell/statusbar` | Fase 2b · Prompt 10 |  | Statusbar controls. |
-| `shell/system` | Fase 2b · Prompt 10 |  | System resources statusbar. |
-| `shell/terms` | Belum dijadwalkan |  | Terms butterbar. |
-| `shell/titlebar` | Fase 2b · Prompt 3 |  | Titlebar. |
-| `shell/use` | Fase 2b · Prompt 5 |  | Model menu controller. |
-| `shell/wslg` | Fase 7 |  | WSLg window controls. |
-| `starmap` | Belum dijadwalkan |  | Starmap. |
-| `types` | Selesai (Fase 2a) |  | Shared types. |
-| `update-error-report` | Selesai (Fase 2a) |  | Update error report. |
-| `updates-overlay` | Selesai (Fase 2a) |  | Updates overlay: the manual check. |
-| `wake-indicator` | Di luar cakupan |  | Wake indicator (§8). |
-| `webhooks` | Belum dijadwalkan |  | Webhooks. |
+| `agents` | Belum dijadwalkan | 1 file(s) | Agents surface (agents.*). |
+| `artifacts` | Fase 8 | 2 file(s) | Artifacts (§4.1: Fase 6–8). |
+| `capabilities/catalog` | Di luar cakupan | 24 file(s) | Marketplace catalog: via Webapp (Prompt 6 records it as remaining). |
+| `capabilities/connectors` | Di luar cakupan | 45 file(s) | Connectors beyond MCP: via Webapp. |
+| `capabilities/index` | Fase 2b · Prompt 6 | 1 file(s) | Capabilities page shell, per profile. |
+| `capabilities/mcp` | Fase 2b · Prompt 6 | 8 file(s) | MCP servers: list/add/remove/test/status/OAuth. |
+| `capabilities/plugins` | Di luar cakupan | 7 file(s) | Third-party/JS plugins (D2): not supported. |
+| `capabilities/primitives` | Fase 2b · Prompt 3 | 1 file(s) | Form/list primitives: the form kit. |
+| `capabilities/scope` | Fase 2b · Prompt 6 | 1 file(s) | Profile scope selector. |
+| `capabilities/skills` | Fase 2b · Prompt 6 | 6 file(s) | Skills: list, enable, manage, reload. |
+| `capabilities/toolsets` | Fase 2b · Prompt 6 | 4 file(s) | Toolsets and tools. |
+| `capabilities/ui` | Fase 2b · Prompt 3 | 2 file(s) | Shared UI of the capabilities pages: the form kit. |
+| `chat/browser` | Fase 6 | 1 file(s) | Browser pop-out and preview handoff. |
+| `chat/built` | Belum dijadwalkan | 1 file(s) | Built-in tour. |
+| `chat/chat` | Selesai (Fase 2a) | 3 file(s) | Chat surface state; the drop overlay (chat-drop-overlay.tsx) arrives with the attachments of Prompt 9. |
+| `chat/close` | Fase 2b · Prompt 8 | 1 file(s) | Closing a session tab: Command::Unwatch does not exist yet. |
+| `chat/composer` | Fase 2b · Prompt 9 | 96 file(s) | Composer: 2a base done; the rest (file dialog, large paste, history, queue edit) is Prompt 9. |
+| `chat/history` | Fase 2b · Prompt 9 | 1 file(s) | Input history window. |
+| `chat/hooks` | Selesai (Fase 2a) | 3 file(s) | Chat hooks (transcript, runtime). |
+| `chat/index` | Selesai (Fase 2a) | 1 file(s) | Chat page. |
+| `chat/intro` | Belum dijadwalkan | 1 file(s) | Intro visibility. |
+| `chat/new` | Fase 2b · Prompt 12 | 2 file(s) | New-session tab/drag; multi-window belongs to Prompt 12. |
+| `chat/pane` | Fase 2b · Prompt 12 | 1 file(s) | Pane mirroring between windows. |
+| `chat/perf` | Belum dijadwalkan | 1 file(s) | Perf probe (developer tool). |
+| `chat/pr` | Fase 6 | 1 file(s) | Pull-request tag (git). |
+| `chat/preview` | Fase 6 | 1 file(s) | Web preview tiles (D1: not in-app). |
+| `chat/profile` | Fase 2b · Prompt 5 | 1 file(s) | Profile tag on a session. |
+| `chat/resume` | Selesai (Fase 2a) | 1 file(s) | Resume-exhausted overlay: the gateway reconnect/replay of Fase 1–2a. |
+| `chat/reuse` | Fase 2b · Prompt 12 | 1 file(s) | Reuse a draft tab. |
+| `chat/right-rail` | Fase 2b · Prompt 10 | 30 file(s) | Right rail of the chat (subagents, todos, usage). |
+| `chat/route` | Fase 2b · Prompt 12 | 2 file(s) | Route/tile state of sessions in windows. |
+| `chat/runtime` | Selesai (Fase 2a) | 1 file(s) | Runtime repository: hermes-model. |
+| `chat/scroll` | Selesai (Fase 2a) | 1 file(s) | Scroll-to-bottom. |
+| `chat/session` | Fase 2b · Prompt 8 | 7 file(s) | Session tile actions (branch, rewind, workspace, pin). |
+| `chat/short` | Belum dijadwalkan | 1 file(s) | Repro harness. |
+| `chat/sidebar` | Fase 2b · Prompt 11 | 52 file(s) | Sidebar: grouping, search, filter, pins. |
+| `chat/surface` | Selesai (Fase 2a) | 1 file(s) | Surface variables. |
+| `chat/thread` | Selesai (Fase 2a) | 1 file(s) | Thread loading. |
+| `chat/tile` | Fase 2b · Prompt 12 | 1 file(s) | Tile zone host (split windows). |
+| `chat/tour` | Belum dijadwalkan | 1 file(s) | Tour marker. |
+| `chat/transcript` | Selesai (Fase 2a) | 4 file(s) | Transcript backfill, fold identity, receipt turns. |
+| `chat/use` | Selesai (Fase 2a) | 2 file(s) | Composer submit and chat hooks. |
+| `command-center` | Belum dijadwalkan | 2 file(s) | Command center (§4.1). |
+| `command-palette` | Fase 2b · Prompt 12 | 7 file(s) | Command palette (⌘K). |
+| `context-menu` | Fase 2b · Prompt 8 | 5 file(s) | Context menus: message and session actions. |
+| `contrib` | Di luar cakupan | 27 file(s) | Plugin contribution surfaces (D2); host panes arrive with the feature that needs one. |
+| `cron` | Fase 3 | 10 file(s) | Cron / routines. |
+| `floating-hud` | Di luar cakupan | 1 file(s) | HUD overlay (§8). |
+| `gateway` | Fase 2b · Prompt 3 | 9 file(s) | Gateway/connection UI. |
+| `hooks` | Fase 2b · Prompt 4 | 9 file(s) | use-config-record (P4); use-on-profile-switch and use-profile-switch-latch (P5); use-keybinds (P12). |
+| `hud` | Di luar cakupan | 10 file(s) | HUD overlay (§8). |
+| `index` | Selesai (Fase 2a) | 1 file(s) | App root. |
+| `layout-constants` | Selesai (Fase 2a) | 1 file(s) | Layout constants. |
+| `learning` | Belum dijadwalkan | 1 file(s) | Learning. |
+| `master-detail` | Fase 2b · Prompt 3 | 1 file(s) | Master/detail layout of Settings. |
+| `messaging` | Di luar cakupan | 7 file(s) | Messaging platform setup: via Webapp (§4.1). |
+| `model-picker-overlay` | Fase 2b · Prompt 5 | 1 file(s) | Model picker as an overlay. |
+| `model-visibility-overlay` | Fase 2b · Prompt 5 | 1 file(s) | Model visibility. |
+| `open-session` | Fase 2b · Prompt 12 | 1 file(s) | Open a session (window/route). |
+| `overlays` | Fase 2b · Prompt 12 | 5 file(s) | Overlay host. |
+| `page-search-shell` | Di luar cakupan | 1 file(s) | Find in page (§8). |
+| `pet-generate` | Fase 8 | 11 file(s) | Pets (generate). |
+| `pet-overlay` | Fase 8 | 2 file(s) | Pet overlay (§8: out of scope until Fase 8). |
+| `profiles` | Fase 2b · Prompt 5 | 4 file(s) | Profiles: list, create, rename, delete. |
+| `quick-entry` | Belum dijadwalkan | 2 file(s) | Quick entry window. |
+| `retirement-view` | Belum dijadwalkan | 1 file(s) | Retirement view (old engine). |
+| `right-sidebar/file` | Fase 6 | 1 file(s) | File actions. |
+| `right-sidebar/files` | Fase 6 | 6 file(s) | File browser. |
+| `right-sidebar/index` | Fase 2b · Prompt 10 | 1 file(s) | Right sidebar shell. |
+| `right-sidebar/review` | Fase 6 | 6 file(s) | Git review. |
+| `right-sidebar/store` | Fase 2b · Prompt 10 | 1 file(s) | Right sidebar state. |
+| `right-sidebar/terminal` | Fase 5 | 28 file(s) | Terminal. |
+| `routes` | Fase 2b · Prompt 3 | 1 file(s) | Routes: Route in hermes-model. |
+| `session` | Fase 2b · Prompt 8 | 94 file(s) | Session state cache and workspace target. |
+| `session-import` | Fase 8 | 2 file(s) | Session import (§4.1). |
+| `session-picker-overlay` | Fase 2b · Prompt 12 | 1 file(s) | Session picker overlay. |
+| `session-switcher` | Fase 2b · Prompt 12 | 1 file(s) | Session switcher (shortcuts). |
+| `settings/about` | Selesai (Fase 2a) | 1 file(s) | About: version and update check. |
+| `settings/appearance` | Fase 2b · Prompt 4 | 3 file(s) | Appearance: theme, chat font, locale. |
+| `settings/aux` | Fase 2b · Prompt 5 | 1 file(s) | Aux task rows (remaining of Prompt 5 if time is short). |
+| `settings/backup` | Di luar cakupan | 3 file(s) | Backup/transfer: via Webapp. |
+| `settings/billing` | Di luar cakupan | 20 file(s) | Billing: via Webapp. |
+| `settings/browser` | Belum dijadwalkan | 1 file(s) | Browser real-profile panel. |
+| `settings/chat` | Fase 2b · Prompt 4 | 1 file(s) | Chat font. |
+| `settings/cloud` | Di luar cakupan | 1 file(s) | Hermes Cloud (not used). |
+| `settings/combobox` | Fase 2b · Prompt 3 | 1 file(s) | Combobox of the form kit. |
+| `settings/computer` | Belum dijadwalkan | 1 file(s) | Computer-use panel. |
+| `settings/config` | Fase 2b · Prompt 4 | 3 file(s) | Config + schema forms. |
+| `settings/connections` | Fase 2b · Prompt 3 | 1 file(s) | Connections registry. |
+| `settings/constants` | Fase 2b · Prompt 4 | 1 file(s) | Settings constants. |
+| `settings/credential` | Fase 2b · Prompt 4 | 1 file(s) | Credential key UI. |
+| `settings/custom` | Fase 2b · Prompt 5 | 1 file(s) | Custom endpoints. |
+| `settings/delegation` | Fase 2b · Prompt 5 | 11 file(s) | Delegation routing (remaining if time is short). |
+| `settings/env` | Fase 2b · Prompt 4 | 2 file(s) | Env credentials. |
+| `settings/fallback` | Fase 2b · Prompt 5 | 1 file(s) | Fallback models. |
+| `settings/field` | Fase 2b · Prompt 4 | 1 file(s) | Field copy. |
+| `settings/gateway` | Fase 2b · Prompt 3 | 1 file(s) | Gateway settings (SSH hosts, launch mode). |
+| `settings/helpers` | Fase 2b · Prompt 4 | 1 file(s) | Settings helpers. |
+| `settings/hud` | Di luar cakupan | 1 file(s) | HUD modifier (§8). |
+| `settings/index` | Fase 2b · Prompt 4 | 1 file(s) | Settings page shell. |
+| `settings/keybind` | Fase 2b · Prompt 12 | 1 file(s) | Keybindings. |
+| `settings/keychain` | Belum dijadwalkan | 1 file(s) | Keychain encryption of secrets (the store keeps plain; sealed envelopes are read-only). |
+| `settings/keys` | Fase 2b · Prompt 5 | 1 file(s) | Provider keys. |
+| `settings/local` | Belum dijadwalkan | 10 file(s) | Local models. |
+| `settings/managed` | Fase 7 | 1 file(s) | Managed updates (auto-update). |
+| `settings/memory` | Belum dijadwalkan | 5 file(s) | Memory providers. |
+| `settings/minimize` | Fase 7 | 1 file(s) | Minimize to tray. |
+| `settings/model` | Fase 2b · Prompt 5 | 2 file(s) | Model settings. |
+| `settings/moved` | Fase 2b · Prompt 4 | 1 file(s) | Moved-setting notices. |
+| `settings/notifications` | Belum dijadwalkan | 1 file(s) | Notifications. |
+| `settings/onboarding` | Fase 2b · Prompt 7 | 1 file(s) | Onboarding settings: resume from Settings. |
+| `settings/other` | Fase 2b · Prompt 4 | 1 file(s) | Other config subpages. |
+| `settings/pet` | Fase 8 | 1 file(s) | Pet settings. |
+| `settings/plugin` | Di luar cakupan | 5 file(s) | Plugin settings (D2). |
+| `settings/primitives` | Fase 2b · Prompt 3 | 1 file(s) | Settings primitives. |
+| `settings/profile` | Fase 2b · Prompt 5 | 1 file(s) | Profile settings. |
+| `settings/providers` | Fase 2b · Prompt 5 | 1 file(s) | Providers. |
+| `settings/quick` | Belum dijadwalkan | 1 file(s) | Quick entry settings. |
+| `settings/screenshot` | Belum dijadwalkan | 1 file(s) | Screenshot settings. |
+| `settings/searchable` | Fase 2b · Prompt 4 | 1 file(s) | Searchable settings index. |
+| `settings/sessions` | Fase 2b · Prompt 11 | 1 file(s) | Sessions settings. |
+| `settings/settings` | Fase 2b · Prompt 4 | 2 file(s) | Settings common. |
+| `settings/shared` | Belum dijadwalkan | 1 file(s) | shared-metrics-settings.tsx: the telemetry consent page (REST shared_metrics). |
+| `settings/ssh` | Fase 2b · Prompt 3 | 1 file(s) | SSH host settings. |
+| `settings/stale` | Fase 2b · Prompt 4 | 1 file(s) | Stale settings notices. |
+| `settings/subpage` | Fase 2b · Prompt 4 | 1 file(s) | Settings subpages. |
+| `settings/subpages` | Fase 2b · Prompt 4 | 1 file(s) | Settings subpages. |
+| `settings/terminal` | Fase 5 | 2 file(s) | Terminal settings. |
+| `settings/toolset` | Fase 2b · Prompt 6 | 1 file(s) | Toolset settings. |
+| `settings/types` | Fase 2b · Prompt 4 | 1 file(s) | Settings types. |
+| `settings/uninstall` | Belum dijadwalkan | 1 file(s) | Uninstall. |
+| `settings/update` | Selesai (Fase 2a) | 1 file(s) | Update settings: the manual check. |
+| `settings/use` | Fase 2b · Prompt 4 | 4 file(s) | Settings hooks. |
+| `settings/vault` | Fase 2b · Prompt 6 | 1 file(s) | Vault. |
+| `settings/voice` | Fase 6 | 1 file(s) | Voice settings. |
+| `settings/web` | Belum dijadwalkan | 1 file(s) | Web search settings. |
+| `settings/webapp` | Selesai (Fase 2a) | 2 file(s) | Webapp access: the 'Open Settings' fallback. |
+| `shell/approval` | Belum dijadwalkan | 1 file(s) | Approval-mode menu: no approval mode in the Rune client. |
+| `shell/butterbar` | Belum dijadwalkan | 1 file(s) | Butterbar notices: not built (connection status has its own panel). |
+| `shell/context` | Fase 2b · Prompt 10 | 1 file(s) | Context usage panel. |
+| `shell/gateway` | Selesai (Fase 2a) | 1 file(s) | Gateway menu panel: the connection picker. |
+| `shell/group` | Di luar cakupan | 1 file(s) | Group chat setter (legacy engine, §8). |
+| `shell/hooks` | Fase 2b · Prompt 8 | 8 file(s) | use-change-workspace, use-compact-conversation, use-context-breakdown (Prompt 8); use-statusbar-items (Prompt 10). |
+| `shell/local` | Fase 2b · Prompt 7 | 1 file(s) | Local setup menu row (offer to install). |
+| `shell/model` | Fase 2b · Prompt 5 | 4 file(s) | Model menu: catalog, edit, reasoning. |
+| `shell/prompt` | Fase 2b · Prompt 10 | 1 file(s) | Prompt-cache status bar. |
+| `shell/reasoning` | Fase 2b · Prompt 5 | 1 file(s) | Reasoning menu. |
+| `shell/sidebar` | Selesai (Fase 2a) | 1 file(s) | Sidebar label. |
+| `shell/statusbar` | Fase 2b · Prompt 10 | 1 file(s) | Statusbar controls. |
+| `shell/system` | Fase 2b · Prompt 10 | 1 file(s) | System resources statusbar. |
+| `shell/terms` | Belum dijadwalkan | 1 file(s) | Terms butterbar. |
+| `shell/titlebar` | Fase 2b · Prompt 3 | 3 file(s) | Titlebar. |
+| `shell/use` | Fase 2b · Prompt 5 | 2 file(s) | Model menu controller. |
+| `shell/wslg` | Fase 7 | 1 file(s) | WSLg window controls. |
+| `starmap` | Belum dijadwalkan | 16 file(s) | Starmap. |
+| `types` | Selesai (Fase 2a) | 1 file(s) | Shared types. |
+| `update-error-report` | Di luar cakupan | 1 file(s) | Sends diagnostics to Nous after a failed update: no Nous feed here (D9). |
+| `updates-overlay` | Selesai (Fase 2a) | 1 file(s) | Updates overlay: the manual check. |
+| `wake-indicator` | Di luar cakupan | 2 file(s) | Wake indicator (§8). |
+| `webhooks` | Belum dijadwalkan | 1 file(s) | Webhooks. |
 
-## Bundled plugins (`plugins/`)
+## Plugins bundled with the app (`apps/desktop/src/plugins`)
+
+| Area | Status | Pemindaian | Catatan |
+|---|---|---|---|
+| `hello-runtime` | Di luar cakupan | 1 file(s) | Sample runtime plugin (D2: JS plugins are not supported). |
+| `hermes-bots/avatar` | Fase 4 | 3 file(s) | Bot avatars (Fase 4–5). |
+| `hermes-bots/bot` | Fase 3 | 2 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/canonical` | Fase 3 | 23 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/chat` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/create` | Fase 3 | 2 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/cron` | Fase 3 | 1 file(s) | Routines. |
+| `hermes-bots/cross` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/data` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/dialog` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/edit` | Fase 3 | 2 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/gateway` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/group` | Fase 5 | 37 file(s) | Group chat (canonical engine). |
+| `hermes-bots/hidden` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/hygiene` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/i18n` | Fase 3 | 4 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/labels` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/mcp` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/model` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/pet` | Fase 8 | 1 file(s) | Pets. |
+| `hermes-bots/plugin` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/profile` | Fase 3 | 2 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/recent` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/relay` | Fase 5 | 2 file(s) | Bot relay. |
+| `hermes-bots/roster` | Fase 3 | 11 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/route` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/routing` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/row` | Fase 3 | 2 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/rpc` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/screen` | Fase 4 | 8 file(s) | Bot Screen. |
+| `hermes-bots/session` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/shared` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/soul` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/teammate` | Fase 3 | 2 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/types` | Fase 3 | 1 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `hermes-bots/user` | Fase 3 | 2 file(s) | Bot Mode core (roster, bot chat, routing). |
+| `kanban` | Belum dijadwalkan | 13 file(s) | Kanban board plugin (cron/AGENTS.md dispatcher is server side). |
+| `radio` | Belum dijadwalkan | 1 file(s) | Radio plugin. |
+
+## Server plugins (`plugins/`)
 
 | Area | Status | Pemindaian | Catatan |
 |---|---|---|---|
@@ -228,23 +272,24 @@ Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halam
 
 | Area | Status | Pemindaian | Catatan |
 |---|---|---|---|
+| `a2a` | Belum dijadwalkan | 1 method(s), 0 typed | Agent-to-agent forwarding. |
 | `agents` | Belum dijadwalkan | 1 method(s), 0 typed |  |
-| `approval` | Selesai (Fase 2a) | 3 method(s), 1 typed |  |
+| `approval` | Selesai (Fase 2a) | 3 method(s), 1 typed | approval.respond is used; approval.pending/received are not. |
 | `billing` | Di luar cakupan | 6 method(s), 0 typed | Billing: via Webapp. |
 | `bot_delivery` | Fase 3 | 1 method(s), 0 typed | Bot Mode. |
-| `bot_relay` | Fase 3 | 4 method(s), 0 typed | Bot Mode. |
+| `bot_relay` | Fase 3 | 6 method(s), 0 typed | Bot Mode. |
 | `browser` | Belum dijadwalkan | 1 method(s), 0 typed |  |
-| `clarify` | Selesai (Fase 2a) | 1 method(s), 2 typed |  |
+| `clarify` | Selesai (Fase 2a) | 2 method(s), 2 typed |  |
 | `cli` | Belum dijadwalkan | 1 method(s), 0 typed |  |
-| `client` | Selesai (Fase 1) | 2 method(s), 0 typed |  |
+| `client` | Selesai (Fase 1) | 2 method(s), 0 typed | client.capabilities is sent; client.activity is not. |
 | `clipboard` | Belum dijadwalkan | 1 method(s), 0 typed |  |
-| `command` | Fase 2b · Prompt 9 | 2 method(s), 0 typed | Slash commands. |
+| `command` | Fase 2b · Prompt 9 | 3 method(s), 0 typed | Slash commands. |
 | `commands` | Fase 2b · Prompt 9 | 1 method(s), 1 typed | commands.catalog. |
 | `complete` | Selesai (Fase 2a) | 2 method(s), 2 typed | Completion (cache: Prompt 9). |
-| `config` | Selesai (Fase 1) | 3 method(s), 2 typed | Config RPC; the forms are Prompt 4. |
+| `config` | Fase 2b · Prompt 4 | 3 method(s), 2 typed | config.get/set since Fase 1 (busy mode); the schema forms are Prompt 4. |
 | `connection` | Fase 2b · Prompt 3 | 1 method(s), 0 typed |  |
 | `connectors` | Di luar cakupan | 11 method(s), 0 typed | Connectors: via Webapp. |
-| `cron` | Fase 3 | 1 method(s), 0 typed |  |
+| `cron` | Fase 3 | 5 method(s), 0 typed |  |
 | `delegation` | Fase 2b · Prompt 5 | 2 method(s), 0 typed | Delegation routing. |
 | `diagnostics` | Belum dijadwalkan | 1 method(s), 0 typed |  |
 | `display` | Belum dijadwalkan | 9 method(s), 0 typed | Only display.install.sudo is a server request (2a). |
@@ -254,9 +299,10 @@ Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halam
 | `groups` | Di luar cakupan | 23 method(s), 0 typed | Group chat engine (legacy, §8). |
 | `handoff` | Fase 8 | 3 method(s), 0 typed |  |
 | `i18n` | Fase 2b · Prompt 2 | 2 method(s), 0 typed |  |
-| `image` | Selesai (Fase 2a) | 5 method(s), 1 typed | image.attach_bytes. |
+| `image` | Selesai (Fase 2a) | 5 method(s), 1 typed | Only image.attach_bytes is used; the other four are legacy paths the authority does not serve. |
 | `input` | Belum dijadwalkan | 1 method(s), 0 typed |  |
 | `insights` | Fase 2b · Prompt 10 | 1 method(s), 1 typed |  |
+| `kanban` | Belum dijadwalkan | 1 method(s), 0 typed | Canonical kanban operations. |
 | `learning` | Belum dijadwalkan | 4 method(s), 0 typed |  |
 | `llm` | Belum dijadwalkan | 1 method(s), 0 typed |  |
 | `machine` | Belum dijadwalkan | 1 method(s), 0 typed |  |
@@ -274,11 +320,12 @@ Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halam
 | `profiles` | Fase 2b · Prompt 5 | 6 method(s), 4 typed | profiles.list since Fase 1. |
 | `project` | Fase 2b · Prompt 11 | 1 method(s), 1 typed |  |
 | `projects` | Fase 2b · Prompt 11 | 15 method(s), 15 typed |  |
-| `prompt` | Selesai (Fase 2a) | 3 method(s), 4 typed |  |
+| `prompt` | Fase 2b · Prompt 9 | 8 method(s), 4 typed | prompt.submit/receipt/cancel/resolve_unknown since 2a; prompt.replace_queued is Prompt 9; btw/background are not scheduled. |
 | `reload` | Fase 2b · Prompt 6 | 2 method(s), 0 typed | Reload skills/MCP. |
 | `request` | Selesai (Fase 1) | 1 method(s), 0 typed | request.cancel. |
-| `rollback` | Belum dijadwalkan | 3 method(s), 0 typed | Filesystem checkpoints. |
-| `session` | Fase 2b · Prompt 8 | 33 method(s), 12 typed | list/create/resume/mutate/steer/interrupt since 2a; branch, rewind, compress, workspace are Prompt 8. |
+| `rollback` | Belum dijadwalkan | 4 method(s), 0 typed | Filesystem checkpoints. |
+| `runtime` | Selesai (Fase 1) | 1 method(s), 1 typed | runtime.describe (capability negotiation) since Fase 1. |
+| `session` | Fase 2b · Prompt 8 | 42 method(s), 12 typed | list/create/resume/mutate/steer/interrupt since 2a; branch, rewind, compress, workspace are Prompt 8. |
 | `setup` | Fase 2b · Prompt 7 | 2 method(s), 2 typed |  |
 | `shared_metrics` | Belum dijadwalkan | 11 method(s), 0 typed |  |
 | `shell` | Belum dijadwalkan | 1 method(s), 0 typed |  |
@@ -296,46 +343,96 @@ Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halam
 | `verification` | Belum dijadwalkan | 1 method(s), 0 typed |  |
 | `voice` | Fase 6 | 3 method(s), 0 typed |  |
 | `wake` | Di luar cakupan | 6 method(s), 0 typed | Wake indicator (§8). |
+| `worker` | Belum dijadwalkan | 3 method(s), 0 typed | Worker pool control. |
+
+## Gateway event families (OpenRPC notifications)
+
+| Area | Status | Pemindaian | Catatan |
+|---|---|---|---|
+| `agent` | Selesai (Fase 2a) | 2 event(s), 1 typed | agent.print (typed); agent.step/terminal output: only print is shown. |
+| `approval` | Selesai (Fase 2a) | 1 event(s), 0 typed | approval.cancelled/settled settle the card. |
+| `background` | Belum dijadwalkan | 1 event(s), 0 typed | Background task completion. |
+| `billing` | Di luar cakupan | 1 event(s), 0 typed | Billing: via Webapp. |
+| `bot_relay` | Fase 5 | 1 event(s), 0 typed | Relay outbox. |
+| `browser` | Fase 6 | 1 event(s), 0 typed | Browser progress. |
+| `btw` | Belum dijadwalkan | 1 event(s), 0 typed | /btw replies. |
+| `connection` | Fase 2b · Prompt 3 | 2 event(s), 0 typed | connection.request/update. |
+| `cron` | Fase 3 | 1 event(s), 0 typed | cron.changed. |
+| `display` | Belum dijadwalkan | 4 event(s), 0 typed | Display lease/install events. |
+| `error` | Selesai (Fase 2a) | 1 event(s), 1 typed |  |
+| `free_tier` | Di luar cakupan | 1 event(s), 0 typed | Free tier: via Webapp. |
+| `gateway` | Selesai (Fase 1) | 1 event(s), 1 typed | gateway.ready. |
+| `groups` | Fase 5 | 1 event(s), 0 typed | groups.changed. |
+| `message` | Selesai (Fase 2a) | 5 event(s), 4 typed | Streaming message events; reactions are not shown. |
+| `moa` | Belum dijadwalkan | 4 event(s), 0 typed | Mixture-of-agents progress. |
+| `notice` | Selesai (Fase 2a) | 1 event(s), 1 typed |  |
+| `notification` | Belum dijadwalkan | 2 event(s), 0 typed | Desktop notifications. |
+| `onboarding` | Fase 2b · Prompt 7 | 1 event(s), 1 typed | onboarding.ended. |
+| `pairing` | Belum dijadwalkan | 1 event(s), 0 typed | Pairing. |
+| `pane` | Fase 2b · Prompt 12 | 1 event(s), 0 typed | pane.reveal. |
+| `pet` | Fase 8 | 3 event(s), 0 typed | Pet events. |
+| `platforms` | Di luar cakupan | 1 event(s), 0 typed | Messaging platforms: via Webapp. |
+| `plugin` | Di luar cakupan | 1 event(s), 0 typed | Plugin cards (D2). |
+| `preview` | Fase 6 | 4 event(s), 0 typed | Preview events. |
+| `projects` | Fase 2b · Prompt 11 | 1 event(s), 1 typed | projects.changed. |
+| `reaction` | Belum dijadwalkan | 1 event(s), 0 typed | Reactions. |
+| `reasoning` | Selesai (Fase 2a) | 2 event(s), 2 typed | reasoning.delta/available. |
+| `request` | Selesai (Fase 1) | 1 event(s), 1 typed | request.cancel. |
+| `review` | Fase 6 | 1 event(s), 0 typed | review.summary (git review). |
+| `session` | Selesai (Fase 2a) | 6 event(s), 3 typed | session.info/title/usage typed; resume_progress, control.update, reclaimed: not shown. |
+| `sessions` | Selesai (Fase 2a) | 1 event(s), 1 typed | sessions.changed refreshes the list. |
+| `setup` | Fase 2b · Prompt 7 | 1 event(s), 1 typed | setup.ready. |
+| `skills` | Fase 2b · Prompt 6 | 1 event(s), 1 typed | skills.changed. |
+| `skin` | Fase 2b · Prompt 4 | 1 event(s), 0 typed | skin.changed (appearance). |
+| `status` | Selesai (Fase 2a) | 1 event(s), 1 typed | status.update. |
+| `subagent` | Fase 2b · Prompt 10 | 6 event(s), 6 typed | subagent.* events. |
+| `terminal` | Fase 5 | 1 event(s), 0 typed | Terminal close. |
+| `thinking` | Selesai (Fase 2a) | 1 event(s), 1 typed | thinking.delta. |
+| `tip` | Belum dijadwalkan | 1 event(s), 0 typed | Tips. |
+| `todo` | Selesai (Fase 2a) | 1 event(s), 1 typed | todo.updated (read-only; the fuller list is Prompt 10). |
+| `tool` | Selesai (Fase 2a) | 5 event(s), 4 typed | tool.start/progress/complete. |
+| `voice` | Fase 6 | 4 event(s), 0 typed | Voice events. |
+| `wake` | Di luar cakupan | 1 event(s), 0 typed | Wake indicator (§8). |
 
 ## Server requests
 
 | Area | Status | Pemindaian | Catatan |
 |---|---|---|---|
-| `approval` | Selesai (Fase 2a) | typed | Folder/site approvals: Prompt 9. |
-| `clarify` | Selesai (Fase 2a) | typed |  |
+| `approval` | Di luar cakupan | typed | Arrives as the canonical approval.request event (2a); the server-request form is refused: DESKTOP_SERVER_REQUESTS has no handler for it. |
+| `clarify` | Di luar cakupan | typed | Arrives as the canonical clarify.request event (2a); the server-request form is refused (no handler). |
 | `display.install.sudo` | Selesai (Fase 2a) | typed |  |
 | `preview.act` | Belum dijadwalkan | untyped |  |
 | `preview.read` | Belum dijadwalkan | untyped |  |
 | `secret` | Selesai (Fase 2a) | typed |  |
-| `setup_beat` | Belum dijadwalkan | typed |  |
+| `setup_beat` | Fase 2b · Prompt 7 | typed | Setup beat card (300 s). |
 | `sudo` | Selesai (Fase 2a) | typed |  |
 | `terminal.read` | Belum dijadwalkan | untyped |  |
 | `theme.apply` | Belum dijadwalkan | untyped |  |
 | `theme.pick` | Belum dijadwalkan | untyped |  |
 | `tour` | Belum dijadwalkan | untyped |  |
-| `vault.code` | Belum dijadwalkan | typed |  |
-| `vault.save_login` | Belum dijadwalkan | typed |  |
-| `vault.unlock_prompt` | Belum dijadwalkan | typed |  |
+| `vault.code` | Fase 2b · Prompt 6 | typed | Vault code card (180 s). |
+| `vault.save_login` | Fase 2b · Prompt 6 | typed | Vault save-login card (180 s). |
+| `vault.unlock_prompt` | Fase 2b · Prompt 6 | typed | Vault unlock card (120 s). |
 | `window.read` | Belum dijadwalkan | untyped |  |
 
 ## REST routers (`hermes_cli/web_routers`)
 
 | Area | Status | Pemindaian | Catatan |
 |---|---|---|---|
-| `actions` | Belum dijadwalkan | 6 route(s) | Dashboard actions. |
+| `actions` | Belum dijadwalkan | 8 route(s) | Dashboard actions. |
 | `analytics` | Belum dijadwalkan | 4 route(s) | Analytics. |
-| `audio` | Fase 6 | 8 route(s) | Voice. |
+| `audio` | Fase 6 | 10 route(s) | Voice. |
 | `backend_migration` | Di luar cakupan | 4 route(s) | Backend migration. |
 | `chat_workspaces` | Fase 2b · Prompt 8 | 1 route(s) | Workspaces. |
-| `chat_ws` | Selesai (Fase 1) | 0 route(s) | WebSocket transport (hermes-gateway). |
+| `chat_ws` | Selesai (Fase 1) | 5 route(s) | WebSocket transport (hermes-gateway). |
 | `chat_ws_errors` | Selesai (Fase 1) | 0 route(s) | WebSocket errors. |
-| `config_env` | Fase 2b · Prompt 4 | 11 route(s) | Config and env. |
+| `config_env` | Fase 2b · Prompt 4 | 15 route(s) | Config and env. |
 | `cron` | Fase 3 | 14 route(s) | Cron. |
 | `dashboard_ui` | Di luar cakupan | 21 route(s) | Webapp dashboard UI. |
 | `delegation` | Fase 2b · Prompt 5 | 4 route(s) | Delegation. |
 | `desktop_plugins` | Di luar cakupan | 4 route(s) | Desktop plugins (D2). |
-| `display` | Belum dijadwalkan | 0 route(s) | Display. |
-| `files` | Fase 6 | 19 route(s) | Files. |
+| `display` | Belum dijadwalkan | 1 route(s) | Display. |
+| `files` | Fase 6 | 21 route(s) | Files. |
 | `gateway_connections` | Di luar cakupan | 7 route(s) | Server copy of the shared store; the client reads the file. |
 | `gateway_connections_reach` | Fase 2b · Prompt 3 | 8 route(s) | Connection reachability test. |
 | `git` | Fase 6 | 21 route(s) | Git. |
@@ -347,18 +444,18 @@ Area Electron dan REST yang sengaja di luar cakupan klien Rune. Yang punya halam
 | `models` | Fase 2b · Prompt 5 | 7 route(s) | Models. |
 | `oauth` | Fase 2b · Prompt 5 | 7 route(s) | Provider OAuth. |
 | `ops` | Belum dijadwalkan | 28 route(s) | Ops. |
-| `peer` | Di luar cakupan | 0 route(s) | Peer protocol (server to server). |
-| `profiles` | Fase 2b · Prompt 5 | 16 route(s) | Profiles. |
-| `sessions` | Fase 2b · Prompt 11 | 0 route(s) | Stored-session REST (sidebar backfill, search). |
+| `peer` | Di luar cakupan | 1 route(s) | Peer protocol (server to server). |
+| `profiles` | Fase 2b · Prompt 5 | 20 route(s) | Profiles. |
+| `sessions` | Fase 2b · Prompt 11 | 18 route(s) | Stored-session REST (sidebar backfill, search). |
 | `shared_metrics` | Belum dijadwalkan | 2 route(s) | Shared metrics. |
-| `skills` | Fase 2b · Prompt 6 | 6 route(s) | Skills. |
-| `status` | Selesai (Fase 2b · Prompt 1) | 20 route(s) | GET /api/status through the model and the bridge (Prompt 1). |
+| `skills` | Fase 2b · Prompt 6 | 15 route(s) | Skills. |
+| `status` | Fase 2b · Prompt 4 | 21 route(s) | GET /api/status is read through the model (f2-bridge); no page consumes REST yet. |
 | `status_public` | Di luar cakupan | 0 route(s) | Public status. |
 | `tools` | Fase 2b · Prompt 6 | 12 route(s) | Tools. |
 | `transfer` | Di luar cakupan | 3 route(s) | Backup/transfer: via Webapp. |
 | `ui_preferences` | Selesai (Fase 2a) | 2 route(s) | Shared file; the client reads it directly. |
 | `uploads` | Fase 6 | 1 route(s) | Uploads. |
-| `webapp` | Selesai (Fase 2a) | 5 route(s) | Open the Webapp. |
+| `webapp` | Selesai (Fase 2a) | 6 route(s) | Open the Webapp. |
 | `webapp_access` | Selesai (Fase 2a) | 4 route(s) | Webapp access. |
-| `webapp_relay_proxy` | Di luar cakupan | 0 route(s) | Webapp relay proxy. |
+| `webapp_relay_proxy` | Di luar cakupan | 2 route(s) | Webapp relay proxy. |
 

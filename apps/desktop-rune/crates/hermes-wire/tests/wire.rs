@@ -208,3 +208,25 @@ fn descriptors_name_their_wire_methods() {
     let params = std::any::type_name::<<canonical::SessionList as Method>::Params>();
     assert!(params.ends_with("types::CanonicalListParams"), "{params}");
 }
+
+#[test]
+fn a_password_a_vault_secret_and_an_api_key_never_print() {
+    use hermes_wire::types::{McpServersAddParams, McpServersSetApiKeyParams, VaultAddParams, VaultUnlockParams};
+    let unlock: VaultUnlockParams =
+        serde_json::from_value(serde_json::json!({"name": "v", "password": "MASTER-PW-123"})).expect("params");
+    let add: VaultAddParams =
+        serde_json::from_value(serde_json::json!({"label": "x", "secret": {"password": "SECRET-456"}}))
+            .expect("params");
+    let key: McpServersSetApiKeyParams =
+        serde_json::from_value(serde_json::json!({"name": "m", "value": "sk-KEY-789"})).expect("params");
+    let bearer: McpServersAddParams =
+        serde_json::from_value(serde_json::json!({"name": "m", "bearer_token": "BEARER-000"})).expect("params");
+    for printed in [format!("{unlock:?}"), format!("{add:?}"), format!("{key:?}"), format!("{bearer:?}")] {
+        for secret in ["MASTER-PW-123", "SECRET-456", "sk-KEY-789", "BEARER-000"] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+    }
+    // What is not a secret still prints, and the value still goes on the wire.
+    assert!(format!("{key:?}").contains("name: \"m\""));
+    assert_eq!(serde_json::to_value(&key).expect("serializes")["value"], "sk-KEY-789");
+}

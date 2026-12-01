@@ -1365,7 +1365,7 @@ pub mod types {
         Other(serde_json::Value),
     }
 
-    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    #[derive(Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
     pub struct CanonicalCreateParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub accept_hooks: Option<bool>,
@@ -1427,6 +1427,42 @@ pub mod types {
         pub verbose: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub yolo: Option<bool>,
+    }
+    impl std::fmt::Debug for CanonicalCreateParams {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CanonicalCreateParams")
+                .field("accept_hooks", &self.accept_hooks)
+                .field("api_key", &format_args!("<redacted>"))
+                .field("base_url", &self.base_url)
+                .field("checkpoints", &self.checkpoints)
+                .field("client", &self.client)
+                .field("client_env", &self.client_env)
+                .field("cwd", &self.cwd)
+                .field("cwd_explicit", &self.cwd_explicit)
+                .field("editor", &self.editor)
+                .field("follow_profile_config", &self.follow_profile_config)
+                .field("hidden", &self.hidden)
+                .field("ignore_rules", &self.ignore_rules)
+                .field("ignore_user_config", &self.ignore_user_config)
+                .field("max_turns", &self.max_turns)
+                .field("model", &self.model)
+                .field("pass_session_id", &self.pass_session_id)
+                .field("profile", &self.profile)
+                .field("provider", &self.provider)
+                .field("reasoning", &self.reasoning)
+                .field("request_id", &self.request_id)
+                .field("row_cwd", &self.row_cwd)
+                .field("run_budget", &self.run_budget)
+                .field("safe_mode", &self.safe_mode)
+                .field("service_tier", &self.service_tier)
+                .field("skills", &self.skills)
+                .field("source", &self.source)
+                .field("title", &self.title)
+                .field("toolsets", &self.toolsets)
+                .field("verbose", &self.verbose)
+                .field("yolo", &self.yolo)
+                .finish()
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -1676,7 +1712,7 @@ pub mod types {
         pub r#type: String,
     }
 
-    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    #[derive(Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
     pub struct CanonicalResumeParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub api_key: Option<String>,
@@ -1702,6 +1738,24 @@ pub mod types {
         pub title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub workspace: Option<String>,
+    }
+    impl std::fmt::Debug for CanonicalResumeParams {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CanonicalResumeParams")
+                .field("api_key", &format_args!("<redacted>"))
+                .field("cols", &self.cols)
+                .field("defer_history", &self.defer_history)
+                .field("display_projection", &self.display_projection)
+                .field("editor", &self.editor)
+                .field("latest", &self.latest)
+                .field("omit_messages", &self.omit_messages)
+                .field("profile", &self.profile)
+                .field("session_id", &self.session_id)
+                .field("source", &self.source)
+                .field("title", &self.title)
+                .field("workspace", &self.workspace)
+                .finish()
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -2514,7 +2568,7 @@ pub mod types {
 
     /// One credential an MCP install still needs; the card renders a field per entry and sends the
     /// values back with the approval.
-    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct ConnectionTargetEnvField {
         pub default: String,
         pub name: String,
@@ -2522,6 +2576,17 @@ pub mod types {
         pub prompt: Option<String>,
         pub required: bool,
         pub secret: bool,
+    }
+    impl std::fmt::Debug for ConnectionTargetEnvField {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ConnectionTargetEnvField")
+                .field("default", &self.default)
+                .field("name", &self.name)
+                .field("prompt", &self.prompt)
+                .field("required", &self.required)
+                .field("secret", &format_args!("<redacted>"))
+                .finish()
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -2970,7 +3035,7 @@ pub mod types {
 
     /// ``preset`` (catalog id) and/or ``config`` (url/command/args/env/headers/auth/tools); a
     /// ``bearer_token`` is written to the profile's .env, only the header template persists.
-    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct McpServersAddParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub bearer_token: Option<String>,
@@ -2981,6 +3046,17 @@ pub mod types {
         pub preset: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub profile: Option<String>,
+    }
+    impl std::fmt::Debug for McpServersAddParams {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("McpServersAddParams")
+                .field("bearer_token", &format_args!("<redacted>"))
+                .field("config", &self.config)
+                .field("name", &self.name)
+                .field("preset", &self.preset)
+                .field("profile", &self.profile)
+                .finish()
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -3001,7 +3077,7 @@ pub mod types {
         pub removed: bool,
     }
 
-    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct McpServersSetApiKeyParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub env_var: Option<String>,
@@ -3009,6 +3085,16 @@ pub mod types {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub profile: Option<String>,
         pub value: String,
+    }
+    impl std::fmt::Debug for McpServersSetApiKeyParams {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("McpServersSetApiKeyParams")
+                .field("env_var", &self.env_var)
+                .field("name", &self.name)
+                .field("profile", &self.profile)
+                .field("value", &format_args!("<redacted>"))
+                .finish()
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -5803,7 +5889,7 @@ pub mod types {
     }
 
     /// ``secret`` goes straight into the encrypted store; the result carries only the new id.
-    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    #[derive(Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
     pub struct VaultAddParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub kind: Option<VaultKind>,
@@ -5815,6 +5901,17 @@ pub mod types {
         pub profile: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub secret: Option<serde_json::Value>,
+    }
+    impl std::fmt::Debug for VaultAddParams {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("VaultAddParams")
+                .field("kind", &self.kind)
+                .field("label", &self.label)
+                .field("origin", &self.origin)
+                .field("profile", &self.profile)
+                .field("secret", &format_args!("<redacted>"))
+                .finish()
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -5961,7 +6058,7 @@ pub mod types {
     }
 
     /// The master password is consumed by the manager CLI and never stored or logged.
-    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    #[derive(Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
     pub struct VaultUnlockParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<String>,
@@ -5969,6 +6066,15 @@ pub mod types {
         pub password: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub profile: Option<String>,
+    }
+    impl std::fmt::Debug for VaultUnlockParams {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("VaultUnlockParams")
+                .field("name", &self.name)
+                .field("password", &format_args!("<redacted>"))
+                .field("profile", &self.profile)
+                .finish()
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

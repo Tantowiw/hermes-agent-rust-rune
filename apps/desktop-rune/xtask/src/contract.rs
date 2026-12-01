@@ -221,6 +221,14 @@ fn field_ident(prop: &str) -> String {
     }
 }
 
+/// Whether a declared field holds a credential the logs must never print: a password, a vault
+/// secret, a token or an API key (by field name), or the `value` of an API-key or secret call.
+fn is_secret_field(struct_name: &str, prop: &str) -> bool {
+    const NAMES: [&str; 8] =
+        ["password", "passphrase", "secret", "token", "access_token", "refresh_token", "api_key", "bearer_token"];
+    NAMES.contains(&prop) || (prop == "value" && (struct_name.contains("ApiKey") || struct_name.contains("Secret")))
+}
+
 fn doc(item: &Value) -> String {
     let mut lines = Vec::new();
     if let Some(d) = item.get("description").and_then(Value::as_str) {
@@ -440,6 +448,8 @@ impl<'a> Gen<'a> {
         let mut fields = String::new();
         let mut all_optional = true;
         let mut idents = BTreeSet::new();
+        // `(ident, secret)` of each declared field, for a hand-written `Debug` when one is secret.
+        let mut printed: Vec<(String, bool)> = Vec::new();
         for (prop, sub) in props {
             let mut ident = field_ident(prop);
             while !idents.insert(ident.clone()) {
@@ -473,6 +483,7 @@ impl<'a> Gen<'a> {
                 let _ = writeln!(fields, "    #[serde({})]", attrs.join(", "));
             }
             let _ = writeln!(fields, "    pub {ident}: {rust},");
+            printed.push((ident.clone(), is_secret_field(name, prop)));
         }
         // An open model (`additionalProperties: true`, or a schema for the extra values) keeps the
         // keys it does not declare: the authority sends some (`session.info`'s `revision`). So
@@ -485,11 +496,13 @@ impl<'a> Gen<'a> {
             _ if self.open.contains(name) => Some(Ty::Value),
             _ => None,
         };
+        let mut extra_ident = None;
         if let Some(extra) = extra {
             let mut ident = "extra".to_owned();
             while !idents.insert(ident.clone()) {
                 ident.push('_');
             }
+            extra_ident = Some(ident.clone());
             fields.push_str("    /// Keys the schema does not declare (an open model).\n");
             let _ = writeln!(
                 fields,
@@ -499,9 +512,31 @@ impl<'a> Gen<'a> {
         }
         let mut code = doc(schema);
         let derive_default = if all_optional { ", Default" } else { "" };
+        // A struct that carries a password, a vault secret or an API key prints those as
+        // `<redacted>` (logs print `Debug`); every other struct derives it.
+        let secret = printed.iter().any(|(_, s)| *s);
+        let debug = if secret { "" } else { "Debug, " };
         let _ =
-            writeln!(code, "#[derive(Clone, Debug, PartialEq{derive_default}, serde::Serialize, serde::Deserialize)]");
+            writeln!(code, "#[derive(Clone, {debug}PartialEq{derive_default}, serde::Serialize, serde::Deserialize)]");
         let _ = write!(code, "pub struct {name} {{\n{fields}}}\n");
+        if secret {
+            let _ = writeln!(code, "impl std::fmt::Debug for {name} {{");
+            let _ = writeln!(code, "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{");
+            let _ = writeln!(code, "        f.debug_struct({name:?})");
+            for (ident, is_secret) in &printed {
+                let bare = ident.trim_start_matches("r#");
+                if *is_secret {
+                    let _ = writeln!(code, "            .field({bare:?}, &format_args!(\"<redacted>\"))");
+                } else {
+                    let _ = writeln!(code, "            .field({bare:?}, &self.{ident})");
+                }
+            }
+            if let Some(extra) = &extra_ident {
+                // Undeclared keys may be anything: their names only.
+                let _ = writeln!(code, "            .field(\"extra\", &self.{extra}.keys().collect::<Vec<_>>())");
+            }
+            let _ = writeln!(code, "            .finish()\n    }}\n}}");
+        }
         self.items.insert(name.to_owned(), code);
     }
 

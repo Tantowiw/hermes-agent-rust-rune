@@ -122,13 +122,20 @@ fn failure_of(error: RestError) -> RestFailure {
 #[test]
 fn failures_say_what_a_page_acts_on() {
     let status = |status| failure_of(RestError::Status { status, body: String::new() });
-    // The route does not exist here: the feature hides with an explanation.
-    assert!(status(404).is_unserved() && status(405).is_unserved());
+    let detail =
+        |status, text: &str| failure_of(RestError::Status { status, body: format!(r#"{{"detail":"{text}"}}"#) });
+    // The route does not exist here (FastAPI's own answers): the feature hides with an explanation.
+    assert!(detail(404, "Not Found").is_unserved() && detail(405, "Method Not Allowed").is_unserved());
+    // The dashboard's catch-all for an unknown /api path (what a real gateway answered).
+    assert!(detail(404, "No such API endpoint: /api/this-route-does-not-exist").is_unserved());
     assert!(failure_of(RestError::Html { status: 200 }).is_unserved());
+    // A handler's own 404 says its thing is missing, not that the feature is: it must not hide it.
+    assert!(!detail(404, "Session not found").is_unserved() && !detail(404, "Profile 'x' not found").is_unserved());
+    assert!(!status(404).is_unserved(), "a 404 that says nothing is not evidence of a missing route");
     assert!(!status(500).is_unserved() && !status(403).is_unserved());
     // The credentials were refused.
     assert!(status(401).is_refused() && status(403).is_refused());
-    assert!(!status(404).is_refused());
+    assert!(!detail(404, "Not Found").is_refused());
     // A write lost to another writer.
     assert!(status(409).is_conflict() && !status(400).is_conflict());
     // Sign in again.
@@ -167,4 +174,28 @@ fn what_the_server_sent_never_reaches_a_log() {
     }
     // The shape is still there for whoever reads the log.
     assert!(format!("{state:?}").contains("{1 keys}"), "{state:?}");
+}
+
+#[test]
+fn a_page_that_is_done_forgets_its_slot_and_a_late_answer_finds_none() {
+    let mut state = State::default();
+    let tag = ask(&mut state, "reveal", "/api/env/reveal");
+    answer(&mut state, &tag, json!({"value": "sk-live-0123456789"}));
+    assert!(value(&state, "reveal").is_some());
+    step(&mut state, Event::ForgetRest { slot: slot("reveal") });
+    assert!(state.rest.slot(&slot("reveal")).is_none(), "the revealed value left the state");
+
+    // An answer still on its way when the page left must not bring the slot back.
+    let late = ask(&mut state, "reveal", "/api/env/reveal");
+    step(&mut state, Event::ForgetRest { slot: slot("reveal") });
+    answer(&mut state, &late, json!({"value": "sk-live-0123456789"}));
+    assert!(state.rest.slot(&slot("reveal")).is_none());
+}
+
+#[test]
+fn a_query_never_prints_but_the_path_does() {
+    let request = RestRequest::get("/api/env/reveal?key=sk-SECRET-123&profile=work");
+    let printed = format!("{request:?}");
+    assert!(!printed.contains("sk-SECRET") && !printed.contains("profile=work"), "{printed}");
+    assert!(printed.contains("/api/env/reveal"), "{printed}");
 }

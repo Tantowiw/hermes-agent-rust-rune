@@ -332,6 +332,11 @@ impl FakeGateway {
                             std::thread::sleep(Duration::from_secs(5));
                             return;
                         }
+                        "/api/t/late" => {
+                            std::thread::sleep(Duration::from_millis(500));
+                            reply(200, "application/json", r#"{"which":"late"}"#, &[])
+                        }
+                        "/api/t/early" => reply(200, "application/json", r#"{"which":"early"}"#, &[]),
                         "/api/t/html" => reply(200, "text/html", "<!doctype html><html></html>", &[]),
                         "/api/t/moved" => reply(302, "application/json", "", &[("Location", "http://127.0.0.1:1/x")]),
                         "/api/t/200" => reply(200, "application/json", r#"{"ok":true,"n":1}"#, &[]),
@@ -500,6 +505,8 @@ fn a_call_asked_under_another_epoch_or_with_no_connection_is_refused_unsent() {
     let (tag, result) = answered.expect("answered");
     assert_eq!(tag, stale);
     assert_eq!(result.expect_err("refused").kind, Kind::NotConnected);
+    // A request on its way would have reached the server by now.
+    std::thread::sleep(Duration::from_millis(300));
     assert!(gateway.hits("/api/t/200").is_empty(), "it never left this app");
     drop(bridge);
 
@@ -518,4 +525,75 @@ fn a_call_asked_under_another_epoch_or_with_no_connection_is_refused_unsent() {
         "{seen:?}"
     );
     drop(bridge);
+}
+
+#[test]
+fn answers_find_their_own_tag_whatever_order_they_arrive_in() {
+    let root = TempRoot::new("rest-order");
+    let gateway = FakeGateway::start();
+    let bridge = bridge_to(&root, &gateway.origin);
+    // The first ask is the slow one: its answer comes last. Each must land in its own slot.
+    let (slow, fast) = (rest_tag(5, 1, "slow"), rest_tag(5, 2, "fast"));
+    bridge.send([
+        Command::Rest { tag: slow.clone(), request: hermes_gateway::RestRequest::get("/api/t/late") },
+        Command::Rest { tag: fast.clone(), request: hermes_gateway::RestRequest::get("/api/t/early") },
+    ]);
+    let seen = wait_for(&bridge, |e| e.iter().filter(|e| matches!(e, Event::RestAnswered { .. })).count() == 2);
+    let answers: Vec<(String, Value)> = seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::RestAnswered { tag, result: Ok(body) } => Some((tag.slot.name().to_owned(), body.0.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [("fast".to_owned(), json!({"which": "early"})), ("slow".to_owned(), json!({"which": "late"}))],
+        "in the order they arrived, each with its own tag"
+    );
+    drop(bridge);
+}
+
+#[test]
+fn a_request_that_cannot_be_sent_is_answered_at_once_to_its_own_tag() {
+    let root = TempRoot::new("rest-invalid");
+    let gateway = FakeGateway::start();
+    let bridge = bridge_to(&root, &gateway.origin);
+    // A path that leaves the gateway ("//host") is refused before anything is sent; the answer is
+    // already there when the call is registered, and still reaches the model.
+    let f = rest(&bridge, 1, hermes_gateway::RestRequest::get("//elsewhere.example/x")).expect_err("refused");
+    assert_eq!(f.kind, hermes_model::RestFailureKind::InvalidRequest, "{f:?}");
+    drop(bridge);
+}
+
+#[test]
+fn a_connection_dialed_again_under_the_same_epoch_answers_what_it_still_owed() {
+    use hermes_model::RestFailureKind as Kind;
+    let root = TempRoot::new("rest-rebuild");
+    let queue = Arc::new(Queue::new(|| {}));
+    let mut worker = Worker::new(config(&root), queue);
+    let mut c = conn(7);
+    let call = Tag::ListSessions { epoch: 7, generation: 1, page: hermes_model::ListPage::Live };
+    c.tags.insert(CallId(1), call.clone());
+    let slot = rest_tag(7, 3, "config");
+    c.rest.insert(RestId(1), slot.clone());
+    worker.conn = Some(c);
+
+    // The model left it for another epoch: it hears nothing.
+    let mut elsewhere = Worker::new(config(&root), Arc::new(Queue::new(|| {})));
+    elsewhere.conn = Some(conn(7));
+    assert!(elsewhere.disconnect(Some(8)).is_empty());
+
+    // The same epoch dialed again (the user's "try again"): nothing may wait for good.
+    let owed = worker.disconnect(Some(7));
+    assert!(worker.conn.is_none());
+    assert!(
+        owed.iter().any(|e| matches!(e, Event::Answered { tag, result: Err(_) } if *tag == call)),
+        "the call: {owed:?}"
+    );
+    assert!(
+        owed.iter().any(|e| matches!(e, Event::RestAnswered { tag, result: Err(f) }
+            if *tag == slot && f.kind == Kind::NotConnected)),
+        "the slot: {owed:?}"
+    );
 }

@@ -346,7 +346,10 @@ fn rest_through_the_app(
     let missing = rt.state.model.rest.slot(&RestSlot::new("missing")).and_then(|s| s.failure.clone());
     match missing {
         Some(f) if f.is_unserved() => ok("a missing route is 'unserved'", format!("{:?} {:?}", f.kind, f.status)),
-        other => return Err(format!("a missing route should be unserved, got {other:?}")),
+        other => {
+            let words = other.as_ref().map(|f| f.message.clone());
+            return Err(format!("a missing route should be unserved, got {other:?} {words:?}"));
+        }
     }
     Ok(())
 }

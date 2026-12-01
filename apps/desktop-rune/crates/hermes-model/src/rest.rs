@@ -15,6 +15,10 @@
 //! with the failure beside it. Writes (`PUT`, `POST`, `DELETE`) take a slot of their own per
 //! intent, so two saves in a row are not each other's stale answer.
 //!
+//! A page that asked for something secret (`POST /api/env/reveal`) forgets the slot when done
+//! (`Event::ForgetRest`), so the value does not outlive the page; the same bounds the growth of
+//! per-intent write slots.
+//!
 //! The JSON is [`Sensitive`]: `GET /api/env` and `POST /api/env/reveal` answer with credentials,
 //! so `Debug` of the state, the event and the slot print shapes only.
 
@@ -26,7 +30,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// What a page asks for: the name of one piece of data (`config`, `config:work`), so the newest
-/// ask of it is the only one whose answer counts.
+/// ask of it is the only one whose answer counts. A name says which data, never carries a value
+/// (it is printed in logs).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RestSlot(String);
 
@@ -82,19 +87,23 @@ pub struct RestFailure {
     pub status: Option<u16>,
     /// For the user: the server's own message when it sent one.
     pub message: String,
+    /// The answer is FastAPI's own for a route this gateway does not have (`404 Not Found`,
+    /// `405 Method Not Allowed`), not a handler saying that its thing is missing.
+    route_missing: bool,
 }
 
 impl RestFailure {
     pub fn new(kind: RestFailureKind, message: impl Into<String>) -> RestFailure {
-        RestFailure { kind, status: None, message: message.into() }
+        RestFailure { kind, status: None, message: message.into(), route_missing: false }
     }
 
-    /// The gateway does not serve this route (`404`/`405`, or the SPA's HTML page where the
-    /// route should be): the feature hides with an explanation instead of an error
-    /// (`ENGINEERING.md`, plan §2.2.9).
+    /// The gateway does not serve this route (FastAPI's bare `404 Not Found` / `405 Method Not
+    /// Allowed`, the dashboard's "No such API endpoint", or the SPA's HTML page where the route
+    /// should be): the feature hides with an
+    /// explanation instead of an error (`ENGINEERING.md`, plan §2.2.9). A handler's own 404
+    /// ("Session not found") is not this: that thing is missing, the feature is there.
     pub fn is_unserved(&self) -> bool {
-        self.kind == RestFailureKind::NotServed
-            || (self.kind == RestFailureKind::Status && matches!(self.status, Some(404 | 405)))
+        self.kind == RestFailureKind::NotServed || self.route_missing
     }
 
     /// The gateway refused the credentials: `401` (a ticket or bearer it does not take; a route's
@@ -129,8 +138,22 @@ impl From<&RestError> for RestFailure {
             RestError::Transport { failure: HttpFailure::TimedOut, .. } => (RestFailureKind::TimedOut, None),
             RestError::Transport { .. } => (RestFailureKind::Network, None),
         };
-        RestFailure { kind, status, message }
+        // The router's own answers for a route that does not exist, and the dashboard's catch-all
+        // for an unknown `/api/...` path (`web_server_dashboard.py`).
+        let route_missing = match error {
+            RestError::Status { status: 404, body } => {
+                detail_is(body, |d| d == "Not Found" || d.starts_with("No such API endpoint"))
+            }
+            RestError::Status { status: 405, body } => detail_is(body, |d| d == "Method Not Allowed"),
+            _ => false,
+        };
+        RestFailure { kind, status, message, route_missing }
     }
+}
+
+/// Whether the body is `{"detail": <text>}` and the text is what `said` accepts.
+fn detail_is(body: &str, said: impl Fn(&str) -> bool) -> bool {
+    serde_json::from_str::<Value>(body).is_ok_and(|v| v["detail"].as_str().is_some_and(said))
 }
 
 // The message may echo what was sent (a 422 repeats the offending value): only its length is
@@ -213,12 +236,15 @@ pub(crate) fn answered(state: &mut State, tag: &RestTag, outcome: RestOutcome) {
     }
     entry.loading = false;
     match outcome {
-        Ok(value) => {
-            entry.value = Some(value);
-            entry.failure = None;
-        }
+        Ok(value) => entry.value = Some(value),
         Err(failure) => entry.failure = Some(failure),
     }
+}
+
+/// A page is done with `slot`: its value (a revealed credential, say) leaves the state, and an
+/// answer still on its way finds no slot.
+pub(crate) fn forget(state: &mut State, slot: &RestSlot) {
+    state.rest.slots.remove(slot);
 }
 
 #[cfg(test)]

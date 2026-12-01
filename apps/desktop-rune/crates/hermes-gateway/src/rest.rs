@@ -109,12 +109,15 @@ impl RestRequest {
     }
 }
 
-// Bodies may carry secrets (saved API keys): never print them.
+// Bodies may carry secrets (saved API keys), and so may a query (`?key=...`): the path is printed
+// up to the `?`, the query by its length.
 impl fmt::Debug for RestRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (path, query) = self.path.split_once('?').unwrap_or((self.path.as_str(), ""));
         f.debug_struct("RestRequest")
             .field("method", &self.method)
-            .field("path", &self.path)
+            .field("path", &path)
+            .field("query", &Len(query.len()))
             .field("body", &self.body.as_ref().map(|_| "<json>"))
             .field("timeout_ms", &self.timeout_ms)
             .finish()

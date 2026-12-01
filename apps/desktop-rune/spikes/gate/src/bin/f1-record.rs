@@ -159,7 +159,13 @@ impl Run {
             _ => None,
         });
         let record = match result.ok_or("no REST answer")? {
-            Ok(body) => json!({"method": "GET", "path": path, "status": 200, "body": body.0}),
+            Ok(body) => {
+                let mut body = body.0;
+                if path == "/api/status" {
+                    anonymize_status(&mut body);
+                }
+                json!({"method": "GET", "path": path, "status": 200, "body": body})
+            }
             Err(hermes_gateway::RestError::Status { status, body }) => {
                 let body = serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body));
                 json!({"method": "GET", "path": path, "status": status, "body": body})
@@ -553,7 +559,8 @@ async fn scenario_2b(r: &mut Run, home: &std::path::Path) -> R<()> {
     r.call("toolsets.list", json!({"session_id": sid})).await?.ok();
     r.call("tools.list", json!({"session_id": sid})).await?.ok();
     r.call("tools.show", json!({"session_id": sid})).await?.ok();
-    r.call("tools.configure", json!({"session_id": sid, "action": "disable", "names": ["rec-tidak-ada"]})).await?.ok();
+    // Without `session_id`: the legacy handlers do not know the authority's sessions.
+    r.call("tools.configure", json!({"action": "disable", "names": ["rec-tidak-ada"]})).await?.ok();
     r.call("mcp.catalog", json!({})).await?.ok();
     r.call("mcp.servers.list", json!({})).await?.ok();
     r.call("mcp.servers.add", json!({"name": "rec-stdio", "config": {"command": "false", "args": []}})).await?.ok();
@@ -675,12 +682,64 @@ fn write_rest(out: &std::path::Path, root: &std::path::Path, found: &str, rest: 
     Ok(())
 }
 
-/// Replace this run's temporary paths (and the mock's key) so the fixture names nothing local.
+/// Replace this run's temporary paths (and the mock's key and port) so the fixture names nothing
+/// local and a re-recording differs only where the gateway did.
 fn scrub(text: &str, root: &std::path::Path) -> String {
     let root = root.to_string_lossy();
     let json_root = serde_json::to_string(root.as_ref()).unwrap_or_default();
     let json_root = json_root.trim_matches('"');
-    text.replace(&format!("/private{json_root}"), "$ROOT").replace(json_root, "$ROOT").replace("s2-mock-key", "$KEY")
+    let text = text.replace(&format!("/private{json_root}"), "$ROOT").replace(json_root, "$ROOT");
+    ephemeral_ports(&text.replace("s2-mock-key", "$KEY"))
+}
+
+/// `127.0.0.1:<port>` with an ephemeral port (the mock LLM's, chosen per run) as `127.0.0.1:$PORT`.
+fn ephemeral_ports(text: &str) -> String {
+    const HOST: &str = "127.0.0.1:";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(HOST) {
+        let (head, tail) = rest.split_at(at + HOST.len());
+        out.push_str(head);
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        match tail[..digits].parse::<u32>() {
+            Ok(port) if port >= 49152 => out.push_str("$PORT"),
+            _ => out.push_str(&tail[..digits]),
+        }
+        rest = &tail[digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What `/api/status` says about this machine and this run, fixed so the recording carries no fact
+/// of the recording host (disk space, process id, install id, boot and update times).
+fn anonymize_status(body: &mut Value) {
+    let Some(status) = body.as_object_mut() else { return };
+    let epoch = json!("1970-01-01T00:00:00+00:00");
+    if status.contains_key("gateway_updated_at") {
+        status.insert("gateway_updated_at".into(), epoch.clone());
+    }
+    if status.contains_key("gateway_pid") {
+        status.insert("gateway_pid".into(), json!(0));
+    }
+    if status.contains_key("install_id") {
+        status.insert("install_id".into(), json!("$INSTALL_ID"));
+    }
+    if let Some(disk) = status.get_mut("disk").and_then(Value::as_object_mut) {
+        for key in ["total_mb", "free_mb"] {
+            if disk.contains_key(key) {
+                disk.insert(key.into(), json!(0));
+            }
+        }
+        if disk.contains_key("used_percent") {
+            disk.insert("used_percent".into(), json!(0.0));
+        }
+    }
+    if let Some(memory) = status.get_mut("memory").and_then(Value::as_object_mut)
+        && memory.contains_key("boot_id")
+    {
+        memory.insert("boot_id".into(), epoch);
+    }
 }
 
 fn write(out: &std::path::Path, root: &std::path::Path, found: &str, frames: Vec<(&'static str, String)>) -> R<String> {

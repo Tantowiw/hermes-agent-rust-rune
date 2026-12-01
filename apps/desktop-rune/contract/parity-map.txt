@@ -1,5 +1,6 @@
 # The decisions behind PARITY.md (`cargo xtask parity-ledger`): one `<kind> <key> | <status> | <note>` per area
-# the scan finds. Kinds: app (apps/desktop/src/app), plugin (plugins/*), method (gateway method family),
+# the scan finds. Kinds: app (apps/desktop/src/app), plugin (apps/desktop/src/plugins), server-plugin (plugins/*), method (gateway method
+# family, legacy and canonical), event (notification family),
 # request (server request), rest (hermes_cli/web_routers). Status: `done <fase>`, `phase <fase> [P<n>]`
 # (a target phase; for 2b the prompt of FASE2B-PROMPTS.md), `out` (out of scope: Webapp stays the way),
 # `unscheduled`, or `server` (exists only on the server). A new area upstream has no line here: the
@@ -18,8 +19,8 @@ app capabilities/toolsets | phase 2b P6 | Toolsets and tools.
 app capabilities/ui | phase 2b P3 | Shared UI of the capabilities pages: the form kit.
 app chat/browser | phase 6 | Browser pop-out and preview handoff.
 app chat/built | unscheduled | Built-in tour.
-app chat/chat | done 2a | Chat surface state.
-app chat/close | done 2a | Closing a session tab (Command::Unwatch: Prompt 8).
+app chat/chat | done 2a | Chat surface state; the drop overlay (chat-drop-overlay.tsx) arrives with the attachments of Prompt 9.
+app chat/close | phase 2b P8 | Closing a session tab: Command::Unwatch does not exist yet.
 app chat/composer | phase 2b P9 | Composer: 2a base done; the rest (file dialog, large paste, history, queue edit) is Prompt 9.
 app chat/history | phase 2b P9 | Input history window.
 app chat/hooks | done 2a | Chat hooks (transcript, runtime).
@@ -53,7 +54,7 @@ app contrib | out | Plugin contribution surfaces (D2); host panes arrive with th
 app cron | phase 3 | Cron / routines.
 app floating-hud | out | HUD overlay (§8).
 app gateway | phase 2b P3 | Gateway/connection UI.
-app hooks | done 2a | Shared hooks.
+app hooks | phase 2b P4 | use-config-record (P4); use-on-profile-switch and use-profile-switch-latch (P5); use-keybinds (P12).
 app hud | out | HUD overlay (§8).
 app index | done 2a | App root.
 app layout-constants | done 2a | Layout constants.
@@ -126,13 +127,12 @@ app settings/screenshot | unscheduled | Screenshot settings.
 app settings/searchable | phase 2b P4 | Searchable settings index.
 app settings/sessions | phase 2b P11 | Sessions settings.
 app settings/settings | phase 2b P4 | Settings common.
-app settings/shared | phase 2b P4 | Shared settings pieces.
+app settings/shared | unscheduled | shared-metrics-settings.tsx: the telemetry consent page (REST shared_metrics).
 app settings/ssh | phase 2b P3 | SSH host settings.
 app settings/stale | phase 2b P4 | Stale settings notices.
 app settings/subpage | phase 2b P4 | Settings subpages.
 app settings/subpages | phase 2b P4 | Settings subpages.
 app settings/terminal | phase 5 | Terminal settings.
-app settings/test | phase 2b P4 | Test helpers.
 app settings/toolset | phase 2b P6 | Toolset settings.
 app settings/types | phase 2b P4 | Settings types.
 app settings/uninstall | unscheduled | Uninstall.
@@ -142,12 +142,12 @@ app settings/vault | phase 2b P6 | Vault.
 app settings/voice | phase 6 | Voice settings.
 app settings/web | unscheduled | Web search settings.
 app settings/webapp | done 2a | Webapp access: the 'Open Settings' fallback.
-app shell/approval | done 2a | Approval mode menu.
-app shell/butterbar | done 2a | Butterbar notices.
+app shell/approval | unscheduled | Approval-mode menu: no approval mode in the Rune client.
+app shell/butterbar | unscheduled | Butterbar notices: not built (connection status has its own panel).
 app shell/context | phase 2b P10 | Context usage panel.
 app shell/gateway | done 2a | Gateway menu panel: the connection picker.
 app shell/group | out | Group chat setter (legacy engine, §8).
-app shell/hooks | done 2a | Shell hooks.
+app shell/hooks | phase 2b P8 | use-change-workspace, use-compact-conversation, use-context-breakdown (Prompt 8); use-statusbar-items (Prompt 10).
 app shell/local | phase 2b P7 | Local setup menu row (offer to install).
 app shell/model | phase 2b P5 | Model menu: catalog, edit, reasoning.
 app shell/prompt | phase 2b P10 | Prompt-cache status bar.
@@ -161,41 +161,80 @@ app shell/use | phase 2b P5 | Model menu controller.
 app shell/wslg | phase 7 | WSLg window controls.
 app starmap | unscheduled | Starmap.
 app types | done 2a | Shared types.
-app update-error-report | done 2a | Update error report.
+app update-error-report | out | Sends diagnostics to Nous after a failed update: no Nous feed here (D9).
 app updates-overlay | done 2a | Updates overlay: the manual check.
 app wake-indicator | out | Wake indicator (§8).
 app webhooks | unscheduled | Webhooks.
-plugin browser | server | Browser tools: server.
-plugin computer_use | server | Computer-use tools: server.
-plugin config_backends | server | Config storage backends: server.
-plugin context_engine | server | Context engines: server.
-plugin cron_providers | server | Cron providers: server (client: phase 3).
-plugin dashboard_auth | server | Dashboard auth: server; the client uses tickets and OAuth (Fase 1).
-plugin delegation | server | Delegation: server.
-plugin disk-cleanup | server | Disk cleanup: server.
-plugin hermes-achievements | unscheduled | Achievements.
-plugin image_gen | server | Image generation: server.
-plugin kanban | unscheduled | Kanban dispatcher (cron/AGENTS.md).
-plugin memory | server | Memory plugins: server.
-plugin model-providers | server | Model providers: server; the client reads model.options (Prompt 5).
-plugin platforms | out | Messaging platform adapters: server; their setup is via Webapp.
-plugin security-guidance | server | Security guidance: server.
-plugin video_gen | server | Video generation: server.
-plugin web | server | Web tools: server.
+plugin hello-runtime | out | Sample runtime plugin (D2: JS plugins are not supported).
+plugin hermes-bots/avatar | phase 4 | Bot avatars (Fase 4–5).
+plugin hermes-bots/bot | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/canonical | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/chat | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/create | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/cron | phase 3 | Routines.
+plugin hermes-bots/cross | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/data | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/dialog | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/edit | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/gateway | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/group | phase 5 | Group chat (canonical engine).
+plugin hermes-bots/hidden | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/hygiene | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/i18n | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/labels | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/mcp | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/model | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/pet | phase 8 | Pets.
+plugin hermes-bots/plugin | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/profile | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/recent | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/relay | phase 5 | Bot relay.
+plugin hermes-bots/roster | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/route | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/routing | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/row | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/rpc | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/screen | phase 4 | Bot Screen.
+plugin hermes-bots/session | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/shared | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/soul | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/teammate | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/types | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin hermes-bots/user | phase 3 | Bot Mode core (roster, bot chat, routing).
+plugin kanban | unscheduled | Kanban board plugin (cron/AGENTS.md dispatcher is server side).
+plugin radio | unscheduled | Radio plugin.
+server-plugin browser | server | Browser tools: server.
+server-plugin computer_use | server | Computer-use tools: server.
+server-plugin config_backends | server | Config storage backends: server.
+server-plugin context_engine | server | Context engines: server.
+server-plugin cron_providers | server | Cron providers: server (client: phase 3).
+server-plugin dashboard_auth | server | Dashboard auth: server; the client uses tickets and OAuth (Fase 1).
+server-plugin delegation | server | Delegation: server.
+server-plugin disk-cleanup | server | Disk cleanup: server.
+server-plugin hermes-achievements | unscheduled | Achievements.
+server-plugin image_gen | server | Image generation: server.
+server-plugin kanban | unscheduled | Kanban dispatcher (cron/AGENTS.md).
+server-plugin memory | server | Memory plugins: server.
+server-plugin model-providers | server | Model providers: server; the client reads model.options (Prompt 5).
+server-plugin platforms | out | Messaging platform adapters: server; their setup is via Webapp.
+server-plugin security-guidance | server | Security guidance: server.
+server-plugin video_gen | server | Video generation: server.
+server-plugin web | server | Web tools: server.
+method a2a | unscheduled | Agent-to-agent forwarding.
 method agents | unscheduled | 
-method approval | done 2a | 
+method approval | done 2a | approval.respond is used; approval.pending/received are not.
 method billing | out | Billing: via Webapp.
 method bot_delivery | phase 3 | Bot Mode.
 method bot_relay | phase 3 | Bot Mode.
 method browser | unscheduled | 
 method clarify | done 2a | 
 method cli | unscheduled | 
-method client | done 1 | 
+method client | done 1 | client.capabilities is sent; client.activity is not.
 method clipboard | unscheduled | 
 method command | phase 2b P9 | Slash commands.
 method commands | phase 2b P9 | commands.catalog.
 method complete | done 2a | Completion (cache: Prompt 9).
-method config | done 1 | Config RPC; the forms are Prompt 4.
+method config | phase 2b P4 | config.get/set since Fase 1 (busy mode); the schema forms are Prompt 4.
 method connection | phase 2b P3 | 
 method connectors | out | Connectors: via Webapp.
 method cron | phase 3 | 
@@ -208,9 +247,10 @@ method gateway | done 1 |
 method groups | out | Group chat engine (legacy, §8).
 method handoff | phase 8 | 
 method i18n | phase 2b P2 | 
-method image | done 2a | image.attach_bytes.
+method image | done 2a | Only image.attach_bytes is used; the other four are legacy paths the authority does not serve.
 method input | unscheduled | 
 method insights | phase 2b P10 | 
+method kanban | unscheduled | Canonical kanban operations.
 method learning | unscheduled | 
 method llm | unscheduled | 
 method machine | unscheduled | 
@@ -228,10 +268,11 @@ method process | unscheduled |
 method profiles | phase 2b P5 | profiles.list since Fase 1.
 method project | phase 2b P11 | 
 method projects | phase 2b P11 | 
-method prompt | done 2a | 
+method prompt | phase 2b P9 | prompt.submit/receipt/cancel/resolve_unknown since 2a; prompt.replace_queued is Prompt 9; btw/background are not scheduled.
 method reload | phase 2b P6 | Reload skills/MCP.
 method request | done 1 | request.cancel.
 method rollback | unscheduled | Filesystem checkpoints.
+method runtime | done 1 | runtime.describe (capability negotiation) since Fase 1.
 method session | phase 2b P8 | list/create/resume/mutate/steer/interrupt since 2a; branch, rewind, compress, workspace are Prompt 8.
 method setup | phase 2b P7 | 
 method shared_metrics | unscheduled | 
@@ -250,21 +291,66 @@ method vault | phase 2b P6 |
 method verification | unscheduled | 
 method voice | phase 6 | 
 method wake | out | Wake indicator (§8).
-request approval | done 2a | Folder/site approvals: Prompt 9.
-request clarify | done 2a | 
+method worker | unscheduled | Worker pool control.
+event agent | done 2a | agent.print (typed); agent.step/terminal output: only print is shown.
+event approval | done 2a | approval.cancelled/settled settle the card.
+event background | unscheduled | Background task completion.
+event billing | out | Billing: via Webapp.
+event bot_relay | phase 5 | Relay outbox.
+event browser | phase 6 | Browser progress.
+event btw | unscheduled | /btw replies.
+event connection | phase 2b P3 | connection.request/update.
+event cron | phase 3 | cron.changed.
+event display | unscheduled | Display lease/install events.
+event error | done 2a | 
+event free_tier | out | Free tier: via Webapp.
+event gateway | done 1 | gateway.ready.
+event groups | phase 5 | groups.changed.
+event message | done 2a | Streaming message events; reactions are not shown.
+event moa | unscheduled | Mixture-of-agents progress.
+event notice | done 2a | 
+event notification | unscheduled | Desktop notifications.
+event onboarding | phase 2b P7 | onboarding.ended.
+event pairing | unscheduled | Pairing.
+event pane | phase 2b P12 | pane.reveal.
+event pet | phase 8 | Pet events.
+event platforms | out | Messaging platforms: via Webapp.
+event plugin | out | Plugin cards (D2).
+event preview | phase 6 | Preview events.
+event projects | phase 2b P11 | projects.changed.
+event reaction | unscheduled | Reactions.
+event reasoning | done 2a | reasoning.delta/available.
+event request | done 1 | request.cancel.
+event review | phase 6 | review.summary (git review).
+event session | done 2a | session.info/title/usage typed; resume_progress, control.update, reclaimed: not shown.
+event sessions | done 2a | sessions.changed refreshes the list.
+event setup | phase 2b P7 | setup.ready.
+event skills | phase 2b P6 | skills.changed.
+event skin | phase 2b P4 | skin.changed (appearance).
+event status | done 2a | status.update.
+event subagent | phase 2b P10 | subagent.* events.
+event terminal | phase 5 | Terminal close.
+event thinking | done 2a | thinking.delta.
+event tip | unscheduled | Tips.
+event todo | done 2a | todo.updated (read-only; the fuller list is Prompt 10).
+event tool | done 2a | tool.start/progress/complete.
+event voice | phase 6 | Voice events.
+event wake | out | Wake indicator (§8).
+request approval | out | Arrives as the canonical approval.request event (2a); the server-request form is refused: DESKTOP_SERVER_REQUESTS has no handler for it.
+request clarify | out | Arrives as the canonical clarify.request event (2a); the server-request form is refused (no handler).
 request display.install.sudo | done 2a | 
 request preview.act | unscheduled | 
 request preview.read | unscheduled | 
 request secret | done 2a | 
-request setup_beat | unscheduled | 
+request setup_beat | phase 2b P7 | Setup beat card (300 s).
 request sudo | done 2a | 
 request terminal.read | unscheduled | 
 request theme.apply | unscheduled | 
 request theme.pick | unscheduled | 
 request tour | unscheduled | 
-request vault.code | unscheduled | 
-request vault.save_login | unscheduled | 
-request vault.unlock_prompt | unscheduled | 
+request vault.code | phase 2b P6 | Vault code card (180 s).
+request vault.save_login | phase 2b P6 | Vault save-login card (180 s).
+request vault.unlock_prompt | phase 2b P6 | Vault unlock card (120 s).
 request window.read | unscheduled | 
 rest actions | unscheduled | Dashboard actions.
 rest analytics | unscheduled | Analytics.
@@ -296,7 +382,7 @@ rest profiles | phase 2b P5 | Profiles.
 rest sessions | phase 2b P11 | Stored-session REST (sidebar backfill, search).
 rest shared_metrics | unscheduled | Shared metrics.
 rest skills | phase 2b P6 | Skills.
-rest status | done 2b P1 | GET /api/status through the model and the bridge (Prompt 1).
+rest status | phase 2b P4 | GET /api/status is read through the model (f2-bridge); no page consumes REST yet.
 rest status_public | out | Public status.
 rest tools | phase 2b P6 | Tools.
 rest transfer | out | Backup/transfer: via Webapp.

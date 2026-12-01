@@ -8,21 +8,21 @@
 //! lists parse row by row (`hermes_wire::rows`), so one malformed row is set aside instead of
 //! failing the list. What it pins so a change is noticed: the methods the recorder deliberately
 //! never calls ([`NOT_RECORDED`]: they need a password, a credential or a flow that opens a
-//! browser, which the prompts that build their cards record), the one that only answered with an
-//! error ([`ERROR_ONLY`]), and the legacy names the session authority does not serve
+//! browser, which the prompts that build their cards record), and the legacy names the session authority does not serve
 //! ([`UNSERVED`]: branch, compress and workspace are `session.mutate` operations there).
 //!
-//! The events and server requests of these prompts (`subagent.*`, `projects.changed`,
-//! `skills.changed`, `onboarding.ended`, `setup.ready`, `setup_beat`, `vault.*`) are typed from the
-//! catalog but no recorded flow produces them (a delegation, a second client, an install): their
-//! live path is what the prompts that render them must prove.
+//! The events and server requests of these prompts are typed from the catalog. Two events the
+//! recorded flows produce (`projects.changed`, `skills.changed`) are parsed here; the others
+//! (`subagent.*`, `onboarding.ended`, `setup.ready`) and the server requests (`setup_beat`,
+//! `vault.*`) need a delegation, an onboarding run or a vault card, so their live path is what the
+//! prompts that render them must prove ([`NOT_RECORDED_EVENTS`], [`NOT_RECORDED_REQUESTS`]).
 //!
 //! Schema policy for what these parse into (decided here, stated in `hermes_wire`'s docs): required
 //! means required, so a typed parse of a result missing a required key fails as the schema says;
 //! the call's answer stays raw JSON until then, so a page can show "unexpected answer" with the
 //! gateway's own text instead of nothing; a collection is read row by row.
 
-use hermes_wire::{Method, canonical, legacy};
+use hermes_wire::{EventFrame, EventKind, Method, canonical, events, legacy};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,7 +30,7 @@ const RECORDED: &str = include_str!("fixtures/recorded-2b.json");
 const RECORDED_REST: &str = include_str!("fixtures/recorded-rest.json");
 
 /// Allowlisted methods the recorder never calls, and why.
-const NOT_RECORDED: [(&str, &str); 14] = [
+const NOT_RECORDED: [(&str, &str); 13] = [
     ("onboarding.start", "starts an onboarding turn (a session with the model): Prompt 7"),
     ("onboarding.skip", "needs an onboarding session: Prompt 7"),
     ("onboarding.set_run", "writes the onboarding run state: Prompt 7"),
@@ -44,11 +44,25 @@ const NOT_RECORDED: [(&str, &str); 14] = [
     ("mcp.servers.oauth.poll", "the same flow: Prompt 6"),
     ("mcp.servers.oauth.callback", "the same flow: Prompt 6"),
     ("mcp.servers.oauth.cancel", "the same flow: Prompt 6"),
-    ("tools.configure", "answered `session not found` for a session of the authority (see ERROR_ONLY)"),
 ];
 
-/// Allowlisted methods whose only recorded answer is an error (the call is still typed).
-const ERROR_ONLY: [&str; 1] = ["tools.configure"];
+/// Typed events of these prompts that the recording does hold, and must parse.
+const RECORDED_EVENTS: [&str; 2] = ["projects.changed", "skills.changed"];
+
+/// Typed events no recorded flow produces (and what would).
+const NOT_RECORDED_EVENTS: [&str; 8] = [
+    "subagent.start",
+    "subagent.progress",
+    "subagent.thinking",
+    "subagent.tool",
+    "subagent.complete",
+    "subagent.spawn_requested",
+    "onboarding.ended",
+    "setup.ready",
+];
+
+/// Typed server requests no recorded flow produces: a card of the prompt that renders each.
+const NOT_RECORDED_REQUESTS: [&str; 4] = ["setup_beat", "vault.unlock_prompt", "vault.save_login", "vault.code"];
 
 /// Legacy names the session authority answers `-32601` (they are `session.mutate` operations).
 const UNSERVED: [&str; 5] =
@@ -95,7 +109,20 @@ fn lost_keys(original: &Value, typed: &Value, path: &str, lost: &mut Vec<String>
                 lost_keys(v, w, &format!("{path}[]"), lost);
             }
         }
+        // The shape of a value survives too: an object read as null, a number as a string.
+        (a, b) if kind(a) != kind(b) => lost.push(format!("{path}: {} became {}", kind(a), kind(b))),
         _ => {}
+    }
+}
+
+fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 
@@ -234,7 +261,7 @@ fn every_recorded_request_and_answer_parses_with_the_generated_types() {
     let checks = methods();
     let mut sent: BTreeMap<String, (String, Value)> = BTreeMap::new();
     let (mut answered, mut failed, mut unserved) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let mut problems = Vec::new();
+    let (mut problems, mut events_seen) = (Vec::new(), BTreeSet::new());
     for (dir, frame) in frames() {
         match (dir.as_str(), frame.get("method").and_then(Value::as_str)) {
             ("out", Some(name)) => {
@@ -247,7 +274,22 @@ fn every_recorded_request_and_answer_parses_with_the_generated_types() {
                 problems.extend(check(frame.get("params"), None));
                 sent.insert(id, (name.to_owned(), frame.get("params").cloned().unwrap_or(Value::Null)));
             }
-            ("in", Some("event")) => {}
+            ("in", Some("event")) => {
+                let envelope: EventFrame = serde_json::from_value(frame["params"].clone()).expect("an envelope");
+                let mut lost = Vec::new();
+                lost_keys(&frame["params"], &serde_json::to_value(&envelope).expect("serializes"), "", &mut lost);
+                assert!(lost.is_empty(), "{} envelope lost {lost:?}", envelope.kind);
+                for (name, check) in typed_events() {
+                    match check(&envelope) {
+                        Some(Ok(lost)) => {
+                            assert!(lost.is_empty(), "{name} dropped {lost:?}");
+                            events_seen.insert(name);
+                        }
+                        Some(Err(e)) => problems.push(e),
+                        None => {}
+                    }
+                }
+            }
             ("in", Some(other)) => panic!("a server request this recording has none of: {other}"),
             ("in", None) => {
                 let (name, params) = sent.get(&frame["id"].to_string()).cloned().expect("a response to a request");
@@ -276,16 +318,17 @@ fn every_recorded_request_and_answer_parses_with_the_generated_types() {
     // Every 2b method is accounted for: answered with a result, only ever an error, or named in
     // NOT_RECORDED with the reason: a new allowlist entry without a recording fails here.
     let not_recorded: BTreeSet<&str> = NOT_RECORDED.iter().map(|(m, _)| *m).collect();
-    let error_only: BTreeSet<&str> = ERROR_ONLY.into();
     for m in methods_2b() {
         let result = answered.contains(m);
         let named = not_recorded.contains(m);
         assert!(result || named, "{m} has no recording and no reason in NOT_RECORDED");
         assert!(!(result && named), "{m} is recorded now: drop it from NOT_RECORDED");
     }
-    for m in &error_only {
-        assert!(failed.contains(*m) && !answered.contains(*m), "{m} is no longer error-only");
+    // Only an error was ever answered to a request the recorder meant to succeed: none.
+    for m in &failed {
+        assert!(answered.contains(m.as_str()), "{m} was only ever answered with an error");
     }
+    assert_eq!(events_seen, RECORDED_EVENTS.iter().copied().collect(), "the 2b events the recording holds");
     let recorded_2b = methods_2b().into_iter().filter(|m| answered.contains(*m)).count();
     assert_eq!(
         recorded_2b + not_recorded.len(),
@@ -296,6 +339,74 @@ fn every_recorded_request_and_answer_parses_with_the_generated_types() {
     for m in EARLIER {
         assert!(answered.contains(m) || m == "gateway.ping" && frames().iter().any(|(_, f)| f["method"] == m), "{m}");
     }
+}
+
+type EventCheck = fn(&EventFrame) -> Option<Result<Vec<String>, String>>;
+
+fn ev<E: EventKind>() -> (&'static str, EventCheck) {
+    (E::TYPE, |frame| {
+        frame.payload_as::<E>().map(|parsed| {
+            let typed = parsed.map_err(|e| format!("{}: {e}", E::TYPE))?;
+            let payload = if frame.payload.is_null() { serde_json::json!({}) } else { frame.payload.clone() };
+            let mut lost = Vec::new();
+            lost_keys(&payload, &serde_json::to_value(&typed).map_err(|e| e.to_string())?, "", &mut lost);
+            Ok(lost)
+        })
+    })
+}
+
+/// The events of these prompts.
+fn typed_events() -> Vec<(&'static str, EventCheck)> {
+    vec![
+        ev::<events::SubagentStart>(),
+        ev::<events::SubagentProgress>(),
+        ev::<events::SubagentThinking>(),
+        ev::<events::SubagentTool>(),
+        ev::<events::SubagentComplete>(),
+        ev::<events::SubagentSpawnRequested>(),
+        ev::<events::ProjectsChanged>(),
+        ev::<events::SkillsChanged>(),
+        ev::<events::OnboardingEnded>(),
+        ev::<events::SetupReady>(),
+    ]
+}
+
+const ALLOWLIST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../contract/allowlist.txt"));
+
+/// What the allowlist holds from the Fase 2b section on: `(kind, name)`.
+fn allowlisted_2b() -> Vec<(String, String)> {
+    let section = ALLOWLIST.split("# Fase 2b").nth(1).expect("the allowlist has a Fase 2b section");
+    section
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_once(' '))
+        .map(|(kind, name)| (kind.to_owned(), name.trim().to_owned()))
+        .collect()
+}
+
+#[test]
+fn every_name_the_allowlist_types_for_2b_is_recorded_or_says_why_not() {
+    let listed = allowlisted_2b();
+    let of =
+        |kind: &str| -> BTreeSet<&str> { listed.iter().filter(|(k, _)| k == kind).map(|(_, n)| n.as_str()).collect() };
+    // Methods: the table the test checks them with is exactly the allowlist's.
+    let typed: BTreeSet<&str> = of("legacy").union(&of("canonical")).copied().collect();
+    assert_eq!(methods_2b(), typed, "a method typed for 2b has no entry in `methods()` (or the reverse)");
+    // Events: parsed from the recording, or named as not recorded.
+    let events: BTreeSet<&str> = of("event");
+    let recorded: BTreeSet<&str> = RECORDED_EVENTS.into();
+    let named: BTreeSet<&str> = NOT_RECORDED_EVENTS.into();
+    assert!(recorded.is_disjoint(&named));
+    assert_eq!(
+        recorded.union(&named).copied().collect::<BTreeSet<_>>(),
+        events,
+        "an event typed for 2b is unaccounted for"
+    );
+    let checked: BTreeSet<&str> = typed_events().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(checked, events, "typed_events() lists the allowlist's 2b events");
+    // Server requests.
+    assert_eq!(of("server-request"), NOT_RECORDED_REQUESTS.into_iter().collect::<BTreeSet<_>>());
 }
 
 /// A result of `method` the recording has, with at least one row at `pointer`.
@@ -403,7 +514,18 @@ fn the_http_answers_the_settings_pages_read_are_recorded_and_say_what_they_are()
         assert!(types.contains(needed), "the schema has no {needed} field: {types:?}");
     }
     assert!(body("/api/config").as_object().is_some_and(|c| c.contains_key("model")));
-    // No secret in the recording: the env listing carries redacted values only.
+    // No secret in the recording: nothing in any answer looks like a key or a bearer token, and the
+    // env listing carries redacted values only.
+    let all = RECORDED_REST.to_owned() + RECORDED;
+    // A credential is a known prefix followed by a token's worth of characters (the env
+    // descriptions mention the prefixes: "Slack bot tokens start with xoxb-").
+    for prefix in ["sk-", "ghp_", "xoxb-", "AKIA", "-----BEGIN", "Bearer "] {
+        for (at, _) in all.match_indices(prefix) {
+            let after = &all[at + prefix.len()..];
+            let token = after.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).count();
+            assert!(token < 16, "the recording holds something that looks like a credential: {prefix}{:.20}", after);
+        }
+    }
     for (name, var) in body("/api/env").as_object().expect("env") {
         if let Some(shown) = var["redacted_value"].as_str() {
             assert!(shown.starts_with("«redacted:"), "{name} shows a value: {shown}");
