@@ -335,6 +335,40 @@ const SAID: &[scenes::Scene] = &[
         app.model.open.get_mut(scenes::SESSION).expect("open").prompts.clear();
         scenes::frame(app, "approval.request", "a1", p);
     }),
+    ("conn-test-result-vps", |app| {
+        // The bridge's sentence of a failed test, inside the page's.
+        scenes::settings_connections(app);
+        app.drain_outbox();
+        app.dispatch(Event::TestConnection { id: "vps".into() });
+        let generation = app
+            .outbox()
+            .iter()
+            .find_map(|c| match c {
+                Command::TestConnection { generation, .. } => Some(*generation),
+                _ => None,
+            })
+            .expect("asked");
+        let result = Err(said(hermes_text::msg!("conn.test.ssh_timed_out", seconds = 45u64)));
+        app.dispatch(Event::ConnectionTested { generation, id: "vps".into(), result });
+    }),
+    ("conn-form-error", |app| {
+        // The store's refusal, said by the bridge, inside the form's sentence.
+        scenes::settings_new_ssh(app);
+        app.dispatch(Event::ConnectionField { field: "label".into(), value: "Box".into() });
+        app.dispatch(Event::ConnectionField { field: "host".into(), value: "box.example".into() });
+        app.drain_outbox();
+        app.save_connection_editor();
+        let generation = app
+            .outbox()
+            .iter()
+            .find_map(|c| match c {
+                Command::SaveConnection { generation, .. } => Some(*generation),
+                _ => None,
+            })
+            .expect("asked");
+        let result = Err(said(hermes_text::msg!("conn.store_refused", error = "busy")));
+        app.dispatch(Event::ConnectionStoreAnswered { generation, result });
+    }),
     ("connection-status", |app| app.failed_to_start(hermes_text::msg!("startup.no_home").into())),
     ("connections", |app| {
         scenes::connected(app, 4, false);

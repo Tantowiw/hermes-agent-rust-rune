@@ -439,8 +439,8 @@ impl Rig {
 fn save(stores: &Stores, label: &str, url: &str, auth: Value) -> String {
     let mut payload = json!({"kind": "remote", "label": label, "url": url, "headers": {HEADER.0: HEADER.1}});
     payload.as_object_mut().expect("object").extend(auth.as_object().expect("object").clone());
-    let (entry, _) = stores.save_connection(payload.as_object().expect("object")).expect("saved");
-    entry["id"].as_str().expect("id").to_owned()
+    let saved = stores.save_connection(payload.as_object().expect("object")).expect("saved");
+    saved.entry["id"].as_str().expect("id").to_owned()
 }
 
 fn oauth_entry(stores: &Stores, mock: &Mock) -> String {

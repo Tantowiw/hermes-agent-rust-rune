@@ -34,11 +34,12 @@ fn a_profile_home_names_the_root_and_the_first_save_lands_owner_only() {
         json!([{"id": "local", "kind": "local", "label": "This device"}])
     );
 
-    let (public, reg) = stores
+    let saved = stores
         .save_connection(&obj(
             json!({"kind": "remote", "label": "Homelab", "url": "10.0.0.5:9119/", "token": " tok-1234567890 "}),
         ))
         .expect("saved");
+    let (public, reg) = (saved.entry, saved.registry);
     assert_eq!(public["tokenPreview"], "...567890");
     assert!(public.get("token").is_none());
     let doc = on_disk(&stores, REGISTRY_NAME);

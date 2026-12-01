@@ -17,9 +17,13 @@
 //!   [`Event::RestAnswered`] with the [`RestTag`] it was asked with. A request asked under another
 //!   epoch than the connection's is refused unsent: a write meant for the gateway the user left
 //!   must not reach the one they are on.
-//! - The registry is read at start and again whenever its file changes
-//!   ([`Event::ConnectionsLoaded`]: the connections, and the one the user's launch mode opens). A
-//!   connection the user picked is saved as `lastUsed` once it connects, as Electron does.
+//! - The registry is read at start and again whenever its file or the sign-in store changes
+//!   ([`Event::ConnectionsLoaded`]: the connections, and the one the user's launch mode opens;
+//!   [`Event::ConnectionRegistryLoaded`]: what Settings shows). A connection the user picked is
+//!   saved as `lastUsed` once it connects, as Electron does.
+//! - A store write from Settings answers with the registry it wrote first, then the answer, so
+//!   the list never lags behind "saved"; an edit that changes how a connection is dialed also
+//!   says so ([`Event::ConnectionDialChanged`]), for the model to dial it again if it is in use.
 //! - "Try again" ([`Command::Reconnect`]) rebuilds a connection that could not be built, gave up
 //!   or needs a sign-in, from what the store holds now; a command with no connection is answered
 //!   (a call fails, an input is not sent), so the model never waits on it.
@@ -36,7 +40,8 @@ use hermes_gateway::{
 use hermes_model::{Command, Connection, Event, Failure, RestFailure, RestFailureKind, RestTag, Tag, Text};
 use hermes_platform::Input;
 use hermes_proto::{RpcError, Timeout};
-use hermes_store::registry;
+use hermes_store::StoreError;
+use hermes_store::{connection as store_connection, registry};
 use hermes_text::msg;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -124,7 +129,10 @@ impl Bridge {
         let thread = std::thread::Builder::new().name("hermes-bridge".into()).spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
             match runtime {
-                Ok(rt) => rt.block_on(Worker::new(config, queue).run(rx)),
+                Ok(rt) => {
+                    let (settled, settled_rx) = mpsc::unbounded_channel();
+                    rt.block_on(Worker::new(config, queue, settled).run(rx, settled_rx))
+                }
                 Err(e) => {
                     let reason = format!("the network runtime did not start: {e}");
                     queue.push_all([Event::Gateway {
@@ -276,24 +284,84 @@ struct Wanted {
 /// this app also sees Electron's and the Webapp's).
 const REGISTRY_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The modification times of the registry and of the sign-in store: what the saved connections
+/// as the model knows them were read from.
+type Stamp = (Option<std::time::SystemTime>, Option<std::time::SystemTime>);
+
+fn stamp_of(stores: &Stores) -> Stamp {
+    let modified = |path: PathBuf| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    (modified(stores.registry_path()), modified(stores.tokens_path()))
+}
+
+/// The saved connections as the model hears of them: the picker's list with the connection the
+/// launch mode opens, and the registry Settings shows. A sign-in store that cannot be read shows
+/// no entry signed in.
+fn registry_events(stores: &Stores, reg: &Value) -> [Event; 2] {
+    let (connections, launch) = connections_of(reg);
+    let signed_in = stores.signed_in(reg).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "the sign-ins could not be read");
+        Vec::new()
+    });
+    [
+        Event::ConnectionsLoaded { connections, last_used: launch },
+        Event::ConnectionRegistryLoaded { registry: sanitized_registry(reg, &signed_in) },
+    ]
+}
+
+/// What a store task found, for the worker to hand on in order: `stamp` is what the events were
+/// read from (`None`: they carry no registry).
+struct Settled {
+    events: Vec<Event>,
+    stamp: Option<Stamp>,
+}
+
+impl Settled {
+    /// `answer` after the registry as it is now.
+    fn with_registry(stores: &Stores, reg: &Value, extra: impl IntoIterator<Item = Event>, answer: Event) -> Settled {
+        let stamp = stamp_of(stores);
+        let mut events: Vec<Event> = registry_events(stores, reg).into();
+        events.extend(extra);
+        events.push(answer);
+        Settled { events, stamp: Some(stamp) }
+    }
+}
+
 struct Worker {
     config: BridgeConfig,
     queue: Arc<Queue<Event>>,
     conn: Option<Conn>,
     wanted: Option<Wanted>,
-    /// The registry file's modification time at the last good read (`None`: none yet, or the
-    /// last read failed: read again).
-    registry_stamp: Option<Option<std::time::SystemTime>>,
+    /// What the saved connections the model has were read from (`None`: none yet, or the last
+    /// read failed: read again).
+    registry_stamp: Option<Stamp>,
     /// The model has been given a list (the empty one, when the first read failed).
     listed: bool,
+    /// Store tasks report here, so the registry they wrote reaches the model before their answer
+    /// and the poll knows it has been read.
+    settled: mpsc::UnboundedSender<Settled>,
+    /// The sign-ins in progress, by connection id: sending stops one.
+    sign_ins: HashMap<String, tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Worker {
-    fn new(config: BridgeConfig, queue: Arc<Queue<Event>>) -> Worker {
-        Worker { config, queue, conn: None, wanted: None, registry_stamp: None, listed: false }
+    fn new(config: BridgeConfig, queue: Arc<Queue<Event>>, settled: mpsc::UnboundedSender<Settled>) -> Worker {
+        Worker {
+            config,
+            queue,
+            conn: None,
+            wanted: None,
+            registry_stamp: None,
+            listed: false,
+            settled,
+            sign_ins: HashMap::new(),
+        }
     }
 
-    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+    async fn run(
+        mut self,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut settled: mpsc::UnboundedReceiver<Settled>,
+    ) {
         let mut registry_poll = tokio::time::interval(REGISTRY_POLL);
         registry_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -303,36 +371,39 @@ impl Worker {
                     None => break,
                 },
                 input = next_input(&mut self.conn) => self.input(input),
+                Some(done) = settled.recv() => {
+                    if done.stamp.is_some() {
+                        self.registry_stamp = done.stamp;
+                    }
+                    self.queue.push_all(done.events);
+                }
                 _ = registry_poll.tick() => self.refresh_connections().await,
             }
         }
         self.disconnect(None);
     }
 
-    /// Read the saved connections when the file changed since the last good read (the first tick
-    /// reads them at start).
+    /// Read the saved connections when the registry or the sign-ins changed since the last good
+    /// read (the first tick reads them at start).
     async fn refresh_connections(&mut self) {
-        let path = self.config.stores.registry_path();
-        let stamp = tokio::task::spawn_blocking(move || std::fs::metadata(path).and_then(|m| m.modified()).ok())
-            .await
-            .unwrap_or(None);
+        let stores = self.config.stores.clone();
+        let stamp = tokio::task::spawn_blocking(move || stamp_of(&stores)).await.unwrap_or_default();
         if self.registry_stamp == Some(stamp) {
             return;
         }
         let stores = self.config.stores.clone();
-        let read = tokio::task::spawn_blocking(move || stores.read_registry()).await;
-        let (event, read_ok) = match read {
-            Ok(Ok(reg)) => {
-                let (connections, launch) = connections_of(&reg);
-                (Event::ConnectionsLoaded { connections, last_used: launch }, true)
-            }
+        let read =
+            tokio::task::spawn_blocking(move || stores.read_registry().map(|reg| registry_events(&stores, &reg))).await;
+        let events = match read {
+            Ok(Ok(events)) => Some(events),
             // An unreadable registry still leaves the local gateway; it is read again next tick.
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "the saved connections could not be read");
-                (Event::ConnectionsLoaded { connections: Vec::new(), last_used: None }, false)
+                None
             }
-            Err(_) => (Event::ConnectionsLoaded { connections: Vec::new(), last_used: None }, false),
+            Err(_) => None,
         };
+        let read_ok = events.is_some();
         // A failed first read still lets the app start (on this device); a failed later one keeps
         // the list the model has.
         if !self.listed {
@@ -341,12 +412,45 @@ impl Worker {
             let saved = tokio::task::spawn_blocking(move || stores.read_prefs()).await.ok().and_then(Result::ok);
             let saved = saved.and_then(|prefs| prefs.values.get(hermes_text::LOCALE_PREFERENCE).cloned());
             let wanted = languages(saved.as_ref().and_then(Value::as_str), hermes_text::system_languages());
-            self.queue.push_all([wanted, event]);
+            let listed = events
+                .map_or_else(|| vec![Event::ConnectionsLoaded { connections: Vec::new(), last_used: None }], Vec::from);
+            self.queue.push_all(std::iter::once(wanted).chain(listed));
             self.listed = true;
-        } else if read_ok {
-            self.queue.push_all([event]);
+        } else if let Some(events) = events {
+            self.queue.push_all(events);
         }
         self.registry_stamp = read_ok.then_some(stamp);
+    }
+
+    /// Run a store write off the loop; its registry and then its answer reach the model in order.
+    fn store_op(
+        &self,
+        generation: u64,
+        op: impl FnOnce(&Stores) -> Result<(Value, Option<Event>), StoreError> + Send + 'static,
+    ) {
+        let (settled, stores) = (self.settled.clone(), self.config.stores.clone());
+        tokio::task::spawn_blocking(move || {
+            let done = match op(&stores) {
+                Ok((reg, extra)) => {
+                    let answer = Event::ConnectionStoreAnswered { generation, result: Ok(()) };
+                    Settled::with_registry(&stores, &reg, extra, answer)
+                }
+                Err(e) => Settled {
+                    events: vec![Event::ConnectionStoreAnswered { generation, result: Err(store_failure(e)) }],
+                    stamp: None,
+                },
+            };
+            let _ = settled.send(done);
+        });
+    }
+
+    /// An OAuth change finished: the sign-ins changed, so the registry Settings shows goes first.
+    fn oauth_done(settled: &mpsc::UnboundedSender<Settled>, stores: &Stores, answer: Event) {
+        let done = match stores.read_registry() {
+            Ok(reg) => Settled::with_registry(stores, &reg, None, answer),
+            Err(_) => Settled { events: vec![answer], stamp: None },
+        };
+        let _ = settled.send(done);
     }
 
     fn input(&mut self, input: Input) {
@@ -415,6 +519,66 @@ impl Worker {
                 });
                 return;
             }
+            Command::SaveConnection { generation, payload } => {
+                self.store_op(generation, move |stores| {
+                    let saved = stores.save_connection(&payload)?;
+                    let id = saved.entry["id"].as_str().map(str::to_owned);
+                    let dial = id.filter(|_| saved.dial_changed).map(|id| Event::ConnectionDialChanged { id });
+                    Ok((saved.registry, dial))
+                });
+                return;
+            }
+            Command::RemoveConnection { generation, id } => {
+                self.store_op(generation, move |stores| Ok((stores.remove_connection(&id)?, None)));
+                return;
+            }
+            Command::SetPrimaryConnection { generation, id } => {
+                self.store_op(generation, move |stores| Ok((stores.set_primary(&id)?, None)));
+                return;
+            }
+            Command::SetLaunchMode { generation, mode } => {
+                self.store_op(generation, move |stores| Ok((stores.set_launch_mode(&mode)?, None)));
+                return;
+            }
+            Command::TestConnection { generation, id } => {
+                let (queue, config) = (self.queue.clone(), self.config.clone());
+                tokio::spawn(async move {
+                    let result = crate::connection_test::test(&config, &id).await;
+                    queue.push_all([Event::ConnectionTested { generation, id, result }]);
+                });
+                return;
+            }
+            Command::OAuthSignOut { id } => {
+                let (settled, stores) = (self.settled.clone(), self.config.stores.clone());
+                tokio::task::spawn_blocking(move || {
+                    let result = stores.sign_out(&id).map_err(store_failure);
+                    Worker::oauth_done(
+                        &settled,
+                        &stores,
+                        Event::OAuthProgress { id, action: "sign-out".into(), result },
+                    );
+                });
+                return;
+            }
+            Command::OAuthSignIn { id } => {
+                let (stop, stopped) = tokio::sync::oneshot::channel();
+                self.sign_ins.insert(id.clone(), stop);
+                let (settled, config) = (self.settled.clone(), self.config.clone());
+                tokio::spawn(async move {
+                    let result = crate::connection_test::oauth_sign_in(&config, &id, stopped).await;
+                    let answer = Event::OAuthProgress { id, action: "sign-in".into(), result };
+                    let stores = config.stores.clone();
+                    let _ = tokio::task::spawn_blocking(move || Worker::oauth_done(&settled, &stores, answer)).await;
+                });
+                return;
+            }
+            Command::OAuthCancel { id } => {
+                // A sign-in that already ended has nobody listening: its answer is on its way.
+                if let Some(stop) = self.sign_ins.remove(&id) {
+                    let _ = stop.send(());
+                }
+                return;
+            }
             Command::Reconnect => {
                 // A connection that could not be built, gave up, or needs a sign-in is built again
                 // from the store (a sign-in or a fixed entry lands there); a live one retries now.
@@ -472,6 +636,8 @@ impl Worker {
                 conn.gateway.respond(&request_id, result).1
             }
             Command::Reconnect => conn.gateway.start(now),
+            // Store and probe commands are answered before the connection match above.
+            _ => return,
         };
         let events = conn.apply(out);
         self.queue.push_all(events);
@@ -641,6 +807,49 @@ fn journal_store(connection_id: &str) -> String {
 pub fn languages(saved: Option<&str>, system: Vec<String>) -> Event {
     let tags = saved.filter(|s| !s.trim().is_empty()).map(str::to_owned).into_iter().chain(system).collect();
     Event::LanguagesPreferred { tags }
+}
+
+/// The shared store refused: its own words (the ones every writer of it gives), in a sentence of
+/// ours.
+fn store_failure(e: StoreError) -> Failure {
+    let english = e.to_string();
+    Failure::said(msg!("conn.store_refused", error = english.as_str()), english)
+}
+
+/// The registry as the Settings screen may hold it: no token or header value, each entry whose
+/// token is a sealed Electron envelope marked `tokenSealed`, and each oauth-mode entry marked
+/// `signedIn` (whether `signed_in` names it; never the sign-in itself).
+pub fn sanitized_registry(reg: &Value, signed_in: &[String]) -> Value {
+    let mut public = store_connection::public_registry(reg);
+    mark_sealed(reg, &mut public);
+    if let Some(entries) = public.get_mut("connections").and_then(Value::as_array_mut) {
+        for entry in entries.iter_mut().filter(|e| e["authMode"] == "oauth") {
+            let id = entry["id"].as_str().unwrap_or_default();
+            entry["signedIn"] = Value::Bool(signed_in.iter().any(|s| s == id));
+        }
+    }
+    public
+}
+
+/// Add `tokenSealed` to the sanitized registry's entries (the secret itself is never copied).
+fn mark_sealed(raw: &Value, public: &mut Value) {
+    let sealed: std::collections::BTreeMap<String, bool> = registry::connections(raw)
+        .iter()
+        .filter_map(|entry| {
+            let id = entry["id"].as_str()?.to_owned();
+            let sealed = matches!(entry.get("token"), Some(Value::Object(t)) if t.get("encoding").and_then(Value::as_str) == Some("safeStorage"));
+            Some((id, sealed))
+        })
+        .collect();
+    if let Some(entries) = public.get_mut("connections").and_then(Value::as_array_mut) {
+        for entry in entries {
+            if let Some(id) = entry.get("id").and_then(Value::as_str)
+                && sealed.get(id) == Some(&true)
+            {
+                entry["tokenSealed"] = Value::Bool(true);
+            }
+        }
+    }
 }
 
 /// The saved connections as the picker shows them, and the one the launch mode opens

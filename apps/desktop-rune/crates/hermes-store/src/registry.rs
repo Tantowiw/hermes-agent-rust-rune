@@ -23,7 +23,8 @@ pub const KINDS: &[&str] = &["local", "remote", "cloud", "ssh"];
 /// The registry keys a store document carries (beside `revision` and carried keys).
 pub const REGISTRY_KEYS: &[&str] = &["version", "primary", "launchMode", "lastUsed", "connections", "quarantined"];
 
-pub(crate) fn label_key(label: &str) -> String {
+/// The key two names collide on (Electron compares them trimmed and case-folded).
+pub fn label_key(label: &str) -> String {
     label.trim().to_lowercase()
 }
 

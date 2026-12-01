@@ -35,6 +35,11 @@ const NARROW: &[&str] = &[
     "clarify-multi",
     "secret",
     "waiting-elsewhere",
+    "settings-connections",
+    "settings-narrow-nav",
+    "settings-new-ssh",
+    "settings-edit-headers",
+    "settings-delete-confirm",
 ];
 
 pub fn golden(args: &[String]) -> ExitCode {

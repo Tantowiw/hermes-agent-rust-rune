@@ -31,6 +31,7 @@ mod attach;
 pub mod bridge;
 mod browser;
 mod clock;
+pub mod connection_test;
 /// The gateway's local control socket (POSIX hosts with peer credentials).
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub mod control;

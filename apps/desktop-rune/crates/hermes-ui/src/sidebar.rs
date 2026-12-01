@@ -8,7 +8,7 @@
 
 use crate::widgets::{dot, link, muted};
 use crate::{App, widgets};
-use hermes_model::Event;
+use hermes_model::{Event, Route, SettingsPage};
 use hermes_wire::types::CanonicalSessionListRow;
 use rune::tok::{self, type_};
 use rune::{Cx, El, GrowthSpec, ScrollSpec, col, row, text};
@@ -199,7 +199,6 @@ pub fn settings(s: &App) -> El {
         SettingsState::Idle => {}
     }
     let busy = s.model.settings == SettingsState::Opening;
-    let ready = s.model.status == Some(hermes_gateway::Status::Ready);
     out = out.child(update_status(s));
     let checking = s.model.update == hermes_model::UpdateState::Checking;
     out.child(
@@ -208,8 +207,8 @@ pub fn settings(s: &App) -> El {
             .gap(8.0)
             .flex_wrap()
             .items_center()
-            .child(crate::composer::action("open-settings", t!(s, "settings.button"), s.dark, ready && !busy, |s| {
-                s.dispatch(Event::OpenSettings);
+            .child(crate::composer::action("open-settings", t!(s, "settings.button"), s.dark, !busy, |s| {
+                s.navigate(Route::Settings(SettingsPage::Connections));
             }))
             .child(link("check-update", t!(s, "update.check"), s.dark, move |s| {
                 if !checking {

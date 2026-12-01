@@ -9,6 +9,9 @@
  *   connection dialable as the app would dial it, and reading changes no byte.
  * - After the Rune client writes (two saves, a sign-in, last-used, a preference), the Electron
  *   app reads everything back, safeStorage entries byte for byte, and writes again on top.
+ * - The same for what Settings writes: `f1-store settings` drives the screen's own form model
+ *   (rename a sealed entry, a typed token and header, two SSH entries on one host, primary, launch
+ *   mode, removal, sign-out), and the Electron app reads the result.
  *
  * Run (Node 26, the desktop app's dependencies installed):
  *   cargo build -p spike-gate --bin f1-store   # in apps/desktop-rune
@@ -92,7 +95,7 @@ const tokenSet = (access: string) => ({
   userId: 'u'
 })
 
-const rune = (command: 'read' | 'write', root: string) =>
+const rune = (command: 'read' | 'write' | 'settings', root: string) =>
   JSON.parse(execFileSync(bin, [command, root], { encoding: 'utf8', env: { PATH: process.env.PATH } }))
 
 /** A machine the Electron app has used: a v2 list imported from userData, sign-ins, a preference. */
@@ -280,4 +283,69 @@ test('a Rune write waits for a lock another writer holds, and gives up without t
   assert.equal(fs.readFileSync(file, 'utf8'), after)
   assert.equal(fs.readFileSync(path.join(lockDir, 'owner'), 'utf8'), 'electron-token', 'the holder keeps its lock')
   fs.rmSync(lockDir, { recursive: true, force: true })
+})
+
+test('what the Settings screen writes reads back in the Electron app, sealed secrets untouched', async () => {
+  const { root, userData } = await electronMachine()
+  const before = readJson(path.join(root, GATEWAY_CONNECTIONS_FILE))
+  const tokensBefore = readJson(path.join(root, GATEWAY_CONNECTION_TOKENS_FILE))
+
+  const { typedRemote, studio } = rune('settings', root)
+  const relaunched = storeFor(root, userData)
+  const registry = relaunched.read()
+  const byLabel = Object.fromEntries(registry.connections.map((c: any) => [c.label, c])) as Record<string, any>
+
+  // Renaming a sealed entry rewrites no secret: the envelopes are the bytes Electron wrote.
+  const homelab = registry.connections.find((c: any) => c.id === 'homelab') as any
+  const homelabBefore = before.connections.find((c: any) => c.id === 'homelab')
+  assert.equal(homelab.label, 'Homelab renamed')
+  assert.deepEqual(homelab.token, homelabBefore.token, 'the sealed token stays sealed, byte for byte')
+  assert.deepEqual(homelab.headers, homelabBefore.headers, 'sealed and locked header secrets stay as they were')
+  assert.equal(homelab.url, homelabBefore.url)
+
+  // A typed token and header come back as values the Electron app can use.
+  const typed = byLabel['Typed remote']
+  assert.equal(typed.id, typedRemote)
+  assert.equal(typed.url, 'http://typed.lan:9119')
+  assert.equal(decrypt(typed.token), 'typed-token')
+  assert.equal(decrypt(typed.headers['X-Proxy']), 'typed-header')
+
+  // Two SSH entries for one host stay two entries, told apart by profile.
+  const coder = byLabel['Studio coder']
+  const plain = byLabel['Studio default']
+  assert.ok(coder && plain && coder.id !== plain.id)
+  assert.equal(coder.host, 'studio.lan')
+  assert.equal(plain.host, 'studio.lan')
+  assert.equal(coder.remoteProfile, 'coder')
+  assert.equal(plain.remoteProfile, undefined)
+
+  // Primary, launch mode and removal.
+  const doc = readJson(path.join(root, GATEWAY_CONNECTIONS_FILE))
+  assert.equal(doc.primary, studio)
+  assert.equal(doc.launchMode, 'last-used')
+  assert.ok(!registry.connections.some((c: any) => c.id === 'stuck'), 'the removed entry is gone')
+  assert.deepEqual(doc.quarantined, before.quarantined)
+  assert.deepEqual(doc.importNotices, before.importNotices)
+
+  // Everything Settings did not touch is exactly as Electron left it.
+  for (const entry of before.connections.filter((c: any) => !['homelab', 'stuck'].includes(c.id))) {
+    assert.deepEqual(doc.connections.find((c: any) => c.id === entry.id), entry, `${entry.id} is unchanged`)
+  }
+
+  // Signing out removes only that sign-in.
+  const io = relaunched.nativeTokenIo()
+  assert.equal(loadNativeTokenSet('https://gw.example', io), null, 'signed out')
+  assert.deepEqual(loadNativeTokenSet('https://pending.example', io), tokenSet('pending-at'))
+  const tokens = readJson(path.join(root, GATEWAY_CONNECTION_TOKENS_FILE))
+  assert.deepEqual(tokens.undecrypted, tokensBefore.undecrypted)
+
+  for (const name of [GATEWAY_CONNECTIONS_FILE, GATEWAY_CONNECTION_TOKENS_FILE]) {
+    assert.equal(fs.statSync(path.join(root, name)).mode & 0o777, 0o600, name)
+  }
+
+  // And an Electron write on top that the Rune client reads back.
+  relaunched.write({ ...registry, connections: [...registry.connections, { id: 'desk', kind: 'ssh', label: 'Desk', host: 'd' }] })
+  const again = rune('read', root)
+  assert.ok(again.registry.connections.some((c: any) => c.id === 'desk'))
+  assert.deepEqual(again.dials[typedRemote], { dials: 'remote', token: true, signedIn: false })
 })

@@ -1149,19 +1149,36 @@ fn settings_command(commands: &[Command]) -> Option<Option<String>> {
 }
 
 #[test]
-fn settings_open_the_webapp_for_the_connection_in_use_say_when_they_cannot_and_open_once() {
+fn the_sidebar_settings_button_opens_native_settings_and_back_returns_to_chat() {
     let (mut rt, fake) = scene(|app| scenes::connected(app, 4, false));
     rt.frame(0.0);
-    // The scene's connection is the VPS (an SSH host): the command names it.
     press(&mut rt, "open-settings");
+    assert!(settings_command(&sent(&mut rt, &fake)).is_none(), "native settings need no browser command");
+    assert_eq!(rt.state.model.route, Route::Settings(SettingsPage::Connections));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-nav").is_some() && rt.find("connections").is_some());
+    press(&mut rt, "settings-back-chat");
+    assert_eq!(rt.state.model.route, Route::Chat);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-nav").is_none());
+}
+
+#[test]
+fn a_settings_page_that_is_not_native_yet_opens_the_webapp_for_the_connection_in_use_once() {
+    let (mut rt, fake) = scene(|app| scenes::connected(app, 4, false));
+    rt.frame(0.0);
+    press(&mut rt, "open-settings");
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, "settings-page-General");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-open-browser").is_some());
+    press(&mut rt, "settings-open-browser");
     assert_eq!(settings_command(&sent(&mut rt, &fake)), Some(Some("vps".to_owned())));
     rt.frame(1.0 / 60.0);
     assert!(rt.find("settings-opening").is_some());
-    // While it opens, a second press does nothing.
-    press(&mut rt, "open-settings");
+    press(&mut rt, "settings-open-browser");
     assert!(settings_command(&sent(&mut rt, &fake)).is_none());
 
-    // It could not: the reason shows until dismissed, and Settings can be asked for again.
     fake.events.borrow_mut().push(Event::SettingsOpened {
         result: Err(hermes_model::Text::raw(
             "Settings cannot be opened for an SSH host yet. Open the Hermes Webapp on that host's own address.",
@@ -1175,10 +1192,9 @@ fn settings_open_the_webapp_for_the_connection_in_use_say_when_they_cannot_and_o
     press(&mut rt, "settings-dismiss");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("settings-error").is_none());
-    press(&mut rt, "open-settings");
+    press(&mut rt, "settings-open-browser");
     assert!(settings_command(&sent(&mut rt, &fake)).is_some());
 
-    // Opened: nothing left on screen.
     fake.events.borrow_mut().push(Event::SettingsOpened { result: Ok(()) });
     rt.update(|s, _| {
         s.poll();
@@ -1188,14 +1204,15 @@ fn settings_open_the_webapp_for_the_connection_in_use_say_when_they_cannot_and_o
 }
 
 #[test]
-fn settings_are_off_until_the_connection_is_ready() {
+fn the_browser_settings_fallback_stays_off_until_the_connection_is_ready() {
     let (mut rt, fake) = scene(|app| {
         scenes::connected(app, 0, false);
         let e = app.model.epoch();
         app.dispatch(Event::Gateway { epoch: e, event: GatewayEvent::Status(Status::Connecting) });
+        app.open_settings(SettingsPage::General);
     });
     rt.frame(0.0);
-    press(&mut rt, "open-settings");
+    press(&mut rt, "settings-open-browser");
     assert!(settings_command(&sent(&mut rt, &fake)).is_none());
 }
 
@@ -1549,3 +1566,4 @@ fn every_button_says_what_it_is_by_role_and_name() {
 }
 
 mod languages;
+mod settings;

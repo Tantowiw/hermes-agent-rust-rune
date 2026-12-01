@@ -31,6 +31,7 @@
 //! secret requests, drafts and prompts never reach a log through it.
 
 pub mod composer;
+pub mod connections;
 pub mod edits;
 pub mod prompts;
 pub mod rest;
@@ -39,6 +40,10 @@ pub mod transcript;
 pub mod update;
 
 use composer::{AttachItem, BusyLoad, CompletionKind, Composer, Control, FileData, SendHow};
+pub use connections::{
+    ConnectionCenter, ConnectionEditor, ConnectionSecrets, ConnectionTest, EditorKind, HeaderDraft,
+    LOCAL_STORE_DEFAULT_LABEL, OAuthWork, Route, SecretState, SettingsPage, StoreOp,
+};
 use edits::{Edit, ModelCatalog, ModelConfirm, PendingEdit, Retained};
 use hermes_gateway::{GatewayEvent, RestRequest, Status, SubmissionEvent};
 pub use hermes_text::{Msg, Text};
@@ -370,6 +375,39 @@ pub enum Command {
     OpenSettings {
         connection_id: Option<String>,
     },
+    /// Write a connection entry to the shared store; the answer is [`Event::ConnectionStoreAnswered`].
+    SaveConnection {
+        generation: u64,
+        payload: Map<String, Value>,
+    },
+    RemoveConnection {
+        generation: u64,
+        id: String,
+    },
+    SetPrimaryConnection {
+        generation: u64,
+        id: String,
+    },
+    SetLaunchMode {
+        generation: u64,
+        mode: String,
+    },
+    /// Probe a saved connection (`tickets --probe` over SSH, HTTP+WS for a remote).
+    TestConnection {
+        generation: u64,
+        id: String,
+    },
+    /// Sign in or out of an OAuth remote, in the system browser / the shared token store.
+    OAuthSignIn {
+        id: String,
+    },
+    OAuthSignOut {
+        id: String,
+    },
+    /// Stop the sign-in in progress for `id`; its [`Event::OAuthProgress`] says it stopped.
+    OAuthCancel {
+        id: String,
+    },
     /// Read a file for an attachment (at most `max_bytes`); the answer is [`Event::FileRead`].
     ReadFile {
         session_id: String,
@@ -573,6 +611,84 @@ pub enum Event {
     DismissEdit {
         session_id: String,
     },
+    /// The sanitized shared registry changed (no secrets).
+    ConnectionRegistryLoaded {
+        registry: Value,
+    },
+    Navigate {
+        route: Route,
+    },
+    OpenConnectionEditor {
+        id: Option<String>,
+        kind: EditorKind,
+    },
+    CloseConnectionEditor,
+    ConnectionField {
+        field: String,
+        value: String,
+    },
+    /// A secure field was typed into (only which one, and whether it is empty now; the value stays
+    /// in the view).
+    ConnectionSecretTouched {
+        field: String,
+        header: Option<usize>,
+        empty: bool,
+    },
+    ConnectionHeaderAdd,
+    ConnectionHeaderName {
+        index: usize,
+        name: String,
+    },
+    ConnectionHeaderRemove {
+        index: usize,
+    },
+    SaveConnection {
+        secrets: ConnectionSecrets,
+    },
+    AskRemoveConnection {
+        id: String,
+    },
+    CancelRemoveConnection,
+    RemoveConnection {
+        id: String,
+    },
+    SetPrimaryConnection {
+        id: String,
+    },
+    SetLaunchMode {
+        mode: String,
+    },
+    TestConnection {
+        id: String,
+    },
+    ConnectionStoreAnswered {
+        generation: u64,
+        result: Result<(), Failure>,
+    },
+    ConnectionTested {
+        generation: u64,
+        id: String,
+        result: Result<ConnectionTest, Failure>,
+    },
+    OAuthSignIn {
+        id: String,
+    },
+    OAuthSignOut {
+        id: String,
+    },
+    OAuthProgress {
+        id: String,
+        action: String,
+        result: Result<(), Failure>,
+    },
+    OAuthCancel {
+        id: String,
+    },
+    /// A saved connection was edited in a way that changes how it is dialed (its address, sign-in,
+    /// SSH route, token or headers): if it is the one in use, it is dialed again.
+    ConnectionDialChanged {
+        id: String,
+    },
 }
 
 /// Where "Open Settings" stands.
@@ -631,6 +747,12 @@ pub struct State {
     pub rest: RestState,
     /// Which connection answers belong to: moves when the user picks another.
     epoch: u64,
+    /// Where the window is.
+    pub route: Route,
+    /// The shared registry, sanitized for display (no secrets).
+    pub connections_registry: Option<Value>,
+    /// Managing connections in Settings.
+    pub connection_center: ConnectionCenter,
 }
 
 impl State {
@@ -711,6 +833,26 @@ impl fmt::Debug for Command {
             Command::OpenSettings { connection_id } => {
                 f.debug_struct("OpenSettings").field("connection_id", connection_id).finish()
             }
+            Command::SaveConnection { generation, payload } => f
+                .debug_struct("SaveConnection")
+                .field("generation", generation)
+                .field("payload", &Shape(&Value::Object(payload.clone())))
+                .finish(),
+            Command::RemoveConnection { generation, id } => {
+                f.debug_struct("RemoveConnection").field("generation", generation).field("id", id).finish()
+            }
+            Command::SetPrimaryConnection { generation, id } => {
+                f.debug_struct("SetPrimaryConnection").field("generation", generation).field("id", id).finish()
+            }
+            Command::SetLaunchMode { generation, mode } => {
+                f.debug_struct("SetLaunchMode").field("generation", generation).field("mode", mode).finish()
+            }
+            Command::TestConnection { generation, id } => {
+                f.debug_struct("TestConnection").field("generation", generation).field("id", id).finish()
+            }
+            Command::OAuthSignIn { id } => f.debug_struct("OAuthSignIn").field("id", id).finish(),
+            Command::OAuthSignOut { id } => f.debug_struct("OAuthSignOut").field("id", id).finish(),
+            Command::OAuthCancel { id } => f.debug_struct("OAuthCancel").field("id", id).finish(),
             Command::ReadFile { session_id, id, max_bytes, .. } => f
                 .debug_struct("ReadFile")
                 .field("session_id", session_id)
@@ -867,6 +1009,58 @@ impl fmt::Debug for Event {
                 f.debug_struct("DeclineModel").field("session_id", session_id).finish()
             }
             Event::DismissEdit { session_id } => f.debug_struct("DismissEdit").field("session_id", session_id).finish(),
+            Event::ConnectionRegistryLoaded { registry } => {
+                f.debug_struct("ConnectionRegistryLoaded").field("registry", &Shape(registry)).finish()
+            }
+            Event::Navigate { route } => f.debug_struct("Navigate").field("route", route).finish(),
+            Event::OpenConnectionEditor { id, kind } => {
+                f.debug_struct("OpenConnectionEditor").field("id", id).field("kind", kind).finish()
+            }
+            Event::CloseConnectionEditor => f.write_str("CloseConnectionEditor"),
+            Event::ConnectionField { field, value } => {
+                f.debug_struct("ConnectionField").field("field", field).field("value", &Len(value)).finish()
+            }
+            Event::ConnectionSecretTouched { field, header, empty } => f
+                .debug_struct("ConnectionSecretTouched")
+                .field("field", field)
+                .field("header", header)
+                .field("empty", empty)
+                .finish(),
+            Event::ConnectionHeaderAdd => f.write_str("ConnectionHeaderAdd"),
+            Event::ConnectionHeaderName { index, name } => {
+                f.debug_struct("ConnectionHeaderName").field("index", index).field("name", &Len(name)).finish()
+            }
+            Event::ConnectionHeaderRemove { index } => {
+                f.debug_struct("ConnectionHeaderRemove").field("index", index).finish()
+            }
+            Event::SaveConnection { secrets } => f.debug_struct("SaveConnection").field("secrets", secrets).finish(),
+            Event::AskRemoveConnection { id } => f.debug_struct("AskRemoveConnection").field("id", id).finish(),
+            Event::CancelRemoveConnection => f.write_str("CancelRemoveConnection"),
+            Event::RemoveConnection { id } => f.debug_struct("RemoveConnection").field("id", id).finish(),
+            Event::SetPrimaryConnection { id } => f.debug_struct("SetPrimaryConnection").field("id", id).finish(),
+            Event::SetLaunchMode { mode } => f.debug_struct("SetLaunchMode").field("mode", mode).finish(),
+            Event::TestConnection { id } => f.debug_struct("TestConnection").field("id", id).finish(),
+            Event::ConnectionStoreAnswered { generation, result } => f
+                .debug_struct("ConnectionStoreAnswered")
+                .field("generation", generation)
+                .field("result", &result.as_ref().map(|_| ()).map_err(|e| (e.code, Len(&e.message))))
+                .finish(),
+            Event::ConnectionTested { generation, id, result } => f
+                .debug_struct("ConnectionTested")
+                .field("generation", generation)
+                .field("id", id)
+                .field("ok", &result.is_ok())
+                .finish(),
+            Event::OAuthSignIn { id } => f.debug_struct("OAuthSignIn").field("id", id).finish(),
+            Event::OAuthSignOut { id } => f.debug_struct("OAuthSignOut").field("id", id).finish(),
+            Event::OAuthProgress { id, action, result } => f
+                .debug_struct("OAuthProgress")
+                .field("id", id)
+                .field("action", action)
+                .field("ok", &result.is_ok())
+                .finish(),
+            Event::OAuthCancel { id } => f.debug_struct("OAuthCancel").field("id", id).finish(),
+            Event::ConnectionDialChanged { id } => f.debug_struct("ConnectionDialChanged").field("id", id).finish(),
         }
     }
 }
@@ -910,22 +1104,14 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         }
         Event::SelectConnection { connection_id } => {
             if connection_id != state.active_connection || !state.connected {
-                // Another gateway: nothing of this one carries over, and its late answers are
-                // recognised by their epoch. The words of a steer still awaiting its answer are
-                // the user's: they go back into their session's draft.
-                for (session_id, text) in std::mem::take(&mut state.steering).into_values() {
-                    let draft = state.drafts.entry(session_id).or_default();
-                    *draft = if draft.trim().is_empty() { text } else { format!("{text}\n{draft}") };
-                }
-                *state = State {
-                    connections: std::mem::take(&mut state.connections),
-                    active_connection: connection_id.clone(),
-                    connected: true,
-                    drafts: std::mem::take(&mut state.drafts),
-                    epoch: state.epoch + 1,
-                    ..State::default()
-                };
-                out.push(Command::Connect { epoch: state.epoch, connection_id, remember: true });
+                dial(state, connection_id, true, &mut out);
+            }
+        }
+        // The gateway the app talks to is not where the entry points any more (Electron recycles
+        // its sockets on the same edit, `connectionDialFieldsChanged`).
+        Event::ConnectionDialChanged { id } => {
+            if state.connected && state.active_connection.as_deref() == Some(id.as_str()) {
+                dial(state, Some(id), false, &mut out);
             }
         }
         Event::Gateway { epoch, event } => {
@@ -1069,8 +1255,32 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
                 open.version += 1;
             }
         }
+        event => connections::step(state, event, &mut out),
     }
     out
+}
+
+/// Dial `connection_id` under a new epoch. Another gateway, or the same entry pointing elsewhere:
+/// nothing of the old one carries over, and its late answers are recognised by their epoch. The
+/// words of a steer still awaiting its answer are the user's: they go back into their session's
+/// draft. `remember`: the user chose it.
+fn dial(state: &mut State, connection_id: Option<String>, remember: bool, out: &mut Vec<Command>) {
+    for (session_id, text) in std::mem::take(&mut state.steering).into_values() {
+        let draft = state.drafts.entry(session_id).or_default();
+        *draft = if draft.trim().is_empty() { text } else { format!("{text}\n{draft}") };
+    }
+    *state = State {
+        connections: std::mem::take(&mut state.connections),
+        active_connection: connection_id.clone(),
+        connected: true,
+        drafts: std::mem::take(&mut state.drafts),
+        route: state.route,
+        connections_registry: state.connections_registry.take(),
+        connection_center: std::mem::take(&mut state.connection_center),
+        epoch: state.epoch + 1,
+        ..State::default()
+    };
+    out.push(Command::Connect { epoch: state.epoch, connection_id, remember });
 }
 
 fn retry(state: &mut State, input_id: String, out: &mut Vec<Command>) {

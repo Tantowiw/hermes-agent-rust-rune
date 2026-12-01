@@ -7,7 +7,7 @@
 
 use crate::App;
 use hermes_gateway::Status;
-use hermes_model::{Connection, Event};
+use hermes_model::{Connection, Event, SettingsPage};
 use rune::tok::{self, type_};
 use rune::{Color, Cx, El, col, el, row, text};
 
@@ -179,7 +179,10 @@ pub fn picker(s: &App, _: &mut Cx<App>) -> El {
         for c in listed {
             out = out.child(choice(s, c, c.id == active));
         }
-        out = out.child(text(t!(s, "connection.add_hint")).wrap().font(type_::LABEL).color(t.text_secondary));
+        out = out.child(crate::widgets::link("connection-manage", t!(s, "conn.manage"), s.dark, |s| {
+            // Straight to the page, also on a narrow window (where Settings opens on its list).
+            s.open_settings(SettingsPage::Connections);
+        }));
     }
     out
 }

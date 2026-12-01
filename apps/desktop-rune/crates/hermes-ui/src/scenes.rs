@@ -6,7 +6,9 @@
 
 use crate::App;
 use hermes_gateway::{GatewayEvent, Status};
-use hermes_model::{Command, Connection, Event, ListPage, Tag, Text};
+use hermes_model::{
+    Command, Connection, ConnectionSecrets, ConnectionTest, EditorKind, Event, ListPage, SettingsPage, Tag, Text,
+};
 use hermes_wire::EventFrame;
 use serde_json::{Value, json};
 
@@ -505,6 +507,134 @@ fn fixture(app: &mut App, status: Option<Status>) {
     }
 }
 
+/// A sanitized shared registry as the bridge publishes it: local, one SSH entry, one remote
+/// token entry (one sealed in Electron's keychain), one OAuth entry and one read-only cloud entry.
+pub fn connections_registry() -> Value {
+    json!({
+        "version": 2,
+        "primary": "vps",
+        "launchMode": "primary",
+        "lastUsed": "vps",
+        "secureTokenStorage": true,
+        "connections": [
+            {"id": "local", "kind": "local", "label": "This device", "tokenSet": false, "headerNames": []},
+            {"id": "vps", "kind": "ssh", "label": "VPS", "host": "vps.example", "user": "ubuntu", "port": 22,
+             "keyPath": "~/.ssh/id_ed25519", "remoteProfile": "default", "tokenSet": false, "headerNames": []},
+            {"id": "lab", "kind": "remote", "label": "Lab", "url": "https://lab.example", "authMode": "token",
+             "tokenSet": true, "tokenPreview": "...123456", "headerNames": ["X-Proxy"]},
+            {"id": "sealed", "kind": "remote", "label": "Sealed lab", "url": "https://sealed.example", "authMode": "token",
+             "tokenSet": false, "tokenSealed": true, "headerNames": []},
+            {"id": "oauth", "kind": "remote", "label": "OAuth lab", "url": "https://oauth.example", "authMode": "oauth",
+             "tokenSet": false, "headerNames": []},
+            {"id": "cloud", "kind": "cloud", "label": "Awan", "url": "https://cloud.example", "authMode": "oauth",
+             "tokenSet": false, "headerNames": []}
+        ],
+        "quarantined": []
+    })
+}
+
+/// A connected app on Settings → Connections.
+pub fn settings_connections(app: &mut App) {
+    connected(app, 4, false);
+    app.dispatch(Event::ConnectionRegistryLoaded { registry: connections_registry() });
+    app.open_settings(SettingsPage::Connections);
+}
+
+/// Settings → Connections with the new SSH form open.
+pub fn settings_new_ssh(app: &mut App) {
+    settings_connections(app);
+    app.open_connection_editor(None, EditorKind::Ssh);
+}
+
+/// Settings → Connections with the new URL/token form open.
+pub fn settings_new_remote(app: &mut App) {
+    settings_connections(app);
+    app.open_connection_editor(None, EditorKind::Remote);
+}
+
+/// The validation errors of an empty new SSH form.
+pub fn settings_form_errors(app: &mut App) {
+    settings_new_ssh(app);
+    app.dispatch(Event::SaveConnection { secrets: ConnectionSecrets::default() });
+}
+
+/// The OAuth form of the saved OAuth entry.
+pub fn settings_oauth(app: &mut App) {
+    settings_connections(app);
+    app.open_connection_editor(Some("oauth".into()), EditorKind::Remote);
+}
+
+/// The saved remote entry's form with its stored header, a second header the store does not admit
+/// (refused on Save, on its row) and the token kept.
+pub fn settings_edit_headers(app: &mut App) {
+    settings_connections(app);
+    app.open_connection_editor(Some("lab".into()), EditorKind::Remote);
+    app.dispatch(Event::ConnectionHeaderAdd);
+    let mut name = rune::TextEdit::default();
+    name.replace_text("Authorization");
+    app.connection_form.fields.insert("header-name-1".into(), name);
+    app.dispatch(Event::ConnectionHeaderName { index: 1, name: "Authorization".into() });
+    app.save_connection_editor();
+}
+
+/// A connection test in flight.
+pub fn settings_test_running(app: &mut App) {
+    settings_connections(app);
+    app.dispatch(Event::TestConnection { id: "vps".into() });
+}
+
+/// Answer the running test of `id` in a fixture that has just asked for it.
+fn answer_test(app: &mut App, id: &str, result: Result<ConnectionTest, hermes_model::Failure>) {
+    let generation = app
+        .outbox()
+        .iter()
+        .find_map(|c| match c {
+            Command::TestConnection { generation, id: tested } if tested == id => Some(*generation),
+            _ => None,
+        })
+        .expect("the test was asked");
+    take(app);
+    app.dispatch(Event::ConnectionTested { generation, id: id.to_owned(), result });
+}
+
+/// A connection test that passed.
+pub fn settings_test_ok(app: &mut App) {
+    settings_test_running(app);
+    answer_test(
+        app,
+        "vps",
+        Ok(ConnectionTest {
+            transport: "ssh".into(),
+            detail: Some(hermes_text::msg!("conn.test.tickets_protocol", protocol = "1").into()),
+        }),
+    );
+}
+
+/// A connection test that failed with its reason.
+pub fn settings_test_failed(app: &mut App) {
+    settings_test_running(app);
+    answer_test(app, "vps", Err(hermes_model::Failure::new("the SSH channel failed: permission denied")));
+}
+
+/// The destructive delete confirmation, with the safe choice focused.
+pub fn settings_delete_confirm(app: &mut App) {
+    settings_connections(app);
+    app.dispatch(Event::AskRemoveConnection { id: "lab".into() });
+}
+
+/// A settings page that is not native yet, with the browser fallback.
+pub fn settings_fallback(app: &mut App) {
+    settings_connections(app);
+    app.open_settings(SettingsPage::General);
+}
+
+/// The narrow-window settings navigation list.
+pub fn settings_narrow_nav(app: &mut App) {
+    settings_connections(app);
+    app.width = 520.0;
+    app.settings_nav = true;
+}
+
 pub const SCENES: &[Scene] = &[
     ("light", |s| s.dark = false),
     ("dark", |s| s.dark = true),
@@ -555,6 +685,18 @@ pub const SCENES: &[Scene] = &[
     ("secret", secret),
     ("install-sudo", install_sudo),
     ("waiting-elsewhere", waiting_elsewhere),
+    ("settings-connections", settings_connections),
+    ("settings-new-ssh", settings_new_ssh),
+    ("settings-new-remote", settings_new_remote),
+    ("settings-form-errors", settings_form_errors),
+    ("settings-oauth", settings_oauth),
+    ("settings-edit-headers", settings_edit_headers),
+    ("settings-test-running", settings_test_running),
+    ("settings-test-ok", settings_test_ok),
+    ("settings-test-failed", settings_test_failed),
+    ("settings-delete-confirm", settings_delete_confirm),
+    ("settings-fallback", settings_fallback),
+    ("settings-narrow-nav", settings_narrow_nav),
     ("streaming-dark", |s| {
         s.dark = true;
         streaming(s);

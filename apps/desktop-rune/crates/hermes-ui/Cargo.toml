@@ -11,6 +11,7 @@ publish.workspace = true
 rune.workspace = true
 rune-kit = { workspace = true, features = ["markdown"] }
 hermes-model.workspace = true
+hermes-platform.workspace = true
 hermes-gateway.workspace = true
 hermes-wire.workspace = true
 hermes-text.workspace = true

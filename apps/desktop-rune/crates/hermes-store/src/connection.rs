@@ -336,6 +336,20 @@ pub fn save(registry: &Value, payload: &Map<String, Value>) -> Result<(Value, Va
     Ok((upsert(registry, entry.clone()), entry))
 }
 
+/// Electron `connectionDialFieldsChanged`: whether an edit changes how the entry is dialed (its
+/// address, sign-in, SSH routing, token or headers), as opposed to a rename. A connection in use
+/// is dialed again after such an edit, and only then.
+pub fn dial_fields_changed(before: &Value, after: &Value) -> bool {
+    if before.get("kind") != after.get("kind") {
+        return true;
+    }
+    let fields = ["url", "authMode", "org", "host", "user", "port", "keyPath", "remoteHermesPath", "remoteProfile"];
+    let field = |entry: &Value, name: &str| entry.get(name).filter(|v| !v.is_null()).cloned();
+    fields.iter().any(|name| field(before, name) != field(after, name))
+        || field(before, "token") != field(after, "token")
+        || field(before, "headers") != field(after, "headers")
+}
+
 /// What dialing an entry needs: its token and header values in plaintext.
 pub fn secrets(entry: &Value) -> (Option<String>, Map<String, Value>) {
     let mut headers = Map::new();
@@ -379,6 +393,32 @@ mod tests {
             save(&reg, &obj(json!({"id": "homelab", "kind": "remote", "label": "Renamed"}))).expect("edit");
         assert_eq!(edited["token"], entry["token"]);
         assert_eq!(edited["url"], "http://10.0.0.5:9119");
+    }
+
+    #[test]
+    fn a_rename_keeps_the_dial_and_an_address_token_header_or_route_change_does_not() {
+        let reg = normalize(None);
+        let payload = json!({"kind": "remote", "label": "Lab", "url": "http://lab:1", "token": "tok-1234567890",
+            "headers": {"X-Proxy": "p1"}});
+        let (reg, lab) = save(&reg, &obj(payload)).expect("saved");
+        let edit = |change: Value| {
+            let mut p = obj(json!({"id": "lab", "kind": "remote", "label": "Lab", "headers": {"X-Proxy": null}}));
+            p.extend(obj(change));
+            save(&reg, &p).expect("edited").1
+        };
+        assert!(!dial_fields_changed(&lab, &edit(json!({"label": "Lab renamed"}))), "a rename");
+        assert!(!dial_fields_changed(&lab, &edit(json!({"token": "tok-1234567890"}))), "the same token again");
+        assert!(dial_fields_changed(&lab, &edit(json!({"url": "http://lab:2"}))));
+        assert!(dial_fields_changed(&lab, &edit(json!({"token": "tok-other-123456"}))));
+        assert!(dial_fields_changed(&lab, &edit(json!({"headers": {"X-Proxy": "p2"}}))));
+        assert!(dial_fields_changed(&lab, &edit(json!({"authMode": "oauth"}))));
+        let reg = normalize(None);
+        let (reg, vps) =
+            save(&reg, &obj(json!({"kind": "ssh", "label": "V", "host": "v", "keyPath": "~/k"}))).expect("ssh");
+        let (_, cleared) =
+            save(&reg, &obj(json!({"id": "v", "kind": "ssh", "label": "V", "host": "v", "keyPath": ""})))
+                .expect("cleared");
+        assert!(dial_fields_changed(&vps, &cleared), "a cleared key path routes differently");
     }
 
     #[test]

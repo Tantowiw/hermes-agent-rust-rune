@@ -1990,3 +1990,525 @@ fn a_failure_the_app_found_is_said_in_the_users_language_and_a_log_gets_only_its
         assert!(!shown.contains("rahasia") && !shown.contains("boom") && !shown.contains("words"), "{shown}");
     }
 }
+
+// ── settings: connection management ─────────────────────────────────────────
+
+fn connections_registry() -> Value {
+    json!({
+        "version": 2, "primary": "vps", "launchMode": "primary", "lastUsed": "vps",
+        "connections": [
+            {"id": "local", "kind": "local", "label": "This device", "tokenSet": false, "headerNames": []},
+            {"id": "vps", "kind": "ssh", "label": "VPS", "host": "vps.example", "user": "ubuntu", "port": 22,
+             "tokenSet": false, "headerNames": []},
+            {"id": "lab", "kind": "remote", "label": "Lab", "url": "https://lab.example", "authMode": "token",
+             "tokenSet": true, "tokenPreview": "...123456", "headerNames": ["X-Proxy"]},
+            {"id": "sealed", "kind": "remote", "label": "Sealed", "url": "https://sealed.example", "authMode": "token",
+             "tokenSet": false, "tokenSealed": true, "headerNames": []},
+            {"id": "cloud", "kind": "cloud", "label": "Awan", "url": "https://cloud.example", "authMode": "oauth",
+             "tokenSet": false, "headerNames": []}
+        ],
+        "quarantined": []
+    })
+}
+
+fn registry_state() -> State {
+    let mut state = State::default();
+    step(&mut state, Event::ConnectionRegistryLoaded { registry: connections_registry() });
+    state
+}
+
+fn field(state: &mut State, field: &str, value: &str) {
+    step(state, Event::ConnectionField { field: field.into(), value: value.into() });
+}
+
+fn touch(state: &mut State, header: Option<usize>, empty: bool) {
+    let field = if header.is_some() { "header" } else { "token" };
+    step(state, Event::ConnectionSecretTouched { field: field.into(), header, empty });
+}
+
+fn open(state: &mut State, id: &str) {
+    let kind = if id == "vps" { EditorKind::Ssh } else { EditorKind::Remote };
+    step(state, Event::OpenConnectionEditor { id: Some(id.into()), kind });
+}
+
+/// Save with `secrets`; the one store command it asks for, or a panic naming the form's errors.
+fn save_command(state: &mut State, secrets: ConnectionSecrets) -> (u64, Map<String, Value>) {
+    let out = step(state, Event::SaveConnection { secrets });
+    match out.as_slice() {
+        [Command::SaveConnection { generation, payload }] => (*generation, payload.clone()),
+        _ => panic!("no save: {out:?} errors={:?}", state.connection_center.editor.as_ref().map(|e| e.errors.clone())),
+    }
+}
+
+fn form_errors(state: &State) -> Vec<String> {
+    state.connection_center.editor.as_ref().map(|e| e.errors.keys().cloned().collect()).unwrap_or_default()
+}
+
+/// The shared store with real secrets behind `connections_registry`'s VPS and Lab entries: what a
+/// payload does is judged by the store's own save, as the bridge runs it.
+fn stored_registry() -> Value {
+    hermes_store::registry::normalize(Some(&json!({"version": 2, "primary": "local", "connections": [
+        {"id": "vps", "kind": "ssh", "label": "VPS", "host": "vps.example", "user": "ubuntu", "port": 22,
+         "keyPath": "~/.ssh/old_key", "remoteHermesPath": "/opt/hermes", "remoteProfile": "ops"},
+        {"id": "lab", "kind": "remote", "label": "Lab", "url": "https://lab.example", "authMode": "token",
+         "token": {"encoding": "plain", "value": "tok-0123456789"},
+         "headers": {"X-Proxy": {"encoding": "plain", "value": "proxy-secret"}}}
+    ]})))
+}
+
+fn stored_state(raw: &Value) -> State {
+    let mut state = State::default();
+    let registry = hermes_store::connection::public_registry(raw);
+    step(&mut state, Event::ConnectionRegistryLoaded { registry });
+    state
+}
+
+#[test]
+fn navigation_to_settings_and_back_is_model_state_and_leaves_no_banner_behind() {
+    let mut state = registry_state();
+    assert_eq!(state.route, Route::Chat);
+    step(&mut state, Event::Navigate { route: Route::Settings(SettingsPage::Connections) });
+    assert_eq!(state.route, Route::Settings(SettingsPage::Connections));
+    let out = step(&mut state, Event::SetPrimaryConnection { id: "lab".into() });
+    let [Command::SetPrimaryConnection { generation, .. }] = out.as_slice() else { panic!("{out:?}") };
+    step(&mut state, Event::ConnectionStoreAnswered { generation: *generation, result: Ok(()) });
+    assert!(state.connection_center.banner.is_some());
+    step(&mut state, Event::Navigate { route: Route::Chat });
+    assert_eq!(state.route, Route::Chat);
+    step(&mut state, Event::Navigate { route: Route::Settings(SettingsPage::Connections) });
+    assert!(state.connection_center.banner.is_none(), "a banner is said once, not on every return");
+}
+
+#[test]
+fn an_empty_ssh_form_is_validated_per_field_and_saves_nothing() {
+    let mut state = registry_state();
+    step(&mut state, Event::OpenConnectionEditor { id: None, kind: EditorKind::Ssh });
+    let out = step(&mut state, Event::SaveConnection { secrets: ConnectionSecrets::default() });
+    assert!(out.is_empty(), "{out:?}");
+    let editor = state.connection_center.editor.as_ref().expect("the form stays open");
+    assert_eq!(editor.errors["label"].name(), "conn.error.label_required");
+    assert_eq!(editor.errors["host"].name(), "conn.error.host_required");
+}
+
+#[test]
+fn a_valid_ssh_save_is_one_store_command_and_success_closes_the_form() {
+    let mut state = registry_state();
+    step(&mut state, Event::OpenConnectionEditor { id: None, kind: EditorKind::Ssh });
+    field(&mut state, "label", "Work VPS");
+    field(&mut state, "host", "work.example");
+    field(&mut state, "user", "ubuntu");
+    field(&mut state, "port", "2222");
+    field(&mut state, "keyPath", "~/.ssh/work");
+    field(&mut state, "remoteHermesPath", "~/bin/hermes");
+    field(&mut state, "remoteProfile", "ops");
+    let (generation, payload) = save_command(&mut state, ConnectionSecrets::default());
+    assert_eq!(payload["kind"], json!("ssh"));
+    assert_eq!(payload["host"], json!("work.example"));
+    assert_eq!(payload["port"], json!(2222));
+    assert!(!payload.contains_key("token"));
+    assert!(state.connection_center.editor.is_some(), "the answer closes it, not the ask");
+    let out = step(&mut state, Event::ConnectionStoreAnswered { generation, result: Ok(()) });
+    assert!(out.is_empty());
+    assert!(state.connection_center.editor.is_none());
+    assert_eq!(state.connection_center.banner.as_ref().map(|(ok, _)| *ok), Some(true));
+}
+
+#[test]
+fn clearing_an_optional_ssh_field_clears_it_in_the_store() {
+    let raw = stored_registry();
+    let mut state = stored_state(&raw);
+    open(&mut state, "vps");
+    for f in ["user", "keyPath", "remoteHermesPath", "remoteProfile"] {
+        field(&mut state, f, "");
+    }
+    let (_, payload) = save_command(&mut state, ConnectionSecrets::default());
+    let (_, entry) = hermes_store::connection::save(&raw, &payload).expect("saved");
+    for f in ["user", "keyPath", "remoteHermesPath", "remoteProfile"] {
+        assert_eq!(entry.get(f), None, "the user cleared {f}: {entry}");
+    }
+    assert_eq!(entry["host"], "vps.example");
+}
+
+#[test]
+fn a_store_refusal_lands_on_the_field_it_is_about() {
+    let mut state = registry_state();
+    step(&mut state, Event::OpenConnectionEditor { id: None, kind: EditorKind::Ssh });
+    field(&mut state, "label", "vps");
+    field(&mut state, "host", "other.example");
+    assert!(step(&mut state, Event::SaveConnection { secrets: ConnectionSecrets::default() }).is_empty());
+    assert_eq!(state.connection_center.editor.as_ref().unwrap().errors["label"].name(), "conn.error.duplicate_label");
+
+    // Another name, the same host: the address is what collides.
+    field(&mut state, "label", "Second VPS");
+    field(&mut state, "host", "vps.example");
+    field(&mut state, "user", "ubuntu");
+    assert!(step(&mut state, Event::SaveConnection { secrets: ConnectionSecrets::default() }).is_empty());
+    let errors = &state.connection_center.editor.as_ref().unwrap().errors;
+    assert_eq!(errors.keys().collect::<Vec<_>>(), ["host"], "{errors:?}");
+    assert_eq!(errors["host"].name(), "conn.error.duplicate_address");
+
+    // A name over the store's limit is about the name, not the address.
+    step(&mut state, Event::OpenConnectionEditor { id: None, kind: EditorKind::Remote });
+    field(&mut state, "label", &"x".repeat(80));
+    field(&mut state, "url", "https://new.example");
+    touch(&mut state, None, false);
+    let secrets = ConnectionSecrets { token: Some(Sensitive("tok-abcdefghij".into())), headers: vec![] };
+    assert!(step(&mut state, Event::SaveConnection { secrets }).is_empty());
+    assert_eq!(form_errors(&state), ["label"]);
+}
+
+#[test]
+fn a_store_write_failure_stays_on_the_form_that_asked() {
+    let mut state = registry_state();
+    step(&mut state, Event::OpenConnectionEditor { id: None, kind: EditorKind::Ssh });
+    field(&mut state, "label", "Other VPS");
+    field(&mut state, "host", "other.example");
+    let (generation, _) = save_command(&mut state, ConnectionSecrets::default());
+    step(&mut state, Event::ConnectionStoreAnswered { generation, result: Err(Failure::new("the store is locked")) });
+    let editor = state.connection_center.editor.as_ref().expect("the form stays open");
+    assert_eq!(editor.errors["form"].name(), "conn.error.save_failed");
+}
+
+#[test]
+fn a_save_answer_reaches_only_the_editor_that_asked() {
+    let raw = stored_registry();
+    // Saved: it does not close another entry's editor the user opened meanwhile.
+    let mut state = stored_state(&raw);
+    open(&mut state, "vps");
+    let (generation, _) = save_command(&mut state, ConnectionSecrets::default());
+    step(&mut state, Event::CloseConnectionEditor);
+    open(&mut state, "lab");
+    field(&mut state, "label", "Lab renamed");
+    step(&mut state, Event::ConnectionStoreAnswered { generation, result: Ok(()) });
+    let editor = state.connection_center.editor.as_ref().expect("the Lab editor stays open");
+    assert_eq!(editor.label, "Lab renamed", "and keeps what was typed");
+    assert_eq!(state.connection_center.banner.as_ref().map(|(ok, _)| *ok), Some(true), "it is said, as a banner");
+
+    // Failed: the failure is not shown on that other form.
+    let mut state = stored_state(&raw);
+    open(&mut state, "vps");
+    let (generation, _) = save_command(&mut state, ConnectionSecrets::default());
+    step(&mut state, Event::CloseConnectionEditor);
+    open(&mut state, "lab");
+    step(&mut state, Event::ConnectionStoreAnswered { generation, result: Err(Failure::new("disk full")) });
+    assert!(form_errors(&state).is_empty(), "{:?}", form_errors(&state));
+    assert_eq!(state.connection_center.banner.as_ref().map(|(ok, _)| *ok), Some(false));
+
+    // The same entry opened again is another editor too.
+    let mut state = stored_state(&raw);
+    open(&mut state, "vps");
+    let (generation, _) = save_command(&mut state, ConnectionSecrets::default());
+    step(&mut state, Event::CloseConnectionEditor);
+    open(&mut state, "vps");
+    step(&mut state, Event::ConnectionStoreAnswered { generation, result: Ok(()) });
+    assert!(state.connection_center.editor.is_some());
+}
+
+#[test]
+fn a_second_save_while_one_is_written_asks_nothing() {
+    let mut state = registry_state();
+    step(&mut state, Event::OpenConnectionEditor { id: None, kind: EditorKind::Ssh });
+    field(&mut state, "label", "New");
+    field(&mut state, "host", "new.example");
+    let (generation, _) = save_command(&mut state, ConnectionSecrets::default());
+    assert!(state.connection_center.saving());
+    assert!(step(&mut state, Event::SaveConnection { secrets: ConnectionSecrets::default() }).is_empty());
+    step(&mut state, Event::ConnectionStoreAnswered { generation, result: Err(Failure::new("busy")) });
+    assert!(!state.connection_center.saving());
+    save_command(&mut state, ConnectionSecrets::default());
+}
+
+#[test]
+fn secrets_reach_only_the_save_payload_and_never_print_or_stay_in_state() {
+    let mut state = registry_state();
+    step(&mut state, Event::OpenConnectionEditor { id: None, kind: EditorKind::Remote });
+    field(&mut state, "label", "Remote");
+    field(&mut state, "url", "https://remote.example");
+    touch(&mut state, None, false);
+    step(&mut state, Event::ConnectionHeaderAdd);
+    step(&mut state, Event::ConnectionHeaderName { index: 0, name: "X-Edge".into() });
+    touch(&mut state, Some(0), false);
+    let secrets = ConnectionSecrets {
+        token: Some(Sensitive("super-secret-token".into())),
+        headers: vec![(0, Sensitive("edge-secret-value".into()))],
+    };
+    let event = Event::SaveConnection { secrets: secrets.clone() };
+    let printed = format!("{event:?}");
+    for leak in ["super-secret-token", "edge-secret-value", "18", "17"] {
+        assert!(!printed.contains(leak), "neither a secret nor its length: {printed}");
+    }
+    let (_, payload) = save_command(&mut state, secrets);
+    assert_eq!(payload["token"], json!("super-secret-token"));
+    assert_eq!(payload["headers"], json!({"X-Edge": "edge-secret-value"}));
+    let printed = format!("{:?}", Command::SaveConnection { generation: 1, payload });
+    assert!(!printed.contains("super-secret-token") && !printed.contains("edge-secret-value"), "{printed}");
+    let printed = format!("{state:?}");
+    assert!(!printed.contains("super-secret-token"), "{printed}");
+}
+
+#[test]
+fn a_sealed_token_is_never_rewritten_and_a_typed_one_replaces_it() {
+    let mut state = registry_state();
+    open(&mut state, "sealed");
+    assert_eq!(state.connection_center.editor.as_ref().unwrap().token, SecretState::Sealed);
+    let (_, payload) = save_command(&mut state, ConnectionSecrets::default());
+    assert!(
+        !payload.contains_key("token"),
+        "leaving the field empty preserves the sealed envelope verbatim: {payload:?}"
+    );
+
+    let mut state = registry_state();
+    open(&mut state, "sealed");
+    touch(&mut state, None, false);
+    let secrets = ConnectionSecrets { token: Some(Sensitive("replacement".into())), headers: Vec::new() };
+    let (_, payload) = save_command(&mut state, secrets);
+    assert_eq!(payload["token"], json!("replacement"));
+}
+
+#[test]
+fn a_token_field_typed_into_and_emptied_again_keeps_the_saved_token() {
+    for id in ["sealed", "lab"] {
+        let mut state = registry_state();
+        open(&mut state, id);
+        field(&mut state, "label", "Renamed");
+        // One character typed and deleted again: the field is empty, the saved token still there.
+        touch(&mut state, None, false);
+        touch(&mut state, None, true);
+        let (_, payload) = save_command(&mut state, ConnectionSecrets::default());
+        assert!(!payload.contains_key("token"), "{id}: {payload:?}");
+    }
+    // With nothing saved, an emptied field is still a missing token.
+    let mut state = registry_state();
+    step(&mut state, Event::OpenConnectionEditor { id: None, kind: EditorKind::Remote });
+    field(&mut state, "label", "New");
+    field(&mut state, "url", "https://new.example");
+    touch(&mut state, None, false);
+    touch(&mut state, None, true);
+    assert!(step(&mut state, Event::SaveConnection { secrets: ConnectionSecrets::default() }).is_empty());
+    assert_eq!(form_errors(&state), ["token"]);
+}
+
+#[test]
+fn headers_keep_replace_and_drop_through_the_shared_store_contract() {
+    let mut state = registry_state();
+    open(&mut state, "lab");
+    assert_eq!(state.connection_center.editor.as_ref().unwrap().headers.len(), 1);
+    // Untouched: null for the same name means keep the stored envelope.
+    let (_, payload) = save_command(&mut state, ConnectionSecrets::default());
+    assert_eq!(payload["headers"], json!({"X-Proxy": null}));
+
+    let mut state = registry_state();
+    open(&mut state, "lab");
+    touch(&mut state, Some(0), false);
+    let secrets = ConnectionSecrets { token: None, headers: vec![(0, Sensitive("new-header".into()))] };
+    let (_, payload) = save_command(&mut state, secrets);
+    assert_eq!(payload["headers"], json!({"X-Proxy": "new-header"}));
+
+    let mut state = registry_state();
+    open(&mut state, "lab");
+    step(&mut state, Event::ConnectionHeaderRemove { index: 0 });
+    let (_, payload) = save_command(&mut state, ConnectionSecrets::default());
+    assert_eq!(payload["headers"], json!({}), "a missing name clears the stored header");
+}
+
+#[test]
+fn a_renamed_stored_header_needs_its_value_again_and_keeps_it_when_renamed_back() {
+    let raw = stored_registry();
+    let mut state = stored_state(&raw);
+    open(&mut state, "lab");
+    step(&mut state, Event::ConnectionHeaderName { index: 0, name: "X-Proxy-Token".into() });
+    assert!(step(&mut state, Event::SaveConnection { secrets: ConnectionSecrets::default() }).is_empty());
+    let editor = state.connection_center.editor.as_ref().unwrap();
+    assert_eq!(editor.errors["header-0"].name(), "conn.error.header_retype");
+
+    // Typed again: saved under the new name, with the new value.
+    touch(&mut state, Some(0), false);
+    let secrets = ConnectionSecrets { token: None, headers: vec![(0, Sensitive("proxy-secret-2".into()))] };
+    let (_, payload) = save_command(&mut state, secrets);
+    let (_, entry) = hermes_store::connection::save(&raw, &payload).expect("saved");
+    assert_eq!(entry["headers"], json!({"X-Proxy-Token": {"encoding": "plain", "value": "proxy-secret-2"}}));
+
+    // Renamed back to its stored name: the stored value is kept again.
+    let mut state = stored_state(&raw);
+    open(&mut state, "lab");
+    step(&mut state, Event::ConnectionHeaderName { index: 0, name: "X-Other".into() });
+    step(&mut state, Event::ConnectionHeaderName { index: 0, name: "X-Proxy".into() });
+    let (_, payload) = save_command(&mut state, ConnectionSecrets::default());
+    let (_, entry) = hermes_store::connection::save(&raw, &payload).expect("saved");
+    assert_eq!(entry["headers"]["X-Proxy"]["value"], "proxy-secret");
+}
+
+#[test]
+fn a_header_name_the_store_does_not_admit_is_refused_on_its_row_before_anything_is_saved() {
+    for name in ["Authorization", "Cookie", "My Header", "x-hermes-session-token"] {
+        let mut state = registry_state();
+        open(&mut state, "lab");
+        step(&mut state, Event::ConnectionHeaderAdd);
+        step(&mut state, Event::ConnectionHeaderName { index: 1, name: name.into() });
+        touch(&mut state, Some(1), false);
+        let secrets = ConnectionSecrets { token: None, headers: vec![(1, Sensitive("header-value".into()))] };
+        assert!(step(&mut state, Event::SaveConnection { secrets }).is_empty(), "{name} was saved");
+        let errors = &state.connection_center.editor.as_ref().unwrap().errors;
+        assert_eq!(errors.get("header-1").map(Msg::name), Some("conn.error.header_invalid"), "{name}: {errors:?}");
+    }
+}
+
+#[test]
+fn a_blank_header_row_is_left_out_and_a_value_without_a_name_is_refused() {
+    let mut state = registry_state();
+    step(&mut state, Event::OpenConnectionEditor { id: None, kind: EditorKind::Remote });
+    field(&mut state, "label", "OAuth box");
+    field(&mut state, "url", "https://oauth-box.example");
+    step(&mut state, Event::ConnectionHeaderAdd);
+    field(&mut state, "authMode", "oauth");
+    let (_, payload) = save_command(&mut state, ConnectionSecrets::default());
+    assert_eq!(payload["headers"], json!({}));
+
+    let mut state = registry_state();
+    open(&mut state, "lab");
+    step(&mut state, Event::ConnectionHeaderAdd);
+    touch(&mut state, Some(1), false);
+    let secrets = ConnectionSecrets { token: None, headers: vec![(1, Sensitive("orphan-value".into()))] };
+    assert!(step(&mut state, Event::SaveConnection { secrets }).is_empty());
+    assert_eq!(form_errors(&state), ["header-1"]);
+}
+
+#[test]
+fn an_oauth_remote_keeps_and_sends_its_headers() {
+    let raw = stored_registry();
+    let mut state = stored_state(&raw);
+    open(&mut state, "lab");
+    field(&mut state, "authMode", "oauth");
+    step(&mut state, Event::ConnectionHeaderAdd);
+    step(&mut state, Event::ConnectionHeaderName { index: 1, name: "CF-Access-Client-Id".into() });
+    touch(&mut state, Some(1), false);
+    let secrets = ConnectionSecrets { token: None, headers: vec![(1, Sensitive("client-id".into()))] };
+    let (_, payload) = save_command(&mut state, secrets);
+    let (_, entry) = hermes_store::connection::save(&raw, &payload).expect("saved");
+    assert_eq!(entry["authMode"], "oauth");
+    assert_eq!(entry.get("token"), None, "an OAuth entry holds no session token");
+    let mut names: Vec<&String> = entry["headers"].as_object().expect("headers").keys().collect();
+    names.sort();
+    assert_eq!(names, ["CF-Access-Client-Id", "X-Proxy"]);
+}
+
+#[test]
+fn cloud_and_this_device_open_no_editor() {
+    let mut state = registry_state();
+    for id in ["cloud", "local", "gone"] {
+        step(&mut state, Event::OpenConnectionEditor { id: Some(id.into()), kind: EditorKind::Remote });
+        assert!(state.connection_center.editor.is_none(), "{id} opened an editor");
+    }
+}
+
+#[test]
+fn remove_primary_launch_mode_and_tests_have_generations_and_stale_answers_are_ignored() {
+    let mut state = registry_state();
+    step(&mut state, Event::AskRemoveConnection { id: "lab".into() });
+    assert_eq!(state.connection_center.confirm_remove.as_deref(), Some("lab"));
+    step(&mut state, Event::CancelRemoveConnection);
+    assert!(state.connection_center.confirm_remove.is_none());
+
+    step(&mut state, Event::AskRemoveConnection { id: "lab".into() });
+    let out = step(&mut state, Event::RemoveConnection { id: "lab".into() });
+    let [Command::RemoveConnection { generation: removed, id }] = out.as_slice() else { panic!("{out:?}") };
+    let removed = *removed;
+    assert_eq!(id, "lab");
+    assert!(state.connection_center.confirm_remove.is_none());
+    step(&mut state, Event::ConnectionStoreAnswered { generation: removed, result: Ok(()) });
+    assert!(state.connection_center.banner.is_some());
+
+    let out = step(&mut state, Event::SetPrimaryConnection { id: "vps".into() });
+    assert!(matches!(out.as_slice(), [Command::SetPrimaryConnection { .. }]));
+    let out = step(&mut state, Event::SetLaunchMode { mode: "last-used".into() });
+    assert!(matches!(out.as_slice(), [Command::SetLaunchMode { .. }]));
+
+    let passed = || Ok(ConnectionTest { transport: "ssh".into(), detail: None });
+    let out = step(&mut state, Event::TestConnection { id: "vps".into() });
+    let [Command::TestConnection { generation, id }] = out.as_slice() else { panic!("{out:?}") };
+    let generation = *generation;
+    assert_eq!(id, "vps");
+    // A generation that was issued, but for the store (its answer came already), is no test's.
+    step(&mut state, Event::ConnectionTested { generation: removed, id: "vps".into(), result: passed() });
+    assert!(!state.connection_center.tests.contains_key("vps"), "another operation's generation changes nothing");
+    step(&mut state, Event::ConnectionTested { generation, id: "vps".into(), result: passed() });
+    assert!(state.connection_center.tests.contains_key("vps"));
+    // The same answer again (its generation is spent) changes nothing either.
+    let failed = Err(Failure::new("late"));
+    step(&mut state, Event::ConnectionTested { generation, id: "vps".into(), result: failed });
+    assert!(state.connection_center.tests["vps"].is_ok(), "a spent generation changes nothing");
+}
+
+#[test]
+fn opening_or_saving_an_entry_invalidates_its_test_passed_or_in_flight() {
+    let passed = || Ok(ConnectionTest { transport: "ssh".into(), detail: None });
+    let mut state = registry_state();
+    let out = step(&mut state, Event::TestConnection { id: "vps".into() });
+    let [Command::TestConnection { generation, .. }] = out.as_slice() else { panic!("{out:?}") };
+    step(&mut state, Event::ConnectionTested { generation: *generation, id: "vps".into(), result: passed() });
+    assert!(state.connection_center.tests.contains_key("vps"));
+    open(&mut state, "vps");
+    assert!(
+        !state.connection_center.tests.contains_key("vps"),
+        "a pass for the old payload is not claimed for the edit"
+    );
+
+    // A test of the old settings still running when the edit is saved: its answer is not shown.
+    let mut state = registry_state();
+    let out = step(&mut state, Event::TestConnection { id: "vps".into() });
+    let [Command::TestConnection { generation: tested, .. }] = out.as_slice() else { panic!("{out:?}") };
+    let tested = *tested;
+    open(&mut state, "vps");
+    field(&mut state, "host", "other.example");
+    let (saved, _) = save_command(&mut state, ConnectionSecrets::default());
+    step(&mut state, Event::ConnectionStoreAnswered { generation: saved, result: Ok(()) });
+    assert!(!state.connection_center.testing_id("vps"));
+    step(&mut state, Event::ConnectionTested { generation: tested, id: "vps".into(), result: passed() });
+    assert!(!state.connection_center.tests.contains_key("vps"), "a pass for the old host is not shown for the new one");
+}
+
+#[test]
+fn oauth_work_is_one_at_a_time_per_connection_and_a_sign_in_can_be_cancelled() {
+    let mut state = registry_state();
+    let out = step(&mut state, Event::OAuthSignIn { id: "lab".into() });
+    assert!(matches!(out.as_slice(), [Command::OAuthSignIn { id }] if id == "lab"));
+    assert_eq!(state.connection_center.oauth["lab"], OAuthWork::SignIn);
+    assert!(step(&mut state, Event::OAuthSignIn { id: "lab".into() }).is_empty(), "one sign-in at a time");
+    assert!(step(&mut state, Event::OAuthSignOut { id: "lab".into() }).is_empty());
+    let out = step(&mut state, Event::OAuthCancel { id: "lab".into() });
+    assert!(matches!(out.as_slice(), [Command::OAuthCancel { id }] if id == "lab"));
+    assert_eq!(state.connection_center.oauth["lab"], OAuthWork::Cancelling);
+    assert!(step(&mut state, Event::OAuthCancel { id: "lab".into() }).is_empty(), "asked once");
+    let cancelled = Failure::said(hermes_text::msg!("conn.oauth.cancelled"), "the sign-in was cancelled");
+    step(&mut state, Event::OAuthProgress { id: "lab".into(), action: "sign-in".into(), result: Err(cancelled) });
+    assert!(!state.connection_center.oauth.contains_key("lab"));
+    let (ok, said) = state.connection_center.banner.clone().expect("said");
+    assert!(!ok && said.name() == Some("conn.oauth.cancelled"));
+    // Nothing to cancel once it ended.
+    assert!(step(&mut state, Event::OAuthCancel { id: "lab".into() }).is_empty());
+}
+
+#[test]
+fn an_edit_that_changes_how_the_connection_in_use_is_dialed_dials_it_again() {
+    let mut state = registry_state();
+    step(&mut state, Event::ConnectionsLoaded { connections: Vec::new(), last_used: None });
+    step(&mut state, Event::SelectConnection { connection_id: Some("lab".into()) });
+    ready(&mut state);
+    let epoch = state.epoch();
+    open(&mut state, "lab");
+
+    // Another entry's dial material: the gateway in use stays.
+    assert!(step(&mut state, Event::ConnectionDialChanged { id: "vps".into() }).is_empty());
+    assert_eq!(state.epoch(), epoch);
+
+    let out = step(&mut state, Event::ConnectionDialChanged { id: "lab".into() });
+    let [Command::Connect { epoch: dialed, connection_id, remember }] = out.as_slice() else { panic!("{out:?}") };
+    assert_eq!((*dialed, connection_id.as_deref(), *remember), (epoch + 1, Some("lab"), false));
+    assert_eq!(state.epoch(), epoch + 1, "the old gateway's late answers are ignored");
+    assert_eq!(state.status, None, "the status is the new dial's");
+    assert!(state.connection_center.editor.is_some(), "Settings carries over");
+    assert!(state.connections_registry.is_some());
+    // An event of the gateway it left changes nothing.
+    step(&mut state, Event::Gateway { epoch, event: GatewayEvent::Status(Status::Ready) });
+    assert_eq!(state.status, None);
+}

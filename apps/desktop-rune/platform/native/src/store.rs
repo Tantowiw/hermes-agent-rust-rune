@@ -53,6 +53,18 @@ pub struct DialSnapshot {
     pub tokens: Sensitive<Option<Value>>,
 }
 
+/// One saved connection, as [`Stores::save_connection`] stored it. No `Debug`: the registry holds
+/// the secrets.
+#[derive(Clone, PartialEq)]
+pub struct SavedConnection {
+    /// The entry without its secrets.
+    pub entry: Value,
+    /// The registry after the write (secrets included).
+    pub registry: Value,
+    /// It was an edit that changes how the entry is dialed ([`connection::dial_fields_changed`]).
+    pub dial_changed: bool,
+}
+
 /// The three stores beside one root Hermes home.
 #[derive(Clone, Debug)]
 pub struct Stores {
@@ -120,17 +132,32 @@ impl Stores {
         Ok(with_revision(registry::normalize(read.value().as_ref()), read.revision()))
     }
 
-    /// Create or edit one connection (Electron `saveRegistryConnection`). Returns the public entry
-    /// as stored, and the registry.
-    pub fn save_connection(&self, payload: &Map<String, Value>) -> Result<(Value, Value), StoreError> {
+    /// Create or edit one connection (Electron `saveRegistryConnection`), judged against the
+    /// registry under the lock.
+    pub fn save_connection(&self, payload: &Map<String, Value>) -> Result<SavedConnection, StoreError> {
         let mut saved_id = Value::Null;
+        let mut dial_changed = false;
         let reg = self.mutate(|current| {
             let (updated, entry) = connection::save(current, payload)?;
             saved_id = entry["id"].clone();
+            dial_changed = registry::connections(current)
+                .iter()
+                .find(|c| c["id"] == saved_id)
+                .is_some_and(|before| connection::dial_fields_changed(before, &entry));
             Ok(updated)
         })?;
         let stored = registry::connections(&reg).iter().find(|c| c["id"] == saved_id).cloned().unwrap_or_default();
-        Ok((connection::public_connection(&stored), reg))
+        Ok(SavedConnection { entry: connection::public_connection(&stored), registry: reg, dial_changed })
+    }
+
+    /// The oauth-mode entries of `registry` holding a sign-in issued by the address they name now.
+    pub fn signed_in(&self, registry: &Value) -> Result<Vec<String>, StoreError> {
+        let doc = TokenDoc::from_read(&read_file(&self.tokens_path(), TOKENS)?);
+        Ok(registry::connections(registry)
+            .iter()
+            .filter(|entry| entry["authMode"] == "oauth" && doc.tokens_of(entry).is_some())
+            .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+            .collect())
     }
 
     pub fn remove_connection(&self, id: &str) -> Result<Value, StoreError> {

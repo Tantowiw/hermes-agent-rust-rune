@@ -47,20 +47,26 @@ macro_rules! tn {
 pub mod chat;
 pub mod composer;
 pub mod connection;
+pub mod forms;
 pub mod model_menu;
 pub mod prompts;
 pub mod scenes;
+pub mod settings;
 pub mod sidebar;
 pub mod transcript;
 pub mod widgets;
 
 use hermes_model::edits::Edit;
-use hermes_model::{Command, Event, State, step};
+use hermes_model::{Command, ConnectionSecrets, EditorKind, Event, Route, SettingsPage, State, step};
 use hermes_text::{Text, Translator};
 use rune::tok;
 use rune::{Cx, El, TextEdit, col, row, text};
 use rune_kit::MarkdownStyle;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+const STORE_KEY_PATH: &str = "keyPath"; // i18n-ok: shared store field name
+const STORE_REMOTE_HERMES_PATH: &str = "remoteHermesPath"; // i18n-ok: shared store field name
+const STORE_REMOTE_PROFILE: &str = "remoteProfile"; // i18n-ok: shared store field name
 
 /// Where the model's commands go and its events come from (the desktop's bridge; a fake in
 /// tests and scenes).
@@ -91,6 +97,19 @@ pub enum Menu {
 pub struct RenameDraft {
     pub session_id: String,
     pub edit: TextEdit,
+}
+
+/// What the connection editor's fields hold in the view. Public fields mirror the model on every
+/// change; secure values live only here (Rune zeroizes secure `TextEdit`s on drop) until Save
+/// packs them into the save event.
+#[derive(Default)]
+pub struct ConnectionFormUi {
+    pub fields: BTreeMap<String, TextEdit>,
+    pub secrets: BTreeMap<String, TextEdit>,
+    pub revealed: BTreeSet<String>,
+    /// The editor (its serial) these fields were filled for, so a refresh does not move the caret
+    /// by refilling them.
+    pub editor: Option<u64>,
 }
 
 /// The app's whole state: the model and what only the view needs.
@@ -124,10 +143,20 @@ pub struct App {
     pub moved: bool,
     /// What the prompt cards hold: picks, typed answers, hidden fields.
     pub prompt_ui: prompts::PromptUi,
+    /// The native connection editor's fields and secure values.
+    pub connection_form: ConnectionFormUi,
+    /// On a narrow Settings page: the subpage list, rather than the subpage, is on screen.
+    pub settings_nav: bool,
+    /// The form dropdown currently expanded (`forms::dropdown`).
+    pub dropdown_open: Option<String>,
+    /// The title last handed to the window shell.
+    pub window_title: String,
     /// The app's clock in seconds (what [`App::tick`] was last given) and the card at the front
     /// since when: a card that has just come in ignores presses for [`prompts::SETTLE_S`].
     pub clock: f64,
     pub front_card: Option<prompts::FrontCard>,
+    /// Since when (on the app's clock) the confirmation dialog has been up.
+    pub dialog_since: Option<f64>,
     /// A focused field is going away: the next [`App::drive`] drops the focus.
     pub(crate) blur_wanted: bool,
     markdown: [MarkdownStyle; 2],
@@ -155,14 +184,48 @@ impl Default for App {
             pick: 0,
             moved: false,
             prompt_ui: prompts::PromptUi::default(),
+            connection_form: ConnectionFormUi::default(),
+            settings_nav: true,
+            dropdown_open: None,
+            window_title: String::new(),
             clock: 0.0,
             front_card: None,
+            dialog_since: None,
             blur_wanted: false,
             markdown: [MarkdownStyle::neutral(false), MarkdownStyle::neutral(true)],
             outbox: Vec::new(),
             port: None,
         }
     }
+}
+
+/// Move every positional connection-header field after `removed` up one row.
+fn shift_connection_header_fields(form: &mut ConnectionFormUi, removed: usize) {
+    fn shift(map: &mut BTreeMap<String, TextEdit>, prefix: &str, removed: usize) {
+        let mut moved = Vec::new();
+        map.retain(|key, _| {
+            key.strip_prefix(prefix).and_then(|n| n.parse::<usize>().ok()).is_none_or(|index| index != removed)
+        });
+        for (key, edit) in std::mem::take(map) {
+            if let Some(index) = key.strip_prefix(prefix).and_then(|n| n.parse::<usize>().ok()) {
+                let index = if index > removed { index - 1 } else { index };
+                moved.push((format!("{prefix}{index}"), edit));
+            } else {
+                moved.push((key, edit));
+            }
+        }
+        map.extend(moved);
+    }
+    shift(&mut form.fields, "header-name-", removed);
+    shift(&mut form.secrets, "header-secret-", removed);
+    form.revealed = form
+        .revealed
+        .iter()
+        .filter_map(|key| {
+            let index = key.strip_prefix("header-secret-")?.parse::<usize>().ok()?;
+            (index != removed).then(|| format!("header-secret-{}", if index > removed { index - 1 } else { index }))
+        })
+        .collect();
 }
 
 impl App {
@@ -173,6 +236,12 @@ impl App {
     /// Apply what happened; its commands go out on the next [`App::poll`].
     pub fn dispatch(&mut self, event: Event) {
         let languages = matches!(event, Event::LanguagesPreferred { .. });
+        // Rows below a removed header move up one position. Their view fields carry the user's
+        // typing and the secure values, so they move with the row instead of being reassigned to
+        // the wrong header name.
+        if let Event::ConnectionHeaderRemove { index } = &event {
+            shift_connection_header_fields(&mut self.connection_form, *index);
+        }
         let commands = step(&mut self.model, event);
         if languages {
             let tags = self.model.languages.clone();
@@ -181,6 +250,17 @@ impl App {
         self.outbox.extend(commands);
         self.prune_prompt_ui();
         self.note_front();
+        self.sync_connection_form();
+        let dialog = self.model.connection_center.confirm_remove.is_some();
+        if dialog != self.dialog_since.is_some() {
+            self.dialog_since = dialog.then_some(self.clock);
+        }
+    }
+
+    /// The confirmation dialog has been up long enough for its destructive choice to be pressed
+    /// ([`prompts::SETTLE_S`], the cards' settle time).
+    pub fn dialog_settled(&self) -> bool {
+        self.dialog_since.is_some_and(|since| self.clock - since >= prompts::SETTLE_S)
     }
 
     /// Commands not handed to the port yet (tests read them).
@@ -196,6 +276,99 @@ impl App {
     /// The Markdown style for the current theme.
     pub fn markdown(&self) -> &MarkdownStyle {
         &self.markdown[usize::from(self.dark)]
+    }
+
+    /// Fill the editor's view fields when a different editor opens. Existing typing is never
+    /// overwritten by a store refresh. A closed editor takes its typing (secrets wiped on drop)
+    /// and its open dropdown with it.
+    pub fn sync_connection_form(&mut self) {
+        let Some(editor) = &self.model.connection_center.editor else {
+            if self.connection_form.editor.take().is_some() {
+                self.connection_form.fields.clear();
+                self.connection_form.secrets.clear();
+                self.connection_form.revealed.clear();
+                self.dropdown_open = None;
+            }
+            return;
+        };
+        if self.connection_form.editor == Some(editor.serial) {
+            return;
+        }
+        self.connection_form.editor = Some(editor.serial);
+        self.dropdown_open = None;
+        self.connection_form.fields.clear();
+        self.connection_form.secrets.clear();
+        self.connection_form.revealed.clear();
+        let mut put = |name: &str, value: &str| {
+            let mut edit = TextEdit::default();
+            edit.replace_text(value);
+            self.connection_form.fields.insert(name.to_owned(), edit);
+        };
+        put("label", &editor.label);
+        put("host", &editor.host);
+        put("user", &editor.user);
+        put("port", &editor.port);
+        put(STORE_KEY_PATH, &editor.key_path);
+        put(STORE_REMOTE_HERMES_PATH, &editor.remote_hermes_path);
+        put(STORE_REMOTE_PROFILE, &editor.remote_profile);
+        put("url", &editor.url);
+        for (i, header) in editor.headers.iter().enumerate() {
+            put(&format!("header-name-{i}"), &header.name);
+        }
+    }
+
+    pub fn open_connection_editor(&mut self, id: Option<String>, kind: EditorKind) {
+        self.dispatch(Event::OpenConnectionEditor { id, kind });
+    }
+
+    /// The secure values currently typed, by reference only: the model receives them in the save
+    /// event and does not retain them.
+    pub fn connection_secrets(&self) -> ConnectionSecrets {
+        let token = self
+            .connection_form
+            .secrets
+            .get("token")
+            .map(|e| e.text.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .map(hermes_platform::Sensitive);
+        let headers = self
+            .connection_form
+            .secrets
+            .iter()
+            .filter_map(|(key, edit)| {
+                let index = key.strip_prefix("header-secret-")?.parse::<usize>().ok()?;
+                let value = edit.text.trim().to_owned();
+                (!value.is_empty()).then_some((index, hermes_platform::Sensitive(value)))
+            })
+            .collect();
+        ConnectionSecrets { token, headers }
+    }
+
+    pub fn save_connection_editor(&mut self) {
+        let secrets = self.connection_secrets();
+        self.dispatch(Event::SaveConnection { secrets });
+    }
+
+    pub fn navigate(&mut self, route: Route) {
+        self.picker_open = false;
+        self.dropdown_open = None;
+        self.menu = Menu::Closed;
+        self.dispatch(Event::Navigate { route });
+    }
+
+    pub fn open_settings(&mut self, page: SettingsPage) {
+        self.settings_nav = false;
+        self.navigate(Route::Settings(page));
+    }
+
+    /// The window shell's title for the route.
+    pub fn window_title(&self) -> String {
+        match self.model.route {
+            Route::Chat => "Hermes".to_owned(), // i18n-ok: the product's name
+            Route::Settings(page) => {
+                format!("{} — {} — Hermes", crate::settings::page_name(self, page), t!(self, "settingspage.title")) // i18n-ok: window-title punctuation
+            }
+        }
     }
 
     /// The port's events into the model, the model's commands out. Whether anything changed.
@@ -256,6 +429,8 @@ impl App {
             || self.rename.as_ref().is_some_and(|r| composing(&r.edit))
             || self.prompt_ui.other.values().any(composing)
             || self.prompt_ui.secrets.values().any(composing)
+            || self.connection_form.fields.values().any(composing)
+            || self.connection_form.secrets.values().any(composing)
     }
 
     /// Rune keeps Enter and Esc for the input method while a field composes; the keys it moves
@@ -402,8 +577,9 @@ impl App {
 /// window one of the two, with a way back from the session to the list.
 pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
     let t = tok::theme(s.dark);
-    let list_only = s.compact() && (s.show_sessions || s.active().is_none());
-    let session_only = s.compact() && !list_only;
+    let in_settings = matches!(s.model.route, Route::Settings(_));
+    let list_only = !in_settings && s.compact() && (s.show_sessions || s.active().is_none());
+    let session_only = !in_settings && s.compact() && !list_only;
     let sidebar = col()
         .key("sidebar")
         .role("navigation")
@@ -417,7 +593,8 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
         .child(sidebar::session_list(s, cx))
         .child(sidebar::settings(s));
     let sidebar = if list_only { sidebar.w_full() } else { sidebar.w(280.0) };
-    let main = col().key("main").role("main").grow(1.0).min_w(0.0).h_full().fill(t.bg).child(chat::main_pane(s, cx));
+    let content = if in_settings { settings::main_pane(s, cx) } else { chat::main_pane(s, cx) };
+    let main = col().key("main").role("main").grow(1.0).min_w(0.0).h_full().fill(t.bg).child(content);
     let mut root = row()
         .key("window")
         .w_full()
@@ -429,7 +606,7 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
             }
         })
         .on_key_preview(|s: &mut App, ev, _| s.held_by_input_method(ev));
-    if !session_only {
+    if !session_only && !in_settings {
         root = root.child(sidebar);
     }
     if !list_only {
@@ -438,6 +615,9 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
     // After everything else, so it is above it.
     if let Some(popover) = composer::popover(s, cx) {
         root = root.child(popover);
+    }
+    if let Some(dialog) = settings::confirm_remove_overlay(s) {
+        root = root.child(dialog);
     }
     root
 }

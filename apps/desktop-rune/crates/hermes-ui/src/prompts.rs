@@ -192,6 +192,11 @@ impl App {
     /// applied, the clock moves on, and the focus is dropped where it must not move on its own.
     /// Whether anything changed on screen.
     pub fn drive(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        let title = self.window_title();
+        if self.window_title != title {
+            self.window_title = title.clone();
+            tx.set_title(title);
+        }
         let polled = self.poll();
         let (ticked, wake) = self.tick(now);
         if let Some(due) = wake {

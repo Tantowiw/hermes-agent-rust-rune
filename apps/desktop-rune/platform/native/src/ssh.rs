@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -286,41 +287,82 @@ pub(crate) fn stderr_tail(stderr: &str) -> String {
 ///
 /// Every link to the same control socket in this process counts as a holder; the master is asked
 /// to exit when the last one is dropped, so one connection's teardown never cuts another's
-/// socket, forward or ticket channel (Electron's `ssh-control-master-holders.ts`).
+/// socket, forward or ticket channel (Electron's `ssh-control-master-holders.ts`). Every link to
+/// one socket shares one `ensure` lock, and an `ensure` first waits out the `-O exit` a last
+/// holder's drop started: a link made right after a teardown never adopts the dying master.
+///
+/// `ensure` may be dropped anywhere (a probe's deadline drops it): a teardown it was waiting for
+/// stays recorded for the next one, and a master it was still starting is killed with it.
 #[derive(Debug)]
 pub struct SshLink {
     target: SshTarget,
     control_path: PathBuf,
     /// The `ssh` client to run.
     program: PathBuf,
-    /// One `ensure` at a time: two concurrent ones would each start a master.
-    ensuring: tokio::sync::Mutex<()>,
+    /// This control socket's `ensure` lock, shared by every link to it in this process: two
+    /// concurrent `ensure`s would each start a master, and the second would unlink the first
+    /// one's socket, leaving that master running where `-O exit` cannot reach it.
+    ensuring: Arc<tokio::sync::Mutex<()>>,
 }
 
-type Holders = std::collections::HashMap<PathBuf, usize>;
+/// One control socket as this process knows it.
+#[derive(Default)]
+struct Socket {
+    /// Live links to it.
+    holders: usize,
+    ensuring: Arc<tokio::sync::Mutex<()>>,
+    /// The `ssh -O exit`s last holders' drops started and nobody has seen finish yet.
+    exiting: Vec<std::process::Child>,
+    /// Last holders' drops between deciding to ask for an exit and recording it (the process is
+    /// started outside the registry lock).
+    closing: usize,
+}
 
-/// Links per control socket in this process.
-static HOLDERS: std::sync::Mutex<Option<Holders>> = std::sync::Mutex::new(None);
+impl Socket {
+    /// Whether a teardown is still under way (finished exits are reaped).
+    fn tearing_down(&mut self) -> bool {
+        self.exiting.retain_mut(|exit| matches!(exit.try_wait(), Ok(None)));
+        self.closing > 0 || !self.exiting.is_empty()
+    }
+}
 
-fn holders<T>(f: impl FnOnce(&mut Holders) -> T) -> T {
-    let mut guard = HOLDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+type Sockets = std::collections::HashMap<PathBuf, Socket>;
+
+/// Control sockets in this process.
+static SOCKETS: std::sync::Mutex<Option<Sockets>> = std::sync::Mutex::new(None);
+
+fn sockets<T>(f: impl FnOnce(&mut Sockets) -> T) -> T {
+    let mut guard = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     f(guard.get_or_insert_with(Default::default))
 }
 
+/// Forget sockets nobody holds whose teardown is over (or never ran), reaping finished exits.
+fn reap(all: &mut Sockets) {
+    all.retain(|_, socket| socket.tearing_down() || socket.holders > 0);
+}
+
 impl Drop for SshLink {
+    /// The last holder asks the master to exit without waiting (no runtime to wait on here). The
+    /// decision is recorded under the registry lock (`closing`) and the exit once it started, so
+    /// the next `ensure` waits for it; the process itself starts outside the lock.
     fn drop(&mut self) {
-        let last = holders(|h| {
-            let count = h.entry(self.control_path.clone()).or_insert(1);
-            *count = count.saturating_sub(1);
-            let last = *count == 0;
-            if last {
-                h.remove(&self.control_path);
-            }
+        let last = sockets(|all| {
+            reap(all);
+            let socket = all.entry(self.control_path.clone()).or_default();
+            socket.holders = socket.holders.saturating_sub(1);
+            let last = socket.holders == 0;
+            socket.closing += usize::from(last);
             last
         });
-        if last {
-            self.close_now();
+        if !last {
+            return;
         }
+        let exit = self.close_now();
+        sockets(|all| {
+            let socket = all.entry(self.control_path.clone()).or_default();
+            socket.closing -= 1;
+            socket.exiting.extend(exit);
+        });
     }
 }
 
@@ -355,8 +397,33 @@ impl SshLink {
         let hash = Sha256::digest(id.to_string().as_bytes());
         let name: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
         let control_path = control_dir.join(format!("{name}.sock"));
-        holders(|h| *h.entry(control_path.clone()).or_insert(0) += 1);
-        SshLink { target, control_path, program: PathBuf::from("ssh"), ensuring: tokio::sync::Mutex::new(()) }
+        let ensuring = sockets(|all| {
+            reap(all);
+            let socket = all.entry(control_path.clone()).or_default();
+            socket.holders += 1;
+            socket.ensuring.clone()
+        });
+        SshLink { target, control_path, program: PathBuf::from("ssh"), ensuring }
+    }
+
+    /// Wait for the `-O exit`s earlier holders' drops started on this socket (killed if one
+    /// outlasts [`SSH_CONNECT_TIMEOUT`]). Called holding the `ensure` lock, as a holder: no new
+    /// exit can start meanwhile. The exits stay recorded until they are seen finished, so a wait
+    /// that is dropped leaves them for the next one.
+    async fn wait_for_teardown(&self) {
+        let deadline = tokio::time::Instant::now() + SSH_CONNECT_TIMEOUT;
+        let pending = || sockets(|all| all.get_mut(&self.control_path).is_some_and(Socket::tearing_down));
+        while pending() {
+            if tokio::time::Instant::now() >= deadline {
+                let exits = sockets(|all| all.get_mut(&self.control_path).map(|s| std::mem::take(&mut s.exiting)));
+                for mut exit in exits.unwrap_or_default() {
+                    let _ = exit.kill();
+                    let _ = exit.wait();
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Run this `ssh` client instead of the one on `PATH`.
@@ -501,6 +568,7 @@ impl SshLink {
             });
         }
         let _one = self.ensuring.lock().await;
+        self.wait_for_teardown().await;
         self.prepare_control_dir()?;
         let alive = self.run(self.control("check", &[]), SSH_CONNECT_TIMEOUT).await.is_ok_and(|o| o.status.success());
         if alive && self.script("exit 0").await.is_ok_and(|o| o.status.success()) {
@@ -515,7 +583,10 @@ impl SshLink {
         // are moved to /dev/null by ssh, but stdout is null here anyway and only the exit matters.
         let mut master = self.ssh();
         master.arg("-M").arg("-N").arg("-f").args(self.options()).arg("--").arg(self.target.destination());
-        master.stdout(Stdio::null()).stderr(Stdio::piped());
+        // An `ensure` dropped while it connects takes the client with it: killed before it forks
+        // the master, there is none to hold. (Once forked, it has exited, and the master is this
+        // socket's, which the last holder's drop closes.)
+        master.stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut child = master
             .spawn()
             .map_err(|e| SshError { kind: SshErrorKind::Unknown, message: format!("cannot run ssh: {e}") })?;
@@ -600,12 +671,12 @@ impl SshLink {
         let _ = self.run(self.control("exit", &[]), SSH_CONNECT_TIMEOUT).await;
     }
 
-    /// Ask the master to exit, without waiting (the last holder's drop).
-    fn close_now(&self) {
+    /// Ask the master to exit, without waiting (the last holder's drop); the running `ssh -O exit`.
+    fn close_now(&self) -> Option<std::process::Child> {
         let mut cmd = std::process::Command::new(&self.program);
         cmd.arg("-O").arg("exit").args(self.options()).arg("--").arg(self.target.destination());
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let _ = cmd.spawn();
+        cmd.spawn().ok()
     }
 
     /// The `hermes` to run on the host: `explicit` when it is executable there (else an error

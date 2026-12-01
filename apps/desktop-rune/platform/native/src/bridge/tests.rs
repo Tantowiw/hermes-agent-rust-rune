@@ -104,6 +104,46 @@ fn the_picker_lists_every_saved_connection_and_opens_what_the_launch_mode_says()
 }
 
 #[test]
+fn settings_hears_whether_an_oauth_entry_is_signed_in_and_never_the_sign_in() {
+    let root = TempRoot::new("signed-in");
+    let stores = Stores::at(&root.0);
+    let save = |payload: serde_json::Value| {
+        stores.save_connection(payload.as_object().expect("object")).expect("saved").entry["id"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let a = save(json!({"kind": "remote", "label": "A", "url": "https://a.example", "authMode": "oauth"})).expect("A");
+    save(json!({"kind": "remote", "label": "B", "url": "https://b.example", "authMode": "oauth"})).expect("B");
+    save(json!({"kind": "remote", "label": "T", "url": "https://t.example", "token": "tok-1234567890"})).expect("T");
+    let set =
+        json!({"accessToken": "at-secret-aaaa", "refreshToken": "rt-secret-aaaa", "expiresAt": 4_102_444_800_u64});
+    stores.sign_in(&a, &set, "https://a.example").expect("signed in");
+    let shown = |stores: &Stores| {
+        let [_, Event::ConnectionRegistryLoaded { registry }] =
+            registry_events(stores, &stores.read_registry().expect("read"))
+        else {
+            panic!("the registry event");
+        };
+        registry
+    };
+    let registry = shown(&stores);
+    let signed_in = |label: &str| {
+        registry["connections"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .find(|c| c["label"] == label)
+            .map(|c| c["signedIn"].clone())
+    };
+    assert_eq!(signed_in("A"), Some(json!(true)));
+    assert_eq!(signed_in("B"), Some(json!(false)));
+    assert_eq!(signed_in("T"), Some(serde_json::Value::Null), "a token entry has no sign-in to show");
+    assert!(!registry.to_string().contains("secret"), "{registry}");
+    stores.sign_out(&a).expect("signed out");
+    assert_eq!(shown(&stores)["connections"][1]["signedIn"], json!(false));
+}
+
+#[test]
 fn a_journal_is_named_by_its_connection_in_the_store_alphabet() {
     assert_eq!(journal_store("local"), "journal-local");
     assert_eq!(journal_store("my lab/1"), "journal-my_lab_1");
@@ -611,7 +651,7 @@ fn a_connection_dialed_again_under_the_same_epoch_answers_what_it_still_owed() {
     use hermes_model::RestFailureKind as Kind;
     let root = TempRoot::new("rest-rebuild");
     let queue = Arc::new(Queue::new(|| {}));
-    let mut worker = Worker::new(config(&root), queue);
+    let mut worker = Worker::new(config(&root), queue, mpsc::unbounded_channel().0);
     let mut c = conn(7);
     let call = Tag::ListSessions { epoch: 7, generation: 1, page: hermes_model::ListPage::Live };
     c.tags.insert(CallId(1), call.clone());
@@ -620,7 +660,7 @@ fn a_connection_dialed_again_under_the_same_epoch_answers_what_it_still_owed() {
     worker.conn = Some(c);
 
     // The model left it for another epoch: it hears nothing.
-    let mut elsewhere = Worker::new(config(&root), Arc::new(Queue::new(|| {})));
+    let mut elsewhere = Worker::new(config(&root), Arc::new(Queue::new(|| {})), mpsc::unbounded_channel().0);
     elsewhere.conn = Some(conn(7));
     assert!(elsewhere.disconnect(Some(8)).is_empty());
 

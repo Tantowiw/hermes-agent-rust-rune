@@ -1430,6 +1430,7 @@ dependencies = [
  "base64 0.22.1",
  "hermes-gateway",
  "hermes-platform",
+ "hermes-store",
  "hermes-text",
  "hermes-wire",
  "serde_json",
@@ -1503,6 +1504,7 @@ version = "0.1.0"
 dependencies = [
  "hermes-gateway",
  "hermes-model",
+ "hermes-platform",
  "hermes-text",
  "hermes-wire",
  "rune",

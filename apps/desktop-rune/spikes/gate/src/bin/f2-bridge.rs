@@ -64,13 +64,20 @@ async fn run(iso: &mut Isolation) -> R<()> {
         // Long enough (about 6 s) to send, queue, steer and stop while a turn runs.
         iso.start_mock(40, 0.15).await?;
     }
+    // A token-auth URL connection can point at this isolated gateway when its deployment session
+    // token is provisioned. It is written before the gateway first starts and never printed.
+    let remote_token = format!("f2-{}", hermes_native::bridge::new_id());
+    let env_path = iso.home().join(".env");
+    let mut env_text = std::fs::read_to_string(&env_path).map_err(|e| format!("the isolated .env: {e}"))?;
+    env_text.push_str(&format!("HERMES_DASHBOARD_SESSION_TOKEN={remote_token}\n"));
+    std::fs::write(&env_path, env_text).map_err(|e| format!("the isolated .env: {e}"))?;
     let sid = make_session(iso, &facts).await?;
     ok("a session with a reply", &sid);
     // The rest happens on the bridge's thread; this one only drives the UI loop.
     let hermes = iso.hermes.clone();
     let root = iso.root.clone();
     let home = iso.home();
-    tokio::task::spawn_blocking(move || app(hermes, facts, root, home, sid, prompts))
+    tokio::task::spawn_blocking(move || app(hermes, facts, root, home, sid, prompts, remote_token))
         .await
         .map_err(|e| format!("the app loop panicked: {e}"))?
 }
@@ -150,6 +157,34 @@ impl Port for BridgePort {
     }
 }
 
+/// Run frames until Settings' save is answered: the form closed with "saved", or its errors.
+fn settings_saved(
+    rt: &mut Runtime<App>,
+    seen: &mut Vec<String>,
+    frame: &dyn Fn(&mut Runtime<App>, &mut Vec<String>),
+    what: &str,
+) -> R<()> {
+    let t = Instant::now();
+    loop {
+        let center = &rt.state.model.connection_center;
+        if center.editor.is_none() {
+            return match &center.banner {
+                Some((true, _)) => Ok(()),
+                other => Err(format!("{what} was not saved: {:?}", other.as_ref().map(|(_, t)| t.english()))),
+            };
+        }
+        if let Some(editor) = center.editor.as_ref().filter(|e| !e.errors.is_empty() && !center.saving()) {
+            let errors: Vec<String> =
+                editor.errors.values().map(|m| hermes_model::Text::from(m.clone()).english()).collect();
+            return Err(format!("{what} was refused: {errors:?}"));
+        }
+        if t.elapsed() > Duration::from_secs(20) {
+            return Err(format!("{what} was never answered"));
+        }
+        frame(rt, seen);
+    }
+}
+
 /// The app as a user runs it, headless: the view renders every frame, `poll` drains the bridge.
 fn app(
     hermes: hermes_native::HermesCommand,
@@ -158,12 +193,13 @@ fn app(
     home: std::path::PathBuf,
     sid: String,
     prompts: bool,
+    remote_token: String,
 ) -> R<()> {
     let config = BridgeConfig {
         version: "0.0.0-f2".into(),
         // No saved connections: the app opens this computer's gateway.
         stores: Stores::at(root.join("stores")),
-        local: hermes,
+        local: hermes.clone(),
         facts,
         kv_root: Some(root.join("kv")),
         ssh_control_dir: root.join("ssh"),
@@ -208,6 +244,119 @@ fn app(
     let first_title = status_text(&rt.state).title;
     if first_title != "Connected to This device" {
         return Err(format!("the status says {first_title:?}"));
+    }
+
+    // Settings can add a URL+token connection to the shared store and make it the active one.
+    // The token is this isolated gateway's own Webapp credential; the URL is its attach endpoint.
+    let mut attach_cmd = std::process::Command::new(&hermes.program);
+    attach_cmd.args(&hermes.prefix).args(["gateway", "attach", "--json"]).stdin(std::process::Stdio::null());
+    if hermes.clear_env {
+        attach_cmd.env_clear();
+    }
+    if let Some(home) = &hermes.home {
+        attach_cmd.env("HERMES_HOME", home);
+    }
+    attach_cmd.envs(hermes.env.iter().map(|(k, v)| (k, v)));
+    let attached = attach_cmd.output().map_err(|e| format!("attach for the URL connection: {e}"))?;
+    if !attached.status.success() {
+        return Err("attach for the URL connection failed".into());
+    }
+    let attached: hermes_native::Attach =
+        serde_json::from_slice(&attached.stdout).map_err(|e| format!("attach json: {e}"))?;
+    let origin = attached.endpoint.ok_or("attach gave no endpoint")?.api_origin;
+    // Added through Settings' own form, as a person does: the model validates it, the bridge
+    // writes it and hands the registry back before its answer.
+    rt.update(move |s, _| {
+        s.open_settings(hermes_model::SettingsPage::Connections);
+        s.open_connection_editor(None, hermes_model::EditorKind::Remote);
+        s.dispatch(Event::ConnectionField { field: "label".into(), value: "Isolated URL".into() });
+        s.dispatch(Event::ConnectionField { field: "url".into(), value: origin });
+        let mut edit = rune::TextEdit::default().secure();
+        edit.replace_text(&remote_token);
+        s.connection_form.secrets.insert("token".into(), edit);
+        s.dispatch(Event::ConnectionSecretTouched { field: "token".into(), header: None, empty: false });
+        s.save_connection_editor();
+    });
+    settings_saved(&mut rt, &mut seen, &frame, "the isolated URL connection")?;
+    let saved_id = rt
+        .state
+        .model
+        .connections_registry
+        .as_ref()
+        .and_then(|r| r["connections"].as_array()?.iter().find(|c| c["label"] == "Isolated URL")?["id"].as_str())
+        .map(str::to_owned)
+        .ok_or("the saved URL connection is not in Settings' list at its answer")?;
+    rt.update({
+        let id = saved_id.clone();
+        move |s, _| s.dispatch(Event::SelectConnection { connection_id: Some(id) })
+    });
+    let t = Instant::now();
+    while status_text(&rt.state).title != "Connected to Isolated URL" {
+        if t.elapsed() > Duration::from_secs(120) {
+            return Err(format!("the app did not use the URL connection: {seen:?}"));
+        }
+        frame(&mut rt, &mut seen);
+    }
+    // "Connected" is the status; the list is a call after it, so it gets its own deadline.
+    let t = Instant::now();
+    while !(ready(&rt) && listed(&rt)) {
+        if t.elapsed() > Duration::from_secs(30) {
+            return Err("the isolated URL connection is connected but never lists the session".into());
+        }
+        frame(&mut rt, &mut seen);
+    }
+    ok("Settings adds a URL connection and Use now reaches it", "form + registry + reconnect");
+
+    // Renaming the connection in use keeps it as it is.
+    let epoch = rt.state.model.epoch();
+    rt.update({
+        let id = saved_id.clone();
+        move |s, _| {
+            s.open_connection_editor(Some(id), hermes_model::EditorKind::Remote);
+            s.dispatch(Event::ConnectionField { field: "label".into(), value: "Isolated URL 2".into() });
+            s.save_connection_editor();
+        }
+    });
+    settings_saved(&mut rt, &mut seen, &frame, "the rename")?;
+    for _ in 0..60 {
+        frame(&mut rt, &mut seen);
+    }
+    if rt.state.model.epoch() != epoch || !ready(&rt) {
+        return Err(format!("a rename dialed the connection in use again: {seen:?}"));
+    }
+    // A new header changes how it is dialed: the app dials it again, and it works.
+    rt.update(move |s, _| {
+        s.open_connection_editor(Some(saved_id), hermes_model::EditorKind::Remote);
+        s.dispatch(Event::ConnectionHeaderAdd);
+        let mut name = rune::TextEdit::default();
+        name.replace_text("X-F2-Probe");
+        s.connection_form.fields.insert("header-name-0".into(), name);
+        s.dispatch(Event::ConnectionHeaderName { index: 0, name: "X-F2-Probe".into() });
+        let mut value = rune::TextEdit::default().secure();
+        value.replace_text("1");
+        s.connection_form.secrets.insert("header-secret-0".into(), value);
+        s.dispatch(Event::ConnectionSecretTouched { field: "header".into(), header: Some(0), empty: false });
+        s.save_connection_editor();
+    });
+    settings_saved(&mut rt, &mut seen, &frame, "the new header")?;
+    let t = Instant::now();
+    while !(rt.state.model.epoch() == epoch + 1 && ready(&rt) && listed(&rt)) {
+        if t.elapsed() > Duration::from_secs(120) {
+            return Err(format!("editing the connection in use did not dial it again: {seen:?}"));
+        }
+        frame(&mut rt, &mut seen);
+    }
+    if status_text(&rt.state).title != "Connected to Isolated URL 2" {
+        return Err(format!("the status says {:?}", status_text(&rt.state).title));
+    }
+    ok("editing the connection in use", "a rename keeps it, a header change dials it again");
+    rt.update(|s, _| s.dispatch(Event::SelectConnection { connection_id: None }));
+    let t = Instant::now();
+    while status_text(&rt.state).title != "Connected to This device" {
+        if t.elapsed() > Duration::from_secs(120) {
+            return Err("the app did not switch back to this device".into());
+        }
+        frame(&mut rt, &mut seen);
     }
 
     // The gateway dies under the app.

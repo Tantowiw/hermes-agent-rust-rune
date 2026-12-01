@@ -14,8 +14,10 @@
 //!   `"{}{note}"`) builds a sentence from pieces, and is a finding too.
 //!
 //! **Model and bridge** (`crates/hermes-model/src`, `platform/native/src`): a literal that reads
-//! like text given to `Text::raw`, `Text::Raw` or `Failure::new` is English the user would read as
-//! is; it belongs in the catalog as a `msg!`.
+//! like text given to `Text::raw`, `Text::Raw` or `Failure::new`, or to a function of the same
+//! file that hands its first parameter to one of them (`fn failure(m: String) -> Failure {
+//! Failure::new(m) }`), is English the user would read as is; it belongs in the catalog as a
+//! `msg!`.
 //!
 //! A literal is not user text inside `expect`, `panic!`, `unreachable!`, `assert*!`, `env!`,
 //! `include_str!`, `tracing`/log macros or a `#[cfg(test)] mod`; tests and fixture scenes
@@ -445,8 +447,45 @@ struct Frame {
     arg: usize,
 }
 
+/// The functions of a file that hand their first parameter to one of [`SAID_RAW`]: a literal given
+/// to one of them is handed to a view as is too.
+fn raw_wrappers(toks: &[Token]) -> Vec<String> {
+    let ident = |k: usize| match toks.get(k).map(|t| &t.tok) {
+        Some(Tok::Ident(name)) => Some(name.as_str()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        let (Some("fn"), Some(name)) = (ident(i), ident(i + 1)) else { continue };
+        let Some(open) = (i + 2..toks.len()).find(|&k| toks[k].tok == Tok::Punct('(')) else { continue };
+        let (Some(param), Some(Tok::Punct(':'))) = (ident(open + 1), toks.get(open + 2).map(|t| &t.tok)) else {
+            continue;
+        };
+        let Some(body) = (open..toks.len()).find(|&k| toks[k].tok == Tok::Punct('{')) else { continue };
+        let mut depth = 0usize;
+        for k in body..toks.len() {
+            match toks[k].tok {
+                Tok::Punct('{') => depth += 1,
+                Tok::Punct('}') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Tok::Punct('(') if SAID_RAW.contains(&call_before(toks, k).as_str()) && ident(k + 1) == Some(param) => {
+                    out.push(name.to_owned());
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 fn literals_in_context(source: &str) -> Vec<Literal> {
     let (toks, comments) = tokens(source);
+    let wrappers = raw_wrappers(&toks);
     let marked: Vec<usize> = comments.iter().filter(|(_, c)| c.contains("i18n-ok:")).map(|(l, _)| *l).collect();
     let mut out = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
@@ -483,7 +522,10 @@ fn literals_in_context(source: &str) -> Vec<Literal> {
                 let format_template = top.is_some_and(|f| FORMATS.contains(&f.call.as_str()) && f.arg == 0);
                 let parent = stack.len().checked_sub(2).map(|p| &stack[p]);
                 let shown = display(top) || (format_template && display(parent));
-                let said_raw = top.is_some_and(|f| f.arg == 0 && SAID_RAW.contains(&f.call.as_str()));
+                let said_raw = top.is_some_and(|f| {
+                    f.arg == 0
+                        && (SAID_RAW.contains(&f.call.as_str()) || wrappers.iter().any(|w| w == last_segment(&f.call)))
+                });
                 out.push(Literal { line, text: value.clone(), shown, format_template, said_raw, exempt });
             }
             _ => {}
@@ -688,6 +730,12 @@ mod tests {
         assert!(said(r#"Text::raw(message.clone())"#).is_empty());
         assert!(said(r#"Failure::said(msg!("call.dropped"), "the connection dropped")"#).is_empty());
         assert!(said(r#"Failure::new("timeout")"#).is_empty(), "a code word, not a sentence");
+        // A wrapper of the same file hands its parameter on: what it is given is handed on too.
+        let wrapped = r#"fn failure(message: impl Into<String>) -> Failure { Failure::new(message.into()) }
+            fn f() -> Failure { failure("the probe stopped") }
+            fn g(x: &str) -> Failure { Failure::new(x.to_owned()) }
+            fn h() { other("not a wrapper call"); g2("x y"); }"#;
+        assert_eq!(said(wrapped), ["the probe stopped"]);
         assert!(said("#[cfg(test)]\nmod tests { fn t() { Failure::new(\"boom here\"); } }").is_empty());
     }
 

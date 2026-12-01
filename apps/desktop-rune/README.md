@@ -4,7 +4,7 @@ A native Hermes client in Rust on [Rune](https://github.com/anomalyco/rune), wit
 no webview. It talks to an unchanged Hermes gateway (local, over SSH, or by URL). The plan, the
 phases and the open decisions are in [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md).
 
-Status: **Fase 2a** (a daily-use chat: sessions, transcript, composer, prompts), in progress; see the plan.
+Status: **Fase 2b** (full chat: REST, i18n, connection manager so far; Fase 3, Bot Mode, is next, see the plan) on top of **Fase 2a** (a daily-use chat: sessions, transcript, composer, prompts), whose dogfooding and signed release are still open.
 
 ## Layout
 
@@ -59,6 +59,17 @@ Check the portable core (add `--install` to fetch the iOS and Android std):
 ```bash
 cargo xtask check-portable
 ```
+
+When the GitHub macOS runner is unavailable (the `build + test (macos-latest)` job stays queued with no runner
+for more than about 15 minutes, or is cancelled with no steps), run that job on a Mac instead. It checks a commit out into a clean temporary worktree and runs the job's
+steps in order (fmt, drift, strings, ledger, clippy, test with the gateway's locked Python dependencies, a second
+build that must compile nothing, goldens):
+
+```bash
+apps/desktop-rune/scripts/ci-macos.sh        # HEAD, or pass a ref
+```
+
+Report its result as local evidence for that commit, not as a green GitHub job.
 
 ## Text and languages
 

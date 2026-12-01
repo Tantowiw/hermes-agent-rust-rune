@@ -77,7 +77,9 @@ pub fn sanitize_header_value(value: &str) -> String {
     value.replace(['\r', '\n'], "").trim().to_owned()
 }
 
-fn valid_header_name(name: &str) -> bool {
+/// A header name a saved connection may carry (a token of RFC 9110, and not one the transport
+/// owns); the store drops any other.
+pub fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+.^_`|~-".contains(c))
         && !FORBIDDEN_HEADERS.contains(&name.to_ascii_lowercase().as_str())

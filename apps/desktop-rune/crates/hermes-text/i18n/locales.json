@@ -1,4 +1,21 @@
 {
-  "layers": ["connection", "sidebar", "chat", "composer", "prompts", "transcript", "model", "status", "notes"],
-  "locales": [{ "id": "en", "tag": "en", "label": "English" }]
+  "layers": [
+    "chat",
+    "composer",
+    "connection",
+    "model",
+    "notes",
+    "prompts",
+    "settings",
+    "sidebar",
+    "status",
+    "transcript"
+  ],
+  "locales": [
+    {
+      "id": "en",
+      "tag": "en",
+      "label": "English"
+    }
+  ]
 }
