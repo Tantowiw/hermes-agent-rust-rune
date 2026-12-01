@@ -106,7 +106,11 @@ fn build(root: &Path, out: &Path) -> Result<(), String> {
     let staging = out.join("dmg-staging");
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
     run(Command::new("ditto").arg(&app).arg(staging.join(format!("{APP_NAME}.app"))), "copy into the disk image")?;
-    std::os::unix::fs::symlink("/Applications", staging.join("Applications")).map_err(|e| e.to_string())?;
+    // `ln`, not `std::os::unix`: this file compiles on every OS (the task itself runs on macOS only).
+    run(
+        Command::new("ln").args(["-s", "/Applications"]).arg(staging.join("Applications")),
+        "the Applications shortcut",
+    )?;
     let dmg = out.join(format!("{stem}.dmg"));
     run(
         Command::new("hdiutil")

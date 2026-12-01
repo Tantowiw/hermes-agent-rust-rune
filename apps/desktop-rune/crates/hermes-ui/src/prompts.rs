@@ -22,7 +22,7 @@ use crate::widgets::{dot, muted};
 use hermes_model::prompts::{self, Approval, Choice, Clarify, RequestKind, bare_choice, recommended};
 use hermes_model::{Event, OpenSession, Prompt, Request};
 use rune::tok::{self, type_};
-use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, col, row, text, text_input};
+use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, col, el, row, text, text_input};
 use std::collections::BTreeMap;
 
 /// How long a card that has just come in ignores presses. What waits on the user can change under
@@ -463,12 +463,9 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
     for (i, choice) in c.choices.iter().enumerate() {
         let on = picked.contains(choice);
         let (prompt, name, multi) = (prompt.clone(), choice.clone(), c.multi_select);
-        let mark = match (c.multi_select, on) {
-            (true, true) => "☑",
-            (true, false) => "☐",
-            (false, true) => "◉",
-            (false, false) => "○",
-        };
+        // Drawn, not typed: a glyph such as ☑ comes from whichever fallback font the system has, and
+        // would look (and render) differently from one Mac to the next.
+        let mark = choice_mark(s, c.multi_select, on);
         let mut line = row()
             .key(format!("clarify-choice-{i}"))
             .role(if c.multi_select { "checkbox" } else { "radio" })
@@ -484,7 +481,7 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
             .items_center()
             .hover_fill(t.hover)
             .on_press(move |s: &mut App| s.pick(&prompt, &name, multi))
-            .child(text(mark).color(t.text))
+            .child(mark)
             .child(text(bare_choice(choice).to_owned()).wrap().color(t.text).grow(1.0));
         if on {
             line = line.fill(t.control_off);
@@ -535,6 +532,21 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
         out = out.child(note);
     }
     out
+}
+
+/// The mark of a choice: a ring (radio) or a rounded square (checkbox), filled when chosen.
+fn choice_mark(s: &App, multi: bool, on: bool) -> El {
+    let t = tok::theme(s.dark);
+    let (size, radius) = if multi { (16.0, 4.0) } else { (16.0, 8.0) };
+    let (outer, inner) = if on { (tok::accent(4, s.dark), t.card) } else { (t.text_secondary, t.card) };
+    let mut mark = el().w(size).h(size).radius(radius).fill(outer).center();
+    // Off: a hollow (a ring); on: filled, with a small centre in the card's own colour.
+    mark = mark.child(if on {
+        el().w(6.0).h(6.0).radius(if multi { 1.5 } else { 3.0 }).fill(inner)
+    } else {
+        el().w(size - 4.0).h(size - 4.0).radius(radius - 2.0).fill(inner)
+    });
+    mark
 }
 
 fn secret_card(s: &App, r: &Request, kind: &RequestKind, more: usize) -> El {
