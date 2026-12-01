@@ -268,6 +268,9 @@ fn outgoing(state: &mut State, session_id: &str) -> Result<Option<Outgoing>, Hel
         .collect();
     let mut text = draft;
     if text.is_empty() && !images.is_empty() && refs.is_empty() {
+        // What the model is asked, not what the user reads: never translated, because the gateway
+        // knows these exact words (tui_gateway/session_history.py hides them as a caption) and
+        // Electron sends the same.
         text = "What do you see in this image?".to_owned();
     }
     if !refs.is_empty() {

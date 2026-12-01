@@ -310,14 +310,15 @@ pub(crate) fn answered(
             }
         }
         // No answer: whether it applied is unknown, so the request stays for an exact retry.
-        Err(Failure { code: None, message, .. }) => {
+        Err(failure @ Failure { code: None, .. }) => {
             let edit = open.retained[index].edit.clone();
             let current = open.edit.as_ref().is_some_and(|p| p.edit == edit);
             if !open.retained[index].replayable {
                 open.retained.remove(index); // nothing may replay it any more
             }
             if current {
-                let why: Text = msg!("edit.no_answer", message = message).into();
+                // Why no answer came, in the language of the sentence around it.
+                let why: Text = msg!("edit.no_answer", message = failure.text()).into();
                 open.edit = Some(PendingEdit { edit, state: EditState::Failed(why) });
             }
         }
@@ -381,7 +382,7 @@ fn applied(state: &mut State, session_id: &str, retained: Retained, answer: &Val
                 model_asked(open, retained.confirm.is_some(), answer, (model.clone(), provider.clone()));
             }
             Some("deferred") => {
-                let note: Text = msg!("edit.deferred", model = model).into();
+                let note: Text = msg!("edit.deferred", model = &model).into();
                 open.edit =
                     Some(PendingEdit { edit: Edit::Model { model, provider }, state: EditState::Deferred(note) });
             }
@@ -468,8 +469,10 @@ pub(crate) fn deferred_outcome(open: &mut OpenSession, update: &Value) {
         }
         Some("refused") => {
             let model = text("target_model").unwrap_or_default();
-            let reason = text("reason").unwrap_or_else(|| "refused".to_owned());
-            let why: Text = msg!("edit.model_refused", model = model, reason = reason).into();
+            let why: Text = match text("reason") {
+                Some(reason) => msg!("edit.model_refused", model = &model, reason = reason).into(),
+                None => msg!("edit.model_refused_no_reason", model = &model).into(),
+            };
             open.edit = Some(PendingEdit {
                 edit: Edit::Model { model, provider: text("provider").unwrap_or_default() },
                 state: EditState::Failed(why),

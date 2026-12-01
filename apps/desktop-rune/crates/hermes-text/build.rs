@@ -4,24 +4,63 @@
 
 // A build script reads and writes files at build time; it is not part of the program, which the ban
 // on file IO in the portable core is about.
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use serde_json::{Map, Value, json};
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use std::{env, fs};
 
 fn main() {
     let source = PathBuf::from("i18n");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
-    println!("cargo:rerun-if-changed=i18n");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_PSEUDO");
+    if env::var_os("CARGO_FEATURE_PSEUDO").is_none() {
+        // The program's catalog: straight from the source tree, which `generate` watches.
+        rune_i18n::codegen::generate(&source, &out).expect("the catalogs generate");
+        return;
+    }
+    println!("cargo:rerun-if-changed=i18n");
     let staged = out.join("i18n-src");
     let _ = fs::remove_dir_all(&staged);
     copy(&source, &staged);
-    if env::var_os("CARGO_FEATURE_PSEUDO").is_some() {
-        add_pseudo(&staged);
-    }
+    add_pseudo(&staged);
     rune_i18n::codegen::generate(&staged, &out).expect("the catalogs generate");
+    // `generate` asks Cargo to watch the staged copy too, and Cargo calls a watched path changed
+    // when anything in it is newer than this run's start: a copy made just now would rebuild the
+    // crate (and all that depends on it) on every build. The source is watched for real changes,
+    // so the copy is dated to before any build.
+    age(&staged);
+}
+
+/// Sets the modification time of `dir` and everything in it to the start of 1980.
+fn age(dir: &Path) {
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(315_532_800);
+    for entry in fs::read_dir(dir).expect("read staged") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            age(&path);
+        } else {
+            File::options().write(true).open(&path).and_then(|f| f.set_modified(old)).expect("date a staged file");
+        }
+    }
+    open_dir(dir).and_then(|f| f.set_modified(old)).expect("date a staged folder");
+}
+
+#[cfg(not(windows))]
+fn open_dir(dir: &Path) -> std::io::Result<File> {
+    File::open(dir)
+}
+
+// A folder opens on Windows only with backup semantics, and its times change only with the right
+// to write attributes.
+#[cfg(windows)]
+fn open_dir(dir: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    File::options().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir)
 }
 
 fn copy(from: &Path, to: &Path) {

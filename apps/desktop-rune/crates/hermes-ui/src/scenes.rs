@@ -6,7 +6,7 @@
 
 use crate::App;
 use hermes_gateway::{GatewayEvent, Status};
-use hermes_model::{Command, Connection, Event, ListPage, Tag};
+use hermes_model::{Command, Connection, Event, ListPage, Tag, Text};
 use hermes_wire::EventFrame;
 use serde_json::{Value, json};
 
@@ -34,8 +34,13 @@ pub fn listed(id: &str, title: &str, active: f64, running: bool, model: &str) ->
 pub fn connected(app: &mut App, n: usize, more: bool) {
     app.dispatch(Event::ConnectionsLoaded {
         connections: vec![
-            Connection { id: "local".into(), kind: "local".into(), label: "This device".into(), unusable: None },
-            Connection { id: "vps".into(), kind: "ssh".into(), label: "VPS".into(), unusable: None },
+            Connection {
+                id: "local".into(),
+                kind: "local".into(),
+                label: hermes_text::msg!("connection.this_device").into(),
+                unusable: None,
+            },
+            Connection { id: "vps".into(), kind: "ssh".into(), label: Text::raw("VPS"), unusable: None },
         ],
         last_used: Some("vps".into()),
     });

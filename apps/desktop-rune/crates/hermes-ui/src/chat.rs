@@ -104,7 +104,9 @@ fn header(s: &App, open: &OpenSession) -> El {
             .px(10.0)
             .h(28.0)
             .max_w(if s.compact() { 100.0 } else { 180.0 })
+            // It gives way before the title's room is gone (its name truncates).
             .min_w(0.0)
+            .shrink()
             .radius(14.0)
             .center_y()
             .fill(t.control_off)

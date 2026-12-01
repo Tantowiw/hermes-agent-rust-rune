@@ -5,7 +5,6 @@
 //! debug builds `cargo run -p hermes-desktop -- --snap target/shell.png --scene failed` renders a
 //! scene headless, without connecting to anything.
 
-use hermes_gateway::{GatewayEvent, Status};
 use hermes_model::{Event, Text};
 use hermes_native::bridge::{Bridge, BridgeConfig};
 use hermes_native::store::Stores;
@@ -103,24 +102,15 @@ fn open_electron() -> Result<(), Text> {
 }
 
 /// Start the bridge for the machine's Hermes home; without one, say why.
-/// Speak the saved language (`ui-preferences.json`, the Rune-only key), else the system's, else `en`.
-fn choose_language(app: &mut App) {
-    let saved = hermes_native::resolve_hermes_home()
-        .and_then(|home| Stores::for_hermes_home(&home).read_prefs().ok())
-        .and_then(|prefs| prefs.values.get(hermes_text::LOCALE_PREFERENCE).and_then(|v| v.as_str().map(str::to_owned)));
-    let system = hermes_text::system_languages();
-    app.prefer_languages(saved.iter().chain(&system).map(String::as_str));
-}
-
 fn setup(app: &mut App, waker: Waker) {
     if offline() {
         return;
     }
-    choose_language(app);
+    // The bridge reads the saved language with the other stores; without one, the system's.
     let Some(home) = hermes_native::resolve_hermes_home() else {
-        let reason = msg!("startup.no_home").render(&app.i18n);
+        app.dispatch(hermes_native::bridge::languages(None, hermes_text::system_languages()));
         app.set_port(Box::new(NoBridge));
-        app.dispatch(Event::Gateway { epoch: 0, event: GatewayEvent::Status(Status::Failed { reason }) });
+        app.failed_to_start(msg!("startup.no_home").into());
         return;
     };
     let stores = Stores::for_hermes_home(&home);
@@ -141,9 +131,9 @@ fn setup(app: &mut App, waker: Waker) {
             app.set_port(Box::new(BridgePort(bridge)));
         }
         Err(e) => {
-            let reason = msg!("startup.no_thread", error = e).render(&app.i18n);
+            app.dispatch(hermes_native::bridge::languages(None, hermes_text::system_languages()));
             app.set_port(Box::new(NoBridge));
-            app.dispatch(Event::Gateway { epoch: 0, event: GatewayEvent::Status(Status::Failed { reason }) });
+            app.failed_to_start(msg!("startup.no_thread", error = e).into());
         }
     }
 }

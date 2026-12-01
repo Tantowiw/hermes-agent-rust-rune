@@ -279,6 +279,21 @@ fn a_failed_turn_keeps_its_error() {
     delta(&mut t, "setengah", 0, 0);
     assert!(t.apply("error", &json!({"message": "boom"}), Some("a1")));
     assert_eq!(seen(&t), [row("Failed { error: \"boom\" }", "setengah")]);
+
+    // The gateway gave no reason: ours, in the user's language (the error the gateway wrote is its own).
+    for (kind, payload) in [("message.complete", json!({"text": "", "status": "error"})), ("error", json!({}))] {
+        let mut t = Transcript::default();
+        start(&mut t);
+        t.apply(kind, &payload, Some("a1"));
+        let failed = t.rows.iter().find_map(|r| match &r.entry {
+            Entry::Assistant(a) => match &a.state {
+                AssistantState::Failed { error } => Some(error.clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(failed.as_ref().and_then(|e| e.name()), Some("turn.failed"), "{kind}: {failed:?}");
+    }
 }
 
 #[test]

@@ -3,6 +3,7 @@
   "prompt.sent": "Answer sent. Waiting for Hermes…",
   "prompt.more_waiting": "+{{more}} more waiting",
   "prompt.command": "Command",
+  "prompt.dangerous_command": "dangerous command",
   "prompt.minutes": "{{n}} min",
   "prompt.seconds": "{{n}} s",
   "prompt.timeout": "Hermes stops waiting for an answer after {{wait}}.",

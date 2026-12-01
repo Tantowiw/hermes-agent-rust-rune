@@ -66,10 +66,13 @@ Every sentence a view shows is in a catalog, `crates/hermes-text/i18n/<area>/<lo
 message, `en` the source; `{{name}}` placeholders; `base.one` / `base.other` for counts). A view asks for
 it with `t!(s, "area.key")`, `tf!(s, "area.key", name = value)` or `tn!(s, "area.count", n)`, and a typo is
 a build error. What the model has to say is a `Msg` (a key and its values), which the view renders in
-the app's language. A language is added by a folder file per area and a line in `locales.json`; the
-`pseudo` feature adds a test locale (longer, accented) that the layout tests render. `cargo xtask
-check-strings` fails when a view holds a sentence of its own (`// i18n-ok: why` marks the rare one that
-must stay).
+the app's language (a value may itself be a `Text`, said in the same language). A test build fails
+when a message is rendered with a placeholder left empty or a value it has no place for. A language is
+added by a folder file per area and a line in `locales.json`; the `pseudo` feature adds a test locale
+(longer, accented) that the layout tests render, in which no sentence of the `en` catalog may still
+show. `cargo xtask check-strings` fails when a view holds a sentence of its own, or the model or the
+bridge hands English to a view as `Text::raw`/`Failure::new` (`// i18n-ok: why` marks the rare one that
+must stay); what it cannot see is listed at the top of `xtask/src/strings.rs`.
 
 ## The parity ledger and the recordings
 

@@ -18,17 +18,19 @@
 //! - [`model_menu`]: the model picker and the confirmation a guarded model asks for.
 
 /// The message `name` in the app's language, as `&'static str`: `t!(s, "sidebar.new_session")`.
-/// The name is checked when the program is built.
+/// The name is checked when the program is built (and, in a test build, that it has no
+/// placeholder left empty).
 macro_rules! t {
     ($s:expr, $name:literal) => {
-        $s.i18n.text(hermes_text::key!($name))
+        hermes_text::text(&$s.i18n, hermes_text::key!($name))
     };
 }
 
-/// The message `name` with its `{{placeholders}}` filled: `tf!(s, "connection.connecting", label = x)`.
+/// The message `name` with its `{{placeholders}}` filled: `tf!(s, "connection.connecting_to", label = x)`.
+/// A number is passed through `s.i18n.integer` so it shows in the language's digits.
 macro_rules! tf {
     ($s:expr, $name:literal, $($arg:ident = $value:expr),+ $(,)?) => {
-        $s.i18n.format(hermes_text::key!($name), &[$((stringify!($arg), &$value as &dyn std::fmt::Display)),+])
+        hermes_text::format(&$s.i18n, hermes_text::key!($name), &[$((stringify!($arg), &$value as &dyn std::fmt::Display)),+])
     };
 }
 
@@ -38,7 +40,7 @@ macro_rules! tn {
     ($s:expr, $name:literal, $count:expr $(, $arg:ident = $value:expr)* $(,)?) => {{
         let count: u64 = $count;
         let n = $s.i18n.integer(i64::try_from(count).unwrap_or(i64::MAX));
-        $s.i18n.plural_format(hermes_text::plural!($name), count, &[("n", &n as &dyn std::fmt::Display) $(, (stringify!($arg), &$value as &dyn std::fmt::Display))*])
+        hermes_text::plural_format(&$s.i18n, hermes_text::plural!($name), count, &[("n", &n as &dyn std::fmt::Display) $(, (stringify!($arg), &$value as &dyn std::fmt::Display))*])
     }};
 }
 
@@ -98,6 +100,9 @@ pub struct App {
     pub picker_open: bool,
     /// Why the last "open the Electron app" failed.
     pub electron_error: Option<Text>,
+    /// Why the app could not start talking to any gateway (no Hermes home, no bridge thread): said
+    /// in the language the window speaks now, not the one it spoke at startup.
+    pub startup_failure: Option<Text>,
     /// The language every view speaks (see `hermes_text`); its locale is this window's own.
     pub i18n: Translator,
     /// Rows the user opened (a tool's details, a reply's reasoning): `(session id, row id)`.
@@ -137,6 +142,7 @@ impl Default for App {
             dark: false,
             picker_open: false,
             electron_error: None,
+            startup_failure: None,
             i18n: hermes_text::translator(),
             opened: BTreeSet::new(),
             rename: None,
@@ -166,7 +172,12 @@ impl App {
 
     /// Apply what happened; its commands go out on the next [`App::poll`].
     pub fn dispatch(&mut self, event: Event) {
+        let languages = matches!(event, Event::LanguagesPreferred { .. });
         let commands = step(&mut self.model, event);
+        if languages {
+            let tags = self.model.languages.clone();
+            self.prefer_languages(tags.iter().map(String::as_str));
+        }
         self.outbox.extend(commands);
         self.prune_prompt_ui();
         self.note_front();
@@ -204,6 +215,17 @@ impl App {
         changed
     }
 
+    /// The app cannot reach any gateway, for `why`: the connection panel says so (and the model
+    /// hears a failed status, with the English for its logs).
+    pub fn failed_to_start(&mut self, why: Text) {
+        let reason = why.english();
+        self.startup_failure = Some(why);
+        self.dispatch(Event::Gateway {
+            epoch: 0,
+            event: hermes_gateway::GatewayEvent::Status(hermes_gateway::Status::Failed { reason }),
+        });
+    }
+
     pub fn open_electron(&mut self) {
         self.electron_error = match &self.port {
             Some(port) => port.open_electron().err(),
@@ -224,6 +246,42 @@ impl App {
     pub fn prefer_languages<'a>(&mut self, preferred: impl IntoIterator<Item = &'a str>) {
         let index = self.i18n.negotiate(preferred);
         self.i18n.set_locale(index);
+    }
+
+    /// Whether an input method is composing in any field (only the focused one can be).
+    pub fn composing(&self) -> bool {
+        let composing = |e: &TextEdit| e.preedit().is_some();
+        self.drafts.values().any(|d| composing(&d.edit))
+            || composing(&self.scratch)
+            || self.rename.as_ref().is_some_and(|r| composing(&r.edit))
+            || self.prompt_ui.other.values().any(composing)
+            || self.prompt_ui.secrets.values().any(composing)
+    }
+
+    /// Rune keeps Enter and Esc for the input method while a field composes; the keys it moves
+    /// through its candidates and its marked text with are its own too. Without this, Tab would
+    /// move the focus mid-word (to a card, whose Enter then answers it) and the arrows would move
+    /// a completion's highlight.
+    fn held_by_input_method(&self, ev: &rune::KeyEvent) -> bool {
+        use rune::Key;
+        self.composing()
+            && matches!(
+                ev.key,
+                Key::Tab
+                    | Key::Up
+                    | Key::Down
+                    | Key::Left
+                    | Key::Right
+                    | Key::Home
+                    | Key::End
+                    | Key::PageUp
+                    | Key::PageDown
+            )
+    }
+
+    /// A count or a size in the digits and grouping of the app's language.
+    pub fn number(&self, n: u64) -> String {
+        self.i18n.integer(i64::try_from(n).unwrap_or(i64::MAX))
     }
 
     /// A `Text` as the app's language says it.
@@ -360,11 +418,17 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
         .child(sidebar::settings(s));
     let sidebar = if list_only { sidebar.w_full() } else { sidebar.w(280.0) };
     let main = col().key("main").role("main").grow(1.0).min_w(0.0).h_full().fill(t.bg).child(chat::main_pane(s, cx));
-    let mut root = row().key("window").w_full().h_full().fill(t.bg).on_layout(|s: &mut App, [_, _, w, _]| {
-        if (s.width - w).abs() > 0.5 {
-            s.width = w;
-        }
-    });
+    let mut root = row()
+        .key("window")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .on_layout(|s: &mut App, [_, _, w, _]| {
+            if (s.width - w).abs() > 0.5 {
+                s.width = w;
+            }
+        })
+        .on_key_preview(|s: &mut App, ev, _| s.held_by_input_method(ev));
     if !session_only {
         root = root.child(sidebar);
     }

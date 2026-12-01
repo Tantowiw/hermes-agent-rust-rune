@@ -104,11 +104,12 @@ fn menu_row(s: &App, i: usize) -> El {
     match menu_item(s, i) {
         Some(MenuItem::Provider(p)) => {
             let provider = &options.providers[p];
-            let note = if usable(provider) { "" } else { t!(s, "model.sign_in_note") };
-            col()
-                .w_full()
-                .py(4.0)
-                .child(text(format!("{}{note}", provider.name)).font(type_::SECTION).color(t.text_secondary))
+            let heading = if usable(provider) {
+                provider.name.clone()
+            } else {
+                tf!(s, "model.provider_sign_in", provider = provider.name)
+            };
+            col().w_full().py(4.0).child(text(heading).font(type_::SECTION).color(t.text_secondary))
         }
         Some(MenuItem::Model(p, m)) => {
             let provider = &options.providers[p];

@@ -143,7 +143,7 @@ impl Port for BridgePort {
         self.0.drain()
     }
     fn open_electron(&self) -> Result<(), hermes_model::Text> {
-        Err("not in a test".into())
+        Err(hermes_model::Text::raw("not in a test"))
     }
     fn new_id(&self) -> String {
         hermes_native::bridge::new_id()

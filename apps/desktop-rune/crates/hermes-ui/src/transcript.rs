@@ -25,6 +25,9 @@ use std::borrow::Cow;
 pub const ROW_ESTIMATE: f32 = 96.0;
 /// A tool's arguments or result is shown up to this many characters.
 const DETAIL_LIMIT: usize = 4_000;
+/// The transcript never shrinks below this under a tall card and composer (a short window): the
+/// composer bar scrolls instead, so the conversation stays in sight.
+pub const MIN_HEIGHT: f32 = 72.0;
 
 /// What the list's items are, for the session on screen.
 pub fn item_count(s: &App) -> usize {
@@ -78,6 +81,7 @@ pub fn view(s: &App, _: &mut Cx<App>) -> El {
         .w_full()
         .grow(1.0)
         .shrink()
+        .min_h(MIN_HEIGHT)
         .scroll(ScrollSpec { stick_bottom: true })
         .child(col().key(format!("transcript-rows-{session}")).w_full().growth(GrowthSpec::default()).virtual_rows(
             item_count(s),

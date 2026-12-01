@@ -36,7 +36,7 @@ pub fn active_label(s: &App) -> String {
         .connections
         .iter()
         .find(|c| c.id == id)
-        .map(|c| c.label.clone())
+        .map(|c| s.say(&c.label))
         .unwrap_or_else(|| if id == "local" { t!(s, "connection.this_device").into() } else { id.to_owned() })
 }
 
@@ -79,7 +79,7 @@ pub fn status_text(s: &App) -> StatusText {
         Status::Reconnecting { attempt, last_error, .. } if s.model.ever_ready => StatusText {
             retry: true,
             ..text(
-                tf!(s, "connection.reconnecting", attempt = attempt),
+                tf!(s, "connection.reconnecting", attempt = s.number(u64::from(*attempt))),
                 Some(tf!(s, "connection.dropped", label = label, error = last_error)),
                 Tone::Busy,
             )
@@ -87,7 +87,7 @@ pub fn status_text(s: &App) -> StatusText {
         Status::Reconnecting { attempt, last_error, .. } => StatusText {
             retry: true,
             ..text(
-                tf!(s, "connection.still_trying", label = label, attempt = attempt),
+                tf!(s, "connection.still_trying", label = label, attempt = s.number(u64::from(*attempt))),
                 Some(tf!(s, "connection.last_error", error = last_error)),
                 Tone::Busy,
             )
@@ -107,7 +107,11 @@ pub fn status_text(s: &App) -> StatusText {
         Status::Failed { reason } => StatusText {
             retry: true,
             open_electron: true,
-            ..text(tf!(s, "connection.cannot_connect", label = label), Some(reason.clone()), Tone::Problem)
+            ..text(
+                tf!(s, "connection.cannot_connect", label = label),
+                Some(s.startup_failure.as_ref().map_or_else(|| reason.clone(), |why| s.say(why))),
+                Tone::Problem,
+            )
         },
     };
     out.retry &= chosen;
@@ -166,7 +170,7 @@ pub fn picker(s: &App, _: &mut Cx<App>) -> El {
         let local = Connection {
             id: "local".into(),
             kind: "local".into(),
-            label: t!(s, "connection.this_device").into(),
+            label: hermes_text::msg!("connection.this_device").into(),
             unusable: None,
         };
         let saved = s.model.connections.iter().filter(|c| c.id != "local");
@@ -192,14 +196,14 @@ fn choice(s: &App, c: &Connection, active: bool) -> El {
     let mut item = col()
         .key(format!("connection-{}", c.id))
         .role("button")
-        .label(c.label.as_str())
+        .label(s.say(&c.label))
         .focusable(c.unusable.is_none())
         .disabled(c.unusable.is_some())
         .px(10.0)
         .py(6.0)
         .radius(8.0)
         .fill(if active { t.control_off } else { t.card })
-        .child(text(c.label.as_str()).color(if c.unusable.is_some() { t.text_secondary } else { t.text }))
+        .child(text(s.say(&c.label)).color(if c.unusable.is_some() { t.text_secondary } else { t.text }))
         .child(text(kind).font(type_::LABEL).color(t.text_secondary));
     if let Some(why) = &c.unusable {
         item = item.child(text(s.say(why)).wrap().font(type_::LABEL).color(t.text_secondary));

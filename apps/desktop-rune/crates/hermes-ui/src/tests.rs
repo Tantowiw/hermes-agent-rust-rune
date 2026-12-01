@@ -40,8 +40,8 @@ fn connections() -> Event {
     let c = |id: &str, kind: &str, label: &str, unusable: Option<&str>| Connection {
         id: id.into(),
         kind: kind.into(),
-        label: label.into(),
-        unusable: unusable.map(hermes_model::Text::from),
+        label: hermes_model::Text::raw(label),
+        unusable: unusable.map(hermes_model::Text::raw),
     };
     Event::ConnectionsLoaded {
         connections: vec![
@@ -1163,9 +1163,9 @@ fn settings_open_the_webapp_for_the_connection_in_use_say_when_they_cannot_and_o
 
     // It could not: the reason shows until dismissed, and Settings can be asked for again.
     fake.events.borrow_mut().push(Event::SettingsOpened {
-        result: Err(
-            "Settings cannot be opened for an SSH host yet. Open the Hermes Webapp on that host's own address.".into(),
-        ),
+        result: Err(hermes_model::Text::raw(
+            "Settings cannot be opened for an SSH host yet. Open the Hermes Webapp on that host's own address.",
+        )),
     });
     rt.update(|s, _| {
         s.poll();
@@ -1509,7 +1509,7 @@ fn other_sessions_requests_stay_out_and_the_buttons_that_cannot_work_are_off() {
         nodes
             .iter()
             .find(|n| n["key"] == "clarify-send")
-            .map(|n| n["disabled"] == true || n["actions"].as_array().is_none_or(|a| a.is_empty()))
+            .map(|n| n["states"].as_array().is_some_and(|s| s.iter().any(|s| s == "disabled")))
     };
     assert_eq!(disabled(&rt), Some(true));
     rt.update(|s, _| s.pick("cl1", "hijau", false));
@@ -1548,272 +1548,4 @@ fn every_button_says_what_it_is_by_role_and_name() {
     assert_eq!((choice["role"].as_str(), choice["name"].as_str()), (Some("radio-button"), Some("hijau")));
 }
 
-// ── languages ───────────────────────────────────────────────────────────────────────────────
-
-/// Text in `rt` (already laid out, in a window of `size`) that does not fit where it is drawn: a
-/// text element not meant to be cut (`truncate()`) whose laid-out text is wider (or taller) than
-/// its box, or is clipped by an ancestor on the sides, or sticks out of the window.
-fn unfit<S: 'static>(rt: &Runtime<S>, size: (f32, f32)) -> Vec<String> {
-    let mut out = Vec::new();
-    for e in rt.elements() {
-        let (Some(shown), Some(laid_out)) = (&e.text, e.text_size) else { continue };
-        if e.truncate || e.exiting || e.virtual_extent || shown.trim().is_empty() {
-            continue;
-        }
-        let room_w = e.rect[2] - e.inset[0] - e.inset[2];
-        let room_h = e.rect[3] - e.inset[1] - e.inset[3];
-        let too_wide = laid_out[0] > room_w + 1.0;
-        let too_tall = laid_out[1] > room_h + 1.0;
-        let clipped_sideways = e.visible[2] < e.rect[2] - 1.0 && e.visible[3] > 0.0;
-        let off_window = e.rect[0] + e.rect[2] > size.0 + 1.0;
-        if too_wide || too_tall || clipped_sideways || off_window {
-            out.push(format!(
-                "{} {:?}: text {:.0}x{:.0} in {:.0}x{:.0} (visible {:.0} wide)",
-                e.key.clone().unwrap_or(e.path.clone()),
-                shown.chars().take(40).collect::<String>(),
-                laid_out[0],
-                laid_out[1],
-                room_w,
-                room_h,
-                e.visible[2]
-            ));
-        }
-    }
-    out
-}
-
-/// A scene rendered in `locale` at `size`, judged by [`unfit`].
-fn text_that_does_not_fit(build: fn(&mut App), locale: &str, size: (f32, f32)) -> Vec<String> {
-    let fake = Fake::default();
-    let mut app = App::default();
-    assert!(app.set_locale(locale), "the {locale} locale exists");
-    app.set_port(Box::new(fake));
-    build(&mut app);
-    app.poll();
-    let mut rt = Runtime::new(app, app_view, size, Env { system_dark: false, scale: 1.0 });
-    rt.frame(0.0);
-    rt.frame(0.5);
-    unfit(&rt, size)
-}
-
-#[test]
-fn the_fit_check_sees_text_that_is_cut_and_leaves_alone_what_wraps_or_truncates_on_purpose() {
-    use rune::{col, text};
-    const LONG: &str = "a sentence much too long for the box it is in";
-    let view = |wrap: bool, truncate: bool| -> Vec<String> {
-        let mut rt = Runtime::new(
-            (wrap, truncate),
-            |(wrap, truncate): &(bool, bool), _| {
-                let mut t = text(LONG);
-                if *wrap {
-                    t = t.wrap();
-                }
-                if *truncate {
-                    t = t.truncate();
-                }
-                col().w(60.0).child(t)
-            },
-            (200.0, 200.0),
-            Env { system_dark: false, scale: 1.0 },
-        );
-        rt.frame(0.0);
-        unfit(&rt, (200.0, 200.0))
-    };
-    assert!(!view(false, false).is_empty(), "text that is neither wrapped nor truncated and does not fit");
-    assert!(view(true, false).is_empty(), "wrapped text grows downward");
-    assert!(view(false, true).is_empty(), "truncated on purpose");
-}
-
-#[test]
-fn the_scenes_hold_their_text_in_english_and_in_a_language_forty_percent_longer() {
-    // The same judgement twice: what already overflows in English is a layout the test lets be
-    // (and names); what overflows only in the long language is the layout that cannot take a
-    // language with longer words.
-    let mut worse = Vec::new();
-    let mut looked = 0;
-    for size in [(960.0, 640.0), (390.0, 700.0)] {
-        for (name, build) in scenes::SCENES {
-            if *name == "long-session" {
-                continue; // 2,000 rows: the transcript's own tests judge it
-            }
-            let english = text_that_does_not_fit(*build, "en", size);
-            let pseudo = text_that_does_not_fit(*build, "pseudo", size);
-            looked += 1;
-            // Compare by element: the pseudo text is longer, so its numbers differ, not its keys.
-            let key = |line: &String| line.split(' ').next().unwrap_or_default().to_owned();
-            let already: std::collections::BTreeSet<String> = english.iter().map(key).collect();
-            for line in pseudo.iter().filter(|l| !already.contains(&key(l))) {
-                worse.push(format!("{name} @{}x{}: {line}", size.0, size.1));
-            }
-        }
-    }
-    assert!(looked >= 60, "the scenes were not rendered ({looked})");
-    assert!(worse.is_empty(), "text that no longer fits in a language 40% longer:\n{}", worse.join("\n"));
-}
-
-#[test]
-fn every_view_speaks_the_language_of_its_app_and_a_language_change_reaches_what_is_on_screen() {
-    let (mut app, _) = app_with(Some(Status::Ready));
-    let english = status_text(&app).title;
-    assert_eq!(english, "Connected to VPS");
-    assert!(app.set_locale("pseudo"));
-    let pseudo = status_text(&app).title;
-    assert!(pseudo.starts_with('[') && pseudo.contains("VPS"), "{pseudo}");
-    // What the model holds as a message is rendered in the language the view speaks now.
-    let said = hermes_model::Text::from(hermes_text::msg!("edit.busy"));
-    assert!(app.say(&said).starts_with('['), "{}", app.say(&said));
-    assert!(app.set_locale("en") && app.say(&said) == said.english());
-    // An unknown language changes nothing; two apps speak their own.
-    assert!(!app.set_locale("zz"));
-    let mut other = App::default();
-    other.set_locale("pseudo");
-    assert!(app.say(&said).starts_with('T') && other.say(&said).starts_with('['));
-    // The preference order: the saved choice first, then the system's.
-    app.prefer_languages(["xx", "en-GB"]);
-    assert_eq!(app.say(&said), said.english());
-    // The test locale is never what a system language or a saved choice negotiates to.
-    app.set_locale("pseudo");
-    app.prefer_languages(["en-XA", "en"]);
-    assert_eq!(app.say(&said), said.english());
-}
-
-// ── input methods: Japanese, Mandarin (pinyin) and Korean (Hangul) ──────────────────────────
-
-use rune::Ime;
-
-/// What an input method does for a word: the preedit steps it shows (marked text at the caret, not
-/// part of the field's text), then the text it commits.
-struct Composition {
-    language: &'static str,
-    steps: &'static [&'static str],
-    committed: &'static str,
-}
-
-const COMPOSITIONS: [Composition; 3] = [
-    Composition { language: "Japanese", steps: &["に", "にほ", "にほん"], committed: "日本" },
-    Composition { language: "Mandarin (pinyin)", steps: &["n", "ni", "ni h", "ni hao"], committed: "你好" },
-    // Hangul syllables are built jamo by jamo: the preedit changes under the caret as each arrives.
-    Composition { language: "Korean (Hangul)", steps: &["ㅎ", "하", "한", "한ㄱ"], committed: "한" },
-];
-
-fn preedit(rt: &mut Runtime<App>, text: &str) {
-    rt.ime(Ime::Preedit(text.to_owned(), Some((0, text.len())), Vec::new()));
-    rt.frame(1.0 / 60.0);
-}
-
-fn commit(rt: &mut Runtime<App>, text: &str) {
-    rt.ime(Ime::Commit(text.to_owned()));
-    rt.frame(1.0 / 60.0);
-}
-
-/// Compose `c` in whatever field is focused: the preedit never lands in `text_of`, Enter and Esc
-/// during the composition belong to the input method (nothing is sent, answered or stopped), and
-/// the commit lands in the text.
-fn compose_in(rt: &mut Runtime<App>, c: &Composition, text_of: fn(&App) -> String, before: &str) {
-    for step in c.steps {
-        preedit(rt, step);
-        assert_eq!(
-            text_of(&rt.state),
-            before,
-            "{}: the preedit {step:?} is marked text, not the field's text",
-            c.language
-        );
-    }
-    // The input method owns Enter (it picks the candidate) and Esc (it cancels the composition).
-    key(rt, Key::Enter);
-    assert_eq!(text_of(&rt.state), before, "{}: Enter during a composition does not submit", c.language);
-    key(rt, Key::Escape);
-    commit(rt, c.committed);
-}
-
-fn draft_text(s: &App) -> String {
-    s.model.active_session.as_ref().and_then(|id| s.drafts.get(id)).map(|d| d.edit.text.clone()).unwrap_or_default()
-}
-
-#[test]
-fn composing_in_the_message_field_never_sends_or_stops_and_the_commit_lands() {
-    for c in &COMPOSITIONS {
-        let (mut rt, fake) = composing(running_session);
-        compose_in(&mut rt, c, draft_text, "");
-        // Esc during the composition did not stop the running turn, Enter did not send.
-        let out = sent(&mut rt, &fake);
-        assert!(submits_of(&out).is_empty(), "{}: {out:?}", c.language);
-        assert!(call_of(&out, "session.interrupt").is_none(), "{}: Esc stopped the turn: {out:?}", c.language);
-        assert_eq!(draft_text(&rt.state), c.committed, "{}: the commit is the text", c.language);
-
-        // Not vacuous: with the composition over, Esc does stop the turn.
-        key(&mut rt, Key::Escape);
-        let out = sent(&mut rt, &fake);
-        assert!(call_of(&out, "session.interrupt").is_some(), "{}: Esc after the commit stops: {out:?}", c.language);
-    }
-}
-
-#[test]
-fn what_was_committed_goes_out_whole_and_a_second_word_composes_after_it() {
-    let (mut rt, fake) = composing(idle_session);
-    for c in &COMPOSITIONS {
-        for step in c.steps {
-            preedit(&mut rt, step);
-        }
-        commit(&mut rt, c.committed);
-    }
-    let all: String = COMPOSITIONS.iter().map(|c| c.committed).collect();
-    assert_eq!(draft_text(&rt.state), all);
-    key(&mut rt, Key::Enter);
-    let out = sent(&mut rt, &fake);
-    assert_eq!(submits_of(&out).first().map(|p| p["text"].clone()), Some(json!(all)), "{out:?}");
-}
-
-fn other_text(s: &App) -> String {
-    s.prompt_ui.other.get("cl1").map(|e| e.text.clone()).unwrap_or_default()
-}
-
-#[test]
-fn composing_in_the_other_answer_of_a_question_does_not_answer_it_until_the_commit_is_entered() {
-    for c in &COMPOSITIONS {
-        let (mut rt, fake) = scene(scenes::clarify);
-        press(&mut rt, "clarify-other");
-        compose_in(&mut rt, c, other_text, "");
-        assert!(
-            call_of(&sent(&mut rt, &fake), "clarify.respond").is_none(),
-            "{}: answered mid-composition",
-            c.language
-        );
-        assert_eq!(other_text(&rt.state), c.committed, "{}", c.language);
-        // Enter after the commit answers with exactly what was committed.
-        key(&mut rt, Key::Enter);
-        let answered = call_of(&sent(&mut rt, &fake), "clarify.respond").map(|p| p["answer"].clone());
-        assert_eq!(answered, Some(json!(c.committed)), "{}", c.language);
-    }
-}
-
-fn rename_text(s: &App) -> String {
-    s.rename.as_ref().map(|d| d.edit.text.clone()).unwrap_or_default()
-}
-
-#[test]
-fn composing_a_new_title_does_not_save_it_until_the_commit_is_entered() {
-    for c in &COMPOSITIONS {
-        let (mut rt, fake) = scene(scenes::empty_session);
-        rt.frame(0.0);
-        press(&mut rt, "session-title");
-        rt.update(|s, _| {
-            if let Some(draft) = s.rename.as_mut() {
-                draft.edit.replace_text("");
-            }
-        });
-        press(&mut rt, "rename-field");
-        compose_in(&mut rt, c, rename_text, "");
-        let out = sent(&mut rt, &fake);
-        assert!(rt.state.rename.is_some(), "{}: the field closed mid-composition", c.language);
-        assert!(
-            !out.iter().any(|c| matches!(c, Command::Call { method: "session.mutate", .. })),
-            "{}: {out:?}",
-            c.language
-        );
-        assert_eq!(rename_text(&rt.state), c.committed, "{}", c.language);
-        key(&mut rt, Key::Enter);
-        let params = mutate(&sent(&mut rt, &fake));
-        assert_eq!(params["payload"], json!({"title": c.committed}), "{}", c.language);
-    }
-}
+mod languages;

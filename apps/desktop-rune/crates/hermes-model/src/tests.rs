@@ -128,8 +128,13 @@ fn pair(kind: &str, text: &str) -> (String, String) {
 #[test]
 fn the_last_used_connection_opens_unless_it_cannot_be_used_and_only_once() {
     let connections = vec![
-        Connection { id: "vps".into(), kind: "ssh".into(), label: "VPS".into(), unusable: None },
-        Connection { id: "sealed".into(), kind: "remote".into(), label: "S".into(), unusable: Some("sign in".into()) },
+        Connection { id: "vps".into(), kind: "ssh".into(), label: Text::raw("VPS"), unusable: None },
+        Connection {
+            id: "sealed".into(),
+            kind: "remote".into(),
+            label: Text::raw("S"),
+            unusable: Some(Text::raw("sign in")),
+        },
     ];
     let loaded =
         |last: &str| Event::ConnectionsLoaded { connections: connections.clone(), last_used: Some(last.into()) };
@@ -817,6 +822,7 @@ fn a_refused_rename_adopts_the_fences_the_owner_names_and_is_not_applied_again_b
     assert_eq!((open.revision, open.execution_generation), (Some(7), Some(9)));
     let Some(EditState::Failed(why)) = edit_state(&state) else { panic!("{:?}", open.edit) };
     assert!(why.english().contains("changed somewhere else"), "{why:?}");
+    assert_eq!(why.name(), Some("edit.revision_conflict"), "a sentence of ours, said in the user's language");
     // The next attempt is a new request at the revision the owner named.
     let (_, next) = mutate_call(&rename(&mut state, "Judul", "req-2"));
     assert_eq!((next["request_id"].as_str(), next["expected_revision"].as_i64()), (Some("req-2"), Some(7)));
@@ -847,7 +853,7 @@ fn an_edit_needs_a_session_that_has_been_read() {
     step(&mut state, Event::OpenSession { session_id: "s1".into() });
     let out = rename(&mut state, "Judul", "req-1");
     assert!(out.is_empty(), "no revision to fence yet: {out:?}");
-    assert!(matches!(edit_state(&state), Some(EditState::Failed(why)) if why.english().contains("still loading")));
+    assert!(matches!(edit_state(&state), Some(EditState::Failed(why)) if why.name() == Some("edit.loading")));
     // The model also needs the execution generation.
     let mut state = open_for_edits();
     state.open.get_mut("s1").expect("open").execution_generation = None;
@@ -936,7 +942,7 @@ fn a_guarded_model_asks_first_and_only_the_users_confirmation_applies_it() {
     let open = state.session("s1").expect("open");
     assert!(open.model_confirm.is_none(), "never a loop");
     assert!(
-        matches!(&open.edit, Some(e) if matches!(&e.state, EditState::Failed(why) if why.english().contains("again")))
+        matches!(&open.edit, Some(e) if matches!(&e.state, EditState::Failed(why) if why.name() == Some("edit.confirm_again")))
     );
 }
 
@@ -948,7 +954,7 @@ fn a_pick_made_during_a_turn_is_said_to_wait_for_the_next_one() {
     step(&mut state, Event::Answered { tag, result: Ok(answer) });
     let open = state.session("s1").expect("open");
     assert!(
-        matches!(&open.edit, Some(e) if matches!(&e.state, EditState::Deferred(note) if note.english().contains("next turn")))
+        matches!(&open.edit, Some(e) if matches!(&e.state, EditState::Deferred(note) if note.name() == Some("edit.deferred") && note.english().contains("claude-x")))
     );
     assert!(open.info.get("model").is_none(), "the model in use has not changed");
     step(&mut state, Event::DismissEdit { session_id: "s1".into() });
@@ -1020,7 +1026,7 @@ fn a_pick_made_during_a_turn_is_decided_at_the_boundary_and_the_outcome_reaches_
         "target_model": "claude-x", "model": "claude-sonnet"});
     step(&mut state, event("session.updated", "s1", None, refused));
     assert!(
-        matches!(edit_state(&state), Some(EditState::Failed(why)) if why.english().contains("claude-x") && why.english().contains("no_credentials"))
+        matches!(edit_state(&state), Some(EditState::Failed(why)) if why.name() == Some("edit.model_refused") && why.english().contains("claude-x") && why.english().contains("no_credentials"))
     );
 }
 
@@ -1495,7 +1501,8 @@ fn a_file_is_attached_by_path_here_and_by_its_bytes_for_a_gateway_elsewhere() {
 
     // A VPS cannot read this computer's disk: the bytes go as a data URL.
     let mut state = with_open_session();
-    state.connections = vec![Connection { id: "vps".into(), kind: "ssh".into(), label: "VPS".into(), unusable: None }];
+    state.connections =
+        vec![Connection { id: "vps".into(), kind: "ssh".into(), label: Text::raw("VPS"), unusable: None }];
     state.active_connection = Some("vps".into());
     let out = attach(&mut state, "f1", Source::Path("/Users/me/catatan.txt".into()));
     assert!(matches!(&out[..], [Command::ReadFile { max_bytes, .. }] if *max_bytes == 16 * 1024 * 1024));
@@ -1516,14 +1523,23 @@ fn attachments_that_cannot_be_staged_say_why_and_a_removed_one_ignores_late_answ
     let mut state = with_open_session();
     // Not an image the gateway takes.
     attach(&mut state, "bad", Source::Bytes { name: "paste".into(), bytes: b"%PDF-1.4".to_vec() });
-    assert!(matches!(attachment(&state, "bad").state, AttachState::Failed(why) if why.english().contains("PNG")));
+    assert!(
+        matches!(attachment(&state, "bad").state, AttachState::Failed(why) if why.name() == Some("attach.image_kind"))
+    );
+    // An image over the gateway's limit, said in the user's language.
+    let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+    big.resize(composer::IMAGE_MAX_BYTES + 1, 0);
+    attach(&mut state, "big", Source::Bytes { name: "big.png".into(), bytes: big });
+    assert!(
+        matches!(attachment(&state, "big").state, AttachState::Failed(why) if why.name() == Some("attach.image_too_big"))
+    );
     // The disk read failed.
     attach(&mut state, "gone", Source::Path("/nope/x.png".into()));
     step(
         &mut state,
-        Event::FileRead { session_id: "s1".into(), id: "gone".into(), result: Err("no such file".into()) },
+        Event::FileRead { session_id: "s1".into(), id: "gone".into(), result: Err(Text::raw("no such file")) },
     );
-    assert_eq!(attachment(&state, "gone").state, AttachState::Failed("no such file".into()));
+    assert_eq!(attachment(&state, "gone").state, AttachState::Failed(Text::raw("no such file")));
     // A failed attachment is not sent, and does not hold the send.
     draft(&mut state, "tetap kirim");
     assert_eq!(submits(&send(&mut state, "in-1")), [json!({"session_id": "s1", "text": "tetap kirim"})]);
@@ -1674,8 +1690,8 @@ fn settings_open_for_the_connection_in_use_one_at_a_time_and_say_why_they_did_no
     assert_eq!(out, [Command::OpenSettings { connection_id: None }]);
     assert_eq!(state.settings, SettingsState::Opening);
     assert!(step(&mut state, Event::OpenSettings).is_empty(), "one at a time");
-    step(&mut state, Event::SettingsOpened { result: Err("no browser".into()) });
-    assert_eq!(state.settings, SettingsState::Failed("no browser".into()));
+    step(&mut state, Event::SettingsOpened { result: Err(Text::raw("no browser")) });
+    assert_eq!(state.settings, SettingsState::Failed(Text::raw("no browser")));
     step(&mut state, Event::DismissSettings);
     assert_eq!(state.settings, SettingsState::Idle);
     // The connection the user chose is the one named.
@@ -1714,11 +1730,11 @@ fn the_update_check_offers_a_newer_version_once_and_opens_only_the_page_it_found
     let out = step(&mut state, Event::OpenDownload);
     assert_eq!(out, [Command::OpenDownload { url: "https://github.com/o/r/releases/tag/desktop-rune-v0.2.0".into() }]);
     // The page did not open: it says why.
-    step(&mut state, Event::DownloadOpened { result: Err("no browser".into()) });
-    assert_eq!(state.update, UpdateState::Failed("no browser".into()));
+    step(&mut state, Event::DownloadOpened { result: Err(Text::raw("no browser")) });
+    assert_eq!(state.update, UpdateState::Failed(Text::raw("no browser")));
     step(&mut state, Event::CheckUpdate);
-    step(&mut state, Event::UpdateChecked { result: Err("offline".into()) });
-    assert_eq!(state.update, UpdateState::Failed("offline".into()));
+    step(&mut state, Event::UpdateChecked { result: Err(Text::raw("offline")) });
+    assert_eq!(state.update, UpdateState::Failed(Text::raw("offline")));
 }
 
 // ── fixes from the review: steer fallbacks, attachments, completion kinds, fences ──────────────
@@ -1959,5 +1975,18 @@ fn state_name(state: &AssistantState) -> String {
     match state {
         AssistantState::Failed { error } => format!("Failed {{ error: {:?} }}", error.english()),
         other => format!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_failure_the_app_found_is_said_in_the_users_language_and_a_log_gets_only_its_shape() {
+    let found =
+        Failure::said(hermes_text::msg!("file.unreadable", name = "rahasia.txt", error = "boom"), "rahasia.txt: boom");
+    assert_eq!(found.text().name(), Some("file.unreadable"));
+    let theirs = Failure { code: Some(4001), message: "the gateway's words".into(), data: None, local: None };
+    assert_eq!(theirs.text(), Text::raw("the gateway's words"));
+    // The message may quote a file, a command or what the gateway said about the user's data.
+    for shown in [format!("{found:?}"), format!("{theirs:?}")] {
+        assert!(!shown.contains("rahasia") && !shown.contains("boom") && !shown.contains("words"), "{shown}");
     }
 }

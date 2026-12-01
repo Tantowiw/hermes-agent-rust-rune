@@ -13,6 +13,9 @@ use std::collections::HashSet;
 
 pub const REGISTRY_VERSION: u64 = 2;
 pub const LOCAL_CONNECTION_ID: &str = "local";
+/// The name both apps give the local gateway's entry when the file has none: a client shows it in
+/// its own language (a name the user changed is shown as written).
+pub const LOCAL_DEFAULT_LABEL: &str = "This device";
 pub const QUARANTINE_CAP: usize = 20;
 pub const LABEL_MAX: usize = 64;
 pub const KINDS: &[&str] = &["local", "remote", "cloud", "ssh"];
@@ -215,7 +218,7 @@ pub fn normalize(raw: Option<&Value>) -> Value {
     }
     let mut connections = norm.connections;
     if !connections.iter().any(|c| c["kind"] == "local") {
-        connections.insert(0, local_entry("This device"));
+        connections.insert(0, local_entry(LOCAL_DEFAULT_LABEL));
     }
     let ids: HashSet<&str> = connections.iter().filter_map(|c| c["id"].as_str()).collect();
     let stored_primary = trimmed(parsed.get("primary"));

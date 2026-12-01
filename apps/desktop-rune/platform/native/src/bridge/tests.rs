@@ -88,6 +88,15 @@ fn the_picker_lists_every_saved_connection_and_opens_what_the_launch_mode_says()
     assert!(listed.contains(&("sealed", "remote", true)), "a keychain-sealed token cannot be read here");
     assert!(listed.contains(&("cloud", "remote", false)), "an OAuth sign-in is read when dialing");
     assert_eq!(launch.as_deref(), Some("vps"));
+    // Why it cannot be dialed, and the local entry's stored name, are said in the user's language;
+    // a name the user gave is shown as written.
+    let said = |id: &str| connections.iter().find(|c| c.id == id).expect("listed");
+    assert_eq!(said("sealed").unusable.as_ref().and_then(|t| t.name()), Some("connection.sealed_token"));
+    assert_eq!(said("local").label.name(), Some("connection.this_device"));
+    assert_eq!(said("vps").label, hermes_model::Text::raw("VPS"));
+    let renamed =
+        registry::normalize(Some(&json!({"connections": [{"id": "local", "kind": "local", "label": "Laptop"}]})));
+    assert_eq!(connections_of(&renamed).0[0].label, hermes_model::Text::raw("Laptop"));
     let last_used = registry::normalize(Some(&json!({"primary": "vps", "lastUsed": "lab", "launchMode": "last-used",
         "connections": [{"id": "vps", "kind": "ssh", "label": "VPS", "host": "h"},
                         {"id": "lab", "kind": "remote", "label": "Lab", "url": "https://l.example", "token": "t"}]})));
@@ -181,6 +190,11 @@ fn with_no_connection_a_call_fails_an_input_is_not_sent_and_try_again_builds_it_
     ]);
     let answered = wait_for(&bridge, |e| e.len() >= 2);
     assert!(matches!(&answered[0], Event::Answered { tag: t, result: Err(_) } if *t == tag), "{answered:?}");
+    // In the user's language: a sentence of ours, not English.
+    assert!(
+        matches!(&answered[0], Event::Answered { result: Err(f), .. } if f.text().name() == Some("call.not_connected")),
+        "{answered:?}"
+    );
     assert!(
         matches!(&answered[1], Event::Gateway { epoch: 2, event: GatewayEvent::Submission(SubmissionEvent::NotSent { input_id, .. }) } if input_id == "in-1"),
         "{answered:?}"
@@ -204,11 +218,33 @@ fn with_no_connection_a_call_fails_an_input_is_not_sent_and_try_again_builds_it_
 }
 
 #[test]
+fn the_bridge_says_first_which_languages_the_user_wants_the_saved_one_before_the_systems() {
+    let root = TempRoot::new("languages");
+    Stores::at(&root.0)
+        .write_prefs(&[(hermes_text::LOCALE_PREFERENCE.to_owned(), Some("ko".to_owned()))], false)
+        .expect("prefs");
+    let bridge = Bridge::start(config(&root), || {}).expect("started");
+    let seen = wait_for(&bridge, |e| e.iter().any(|e| matches!(e, Event::LanguagesPreferred { .. })));
+    let Some(Event::LanguagesPreferred { tags }) = seen.first() else { panic!("the languages come first: {seen:?}") };
+    let mut wanted = vec!["ko".to_owned()];
+    wanted.extend(hermes_text::system_languages());
+    assert_eq!(*tags, wanted);
+    drop(bridge);
+    // Nothing saved: the system's alone.
+    let tags = |event: Event| match event {
+        Event::LanguagesPreferred { tags } => tags,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(tags(languages(None, vec!["id-ID".into()])), ["id-ID"]);
+    assert!(tags(languages(Some(" "), Vec::new())).is_empty());
+}
+
+#[test]
 fn a_connection_added_in_electron_reaches_the_picker() {
     let root = TempRoot::new("refresh");
     let bridge = Bridge::start(config(&root), || {}).expect("started");
-    let first = wait_for(&bridge, |e| !e.is_empty());
-    let Event::ConnectionsLoaded { connections, .. } = &first[0] else { panic!("{first:?}") };
+    let first = wait_for(&bridge, |e| e.len() >= 2);
+    let Event::ConnectionsLoaded { connections, .. } = &first[1] else { panic!("{first:?}") };
     assert_eq!(connections.len(), 1, "this device only");
     save_registry(&root, json!([{"id": "vps", "kind": "ssh", "label": "VPS", "host": "vps.example"}]));
     let again = wait_for(&bridge, |e| !e.is_empty());
@@ -224,8 +260,10 @@ fn the_bridge_lists_the_connections_then_reports_a_connection_it_cannot_dial_und
     let root = TempRoot::new("list");
     let (wakes, wake) = counting();
     let bridge = Bridge::start(config(&root), wake).expect("started");
-    let loaded = wait_for(&bridge, |e| !e.is_empty());
-    assert!(matches!(&loaded[0], Event::ConnectionsLoaded { last_used: Some(id), .. } if id == "local"), "{loaded:?}");
+    // One batch, one wake: the languages to speak, then the connections.
+    let loaded = wait_for(&bridge, |e| e.len() >= 2);
+    assert!(matches!(&loaded[0], Event::LanguagesPreferred { .. }), "{loaded:?}");
+    assert!(matches!(&loaded[1], Event::ConnectionsLoaded { last_used: Some(id), .. } if id == "local"), "{loaded:?}");
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
 
     bridge.send([Command::Connect { epoch: 3, connection_id: Some("gone".into()), remember: true }]);
@@ -250,9 +288,11 @@ fn an_attached_file_is_read_whole_unless_it_is_too_big_missing_or_not_a_file() {
     assert!(read_capped(small.to_str().expect("path"), 4).is_ok());
     let why = read_capped(small.to_str().expect("path"), 3).expect_err("over the cap");
     assert!(why.english().contains("catatan.txt is over"), "{why:?}");
+    assert_eq!(why.name(), Some("file.too_big"));
 
     let missing = read_capped(dir.join("nope.txt").to_str().expect("path"), 1024).expect_err("missing");
     assert!(missing.english().contains("nope.txt could not be read"), "{missing:?}");
+    assert_eq!(missing.name(), Some("file.unreadable"));
     let not_a_file = read_capped(dir.to_str().expect("path"), 1024).expect_err("a directory");
     assert!(not_a_file.english().contains("is not a file"), "{not_a_file:?}");
     let _ = std::fs::remove_dir_all(dir);
@@ -588,7 +628,8 @@ fn a_connection_dialed_again_under_the_same_epoch_answers_what_it_still_owed() {
     let owed = worker.disconnect(Some(7));
     assert!(worker.conn.is_none());
     assert!(
-        owed.iter().any(|e| matches!(e, Event::Answered { tag, result: Err(_) } if *tag == call)),
+        owed.iter().any(|e| matches!(e, Event::Answered { tag, result: Err(f) }
+            if *tag == call && f.text().name() == Some("call.rebuilt"))),
         "the call: {owed:?}"
     );
     assert!(

@@ -363,9 +363,9 @@ fn card(s: &App, key: &str, label: &str, title: &str, more: usize) -> El {
         .gap(8.0)
         .items_center()
         .child(dot(tok::accent(3, s.dark)))
-        .child(text(title.to_owned()).font(type_::TITLE).color(t.text).grow(1.0));
+        .child(text(title.to_owned()).wrap().font(type_::TITLE).color(t.text).grow(1.0));
     if more > 0 {
-        head = head.child(muted(tf!(s, "prompt.more_waiting", more = more), s.dark));
+        head = head.child(muted(tf!(s, "prompt.more_waiting", more = s.number(more as u64)), s.dark));
     }
     col()
         .key(key.to_owned())
@@ -399,9 +399,9 @@ fn command_block(s: &App, command: &str) -> El {
 fn timeout_note(s: &App, seconds: Option<u64>) -> Option<El> {
     let seconds = seconds?;
     let wait = if seconds >= 120 {
-        tf!(s, "prompt.minutes", n = seconds.div_ceil(60))
+        tf!(s, "prompt.minutes", n = s.number(seconds.div_ceil(60)))
     } else {
-        tf!(s, "prompt.seconds", n = seconds)
+        tf!(s, "prompt.seconds", n = s.number(seconds))
     };
     Some(muted(tf!(s, "prompt.timeout", wait = wait), s.dark))
 }
@@ -413,7 +413,8 @@ fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: us
     if !a.command.is_empty() {
         out = out.child(command_block(s, &a.command));
     }
-    out = out.child(text(a.description.clone()).wrap().font(type_::LABEL).color(t.text_secondary));
+    out = out
+        .child(text(s.say(&a.description)).key("prompt-description").wrap().font(type_::LABEL).color(t.text_secondary));
     if let Some(note) = timeout_note(s, a.timeout_s) {
         out = out.child(note);
     }

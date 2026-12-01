@@ -160,6 +160,17 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
 
+      # A build script that leaves something newer than its own run behind (hermes-text's once
+      # did) makes every later build recompile the crates above it: building again what `test`
+      # just built must compile nothing.
+      - name: a second build compiles nothing
+        run: |
+          cargo test --workspace --locked --no-run -v > "$RUNNER_TEMP/second-build.txt" 2>&1
+          if grep -E '^\s+(Dirty|Compiling) ' "$RUNNER_TEMP/second-build.txt"; then
+            echo "a build with nothing changed recompiled the crates above"
+            exit 1
+          fi
+
       # Fase 1's definition of done against a real gateway: this checkout's Hermes (its locked
       # dependencies were installed above), isolated by spikes/gate (temporary HERMES_HOME and
       # HOME, cleared environment, stdlib mock LLM). Prompt -> stream -> socket cut -> replay with

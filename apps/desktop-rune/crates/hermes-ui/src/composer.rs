@@ -17,7 +17,7 @@ use hermes_model::composer::{
 };
 use hermes_model::{Event, OpenSession};
 use rune::tok::{self, type_};
-use rune::{ClipboardContent, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{ClipboardContent, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 use std::path::PathBuf;
 
 /// How many completions the popover shows at once.
@@ -388,6 +388,10 @@ fn chips(s: &App, open: &OpenSession) -> Option<El> {
         let label =
             if state.is_empty() { a.name.clone() } else { tf!(s, "attach.label", name = a.name, state = state) };
         let session = open.session_id.clone();
+        let mut reason = text(state.clone()).truncate().min_w(0.0).shrink().font(type_::LABEL).color(color);
+        if !state.is_empty() {
+            reason = reason.help_when_truncated(state);
+        }
         bar = bar.child(
             row()
                 .key(format!("attachment-{}", a.id))
@@ -399,8 +403,12 @@ fn chips(s: &App, open: &OpenSession) -> Option<El> {
                 .gap(6.0)
                 .items_center()
                 .fill(t.control_off)
+                // A chip never runs past the bar: the name and a long failure reason give way (the
+                // reason in full is the chip's label and the reason's tooltip), the ✕ stays.
+                .min_w(0.0)
+                .shrink()
                 .child(text(format!("{icon} {}", a.name)).truncate().font(type_::LABEL).color(t.text)) // i18n-ok: an icon and a file name
-                .child(text(state).font(type_::LABEL).color(color))
+                .child(reason)
                 .child(link(format!("remove-attachment-{id}"), "✕", s.dark, move |s| {
                     s.dispatch(Event::RemoveAttachment { session_id: session.clone(), id: id.clone() });
                 }))
@@ -564,7 +572,17 @@ pub fn view(s: &App, open: &OpenSession) -> El {
         })
         .on_drop_files(|s: &mut App, paths: &[PathBuf], _| s.attach_paths(paths));
 
-    let mut out = col().key("composer-bar").w_full().px(16.0).py(12.0).gap(8.0);
+    // In a window too short for the transcript's least height plus a card and the field, the bar
+    // scrolls (the card first, the field at its end) rather than squeezing the transcript away.
+    let mut out = col()
+        .key("composer-bar")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: true })
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0);
     // What waits on the user comes first: it blocks the turn.
     if let Some(card) = crate::prompts::view(s, open) {
         out = out.child(card);

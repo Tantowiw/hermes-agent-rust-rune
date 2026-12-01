@@ -203,8 +203,10 @@ pub fn settings(s: &App) -> El {
     out = out.child(update_status(s));
     let checking = s.model.update == hermes_model::UpdateState::Checking;
     out.child(
+        // Two buttons side by side, the second on its own line when their words are long.
         row()
             .gap(8.0)
+            .flex_wrap()
             .items_center()
             .child(crate::composer::action("open-settings", t!(s, "settings.button"), s.dark, ready && !busy, |s| {
                 s.dispatch(Event::OpenSettings);
@@ -251,6 +253,7 @@ fn update_status(s: &App) -> El {
                 row().gap(6.0).items_center().child(dot(tok::accent(3, s.dark))).child(
                     text(tf!(s, "update.available_text", latest = u.latest, current = u.current))
                         .wrap()
+                        .grow(1.0)
                         .font(type_::LABEL)
                         .color(t.text),
                 ),

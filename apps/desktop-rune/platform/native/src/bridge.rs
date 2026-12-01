@@ -227,12 +227,12 @@ fn read_capped(path: &str, max_bytes: usize) -> Result<hermes_model::composer::F
     use std::io::Read as _;
     let name =
         std::path::Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
-    let too_big = || Text::from(msg!("file.too_big", name = name, mb = max_bytes / (1024 * 1024)));
-    let unreadable = |e: std::io::Error| Text::from(msg!("file.unreadable", name = name, error = e));
+    let too_big = || Text::from(msg!("file.too_big", name = &name, mb = max_bytes / (1024 * 1024)));
+    let unreadable = |e: std::io::Error| Text::from(msg!("file.unreadable", name = &name, error = e));
     // Looked at before it is opened: Windows refuses to open a directory at all, Unix opens it.
     let meta = std::fs::metadata(path).map_err(unreadable)?;
     if !meta.is_file() {
-        return Err(msg!("file.not_a_file", name = name).into());
+        return Err(msg!("file.not_a_file", name = &name).into());
     }
     if usize::try_from(meta.len()).map_or(true, |len| len > max_bytes) {
         return Err(too_big());
@@ -335,9 +335,16 @@ impl Worker {
         };
         // A failed first read still lets the app start (on this device); a failed later one keeps
         // the list the model has.
-        if read_ok || !self.listed {
-            self.queue.push_all([event]);
+        if !self.listed {
+            // The first batch also says which languages to speak, so the first frame is in it.
+            let stores = self.config.stores.clone();
+            let saved = tokio::task::spawn_blocking(move || stores.read_prefs()).await.ok().and_then(Result::ok);
+            let saved = saved.and_then(|prefs| prefs.values.get(hermes_text::LOCALE_PREFERENCE).cloned());
+            let wanted = languages(saved.as_ref().and_then(Value::as_str), hermes_text::system_languages());
+            self.queue.push_all([wanted, event]);
             self.listed = true;
+        } else if read_ok {
+            self.queue.push_all([event]);
         }
         self.registry_stamp = read_ok.then_some(stamp);
     }
@@ -485,7 +492,7 @@ impl Worker {
     fn unconnected(&mut self, command: Command) {
         let epoch = self.wanted.as_ref().map_or(0, |w| w.epoch);
         let event = match command {
-            Command::Call { tag, .. } => Event::Answered { tag, result: Err(Failure::new("not connected")) },
+            Command::Call { tag, .. } => Event::Answered { tag, result: Err(call_failure(CallFailure::NotReady)) },
             Command::Rest { tag, .. } => {
                 let failure = RestFailure::new(RestFailureKind::NotConnected, "not connected");
                 Event::RestAnswered { tag, result: Err(failure) }
@@ -555,7 +562,8 @@ impl Worker {
         }
         let mut events: Vec<Event> = out.events.into_iter().filter_map(|event| conn.event(event)).collect();
         for (_, tag) in conn.tags.drain() {
-            events.push(Event::Answered { tag, result: Err(Failure::new("the connection was rebuilt")) });
+            let failure = Failure::said(msg!("call.rebuilt"), "the connection was rebuilt before the answer");
+            events.push(Event::Answered { tag, result: Err(failure) });
         }
         for (_, tag) in conn.rest.drain() {
             let failure = RestFailure::new(RestFailureKind::NotConnected, "the connection was rebuilt");
@@ -628,6 +636,13 @@ fn journal_store(connection_id: &str) -> String {
     format!("journal-{id}")
 }
 
+/// The languages to speak, the most wanted first: the choice saved in `ui-preferences.json` (the
+/// Rune-only key), then the system's.
+pub fn languages(saved: Option<&str>, system: Vec<String>) -> Event {
+    let tags = saved.filter(|s| !s.trim().is_empty()).map(str::to_owned).into_iter().chain(system).collect();
+    Event::LanguagesPreferred { tags }
+}
+
 /// The saved connections as the picker shows them, and the one the launch mode opens
 /// (`launchMode`: `last-used` opens `lastUsed`, otherwise `primary`).
 pub fn connections_of(registry: &Value) -> (Vec<Connection>, Option<String>) {
@@ -636,7 +651,10 @@ pub fn connections_of(registry: &Value) -> (Vec<Connection>, Option<String>) {
         .filter_map(|entry| {
             let id = entry["id"].as_str()?.to_owned();
             let kind = entry["kind"].as_str().unwrap_or("local").to_owned();
-            let label = entry["label"].as_str().filter(|l| !l.is_empty()).unwrap_or(&id).to_owned();
+            let label = match entry["label"].as_str().filter(|l| !l.is_empty()).unwrap_or(&id) {
+                registry::LOCAL_DEFAULT_LABEL if kind == "local" => msg!("connection.this_device").into(),
+                label => Text::raw(label),
+            };
             Some(Connection { unusable: unusable(entry), id, kind, label })
         })
         .collect();

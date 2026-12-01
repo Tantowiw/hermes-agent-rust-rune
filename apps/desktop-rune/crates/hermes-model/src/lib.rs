@@ -58,7 +58,8 @@ pub struct Connection {
     pub id: String,
     /// `local`, `ssh`, `remote` or `cloud`.
     pub kind: String,
-    pub label: String,
+    /// Its name: as saved, or ours when it is the name the store gives the local gateway.
+    pub label: Text,
     /// Why it cannot be dialed now (a sealed `safeStorage` secret: sign in again in Electron).
     pub unusable: Option<Text>,
 }
@@ -86,8 +87,9 @@ pub struct Request {
 }
 
 /// A call's failure: the gateway's error (with its `data`, e.g. a conflict's current revision)
-/// or why no answer came.
-#[derive(Clone, Debug, PartialEq)]
+/// or why no answer came. Its `Debug` prints only shapes: the message may quote a file name, a
+/// command or what the gateway said about the user's data.
+#[derive(Clone, PartialEq)]
 pub struct Failure {
     /// The JSON-RPC code; `None` when no answer came (disconnected, timed out).
     pub code: Option<i64>,
@@ -112,6 +114,17 @@ impl Failure {
     /// What a view shows for it.
     pub fn text(&self) -> Text {
         self.local.as_deref().cloned().map_or_else(|| Text::raw(self.message.clone()), Text::Msg)
+    }
+}
+
+impl fmt::Debug for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Failure")
+            .field("code", &self.code)
+            .field("message", &format_args!("<{} chars>", self.message.chars().count()))
+            .field("data", &self.data.as_ref().map(|_| "..."))
+            .field("local", &self.local)
+            .finish()
     }
 }
 
@@ -472,6 +485,11 @@ pub enum Event {
         result: Result<(), Text>,
     },
     /// The view showed the outcome: it stops showing it.
+    /// The languages the user wants the app in, the most wanted first (BCP 47 tags: the saved
+    /// choice, then the system's). The model keeps them; the view speaks the best match.
+    LanguagesPreferred {
+        tags: Vec<String>,
+    },
     DismissUpdate,
     /// The user asks for the Webapp's Settings.
     OpenSettings,
@@ -571,6 +589,8 @@ pub enum SettingsState {
 /// The whole app state.
 #[derive(Clone, Default, PartialEq)]
 pub struct State {
+    /// The languages the user wants, the most wanted first ([`Event::LanguagesPreferred`]).
+    pub languages: Vec<String>,
     pub connections: Vec<Connection>,
     /// The connection the app dials (`None`: the local gateway).
     pub active_connection: Option<String>,
@@ -779,6 +799,7 @@ impl fmt::Debug for Event {
             Event::OpenDownload => f.write_str("OpenDownload"),
             Event::DownloadOpened { result } => f.debug_struct("DownloadOpened").field("result", result).finish(),
             Event::DismissUpdate => f.write_str("DismissUpdate"),
+            Event::LanguagesPreferred { tags } => f.debug_struct("LanguagesPreferred").field("tags", tags).finish(),
             Event::OpenSettings => f.write_str("OpenSettings"),
             Event::SettingsOpened { result } => f.debug_struct("SettingsOpened").field("result", result).finish(),
             Event::DismissSettings => f.write_str("DismissSettings"),
@@ -1022,6 +1043,7 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
                 state.update = UpdateState::Failed(why);
             }
         }
+        Event::LanguagesPreferred { tags } => state.languages = tags,
         Event::DismissUpdate => {
             if !matches!(state.update, UpdateState::Available(_) | UpdateState::Checking) {
                 state.update = UpdateState::Idle;

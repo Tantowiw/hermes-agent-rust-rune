@@ -15,6 +15,7 @@
 //! `Debug`, a log or the state).
 
 use crate::{Prompt, Request};
+use hermes_text::{Text, msg};
 use serde_json::{Value, json};
 
 /// One approval choice, in the order the cards list them.
@@ -55,8 +56,9 @@ impl Choice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Approval {
     pub command: String,
-    /// What the gateway says the command does (Electron's fallback: "dangerous command").
-    pub description: String,
+    /// What the gateway says the command does, or our words when it says nothing (Electron's
+    /// fallback, "dangerous command").
+    pub description: Text,
     /// What the user may choose, in card order; never empty.
     pub choices: Vec<Choice>,
     /// How long the gateway waits for an answer, when it says.
@@ -104,8 +106,9 @@ impl Prompt {
         if choices.is_empty() {
             choices = vec![Choice::Once, Choice::Deny];
         }
-        let description =
-            Some(text("description")).filter(|d| !d.trim().is_empty()).unwrap_or_else(|| "dangerous command".into());
+        let description = Some(text("description"))
+            .filter(|d| !d.trim().is_empty())
+            .map_or_else(|| msg!("prompt.dangerous_command").into(), Text::raw);
         Some(Approval { command: text("command"), description, choices, timeout_s: timeout_of(p) })
     }
 
@@ -209,12 +212,15 @@ mod tests {
         .expect("an approval");
         assert_eq!(a.choices, [Choice::Once, Choice::Always, Choice::Deny]);
         assert_eq!(
-            (a.command.as_str(), a.description.as_str(), a.timeout_s),
-            ("rm -rf ./x", "recursive delete", Some(300))
+            (a.command.as_str(), a.description.clone(), a.timeout_s),
+            ("rm -rf ./x", Text::raw("recursive delete"), Some(300))
         );
         // Nothing listed: run once or reject. A blank description gets Electron's words.
         let a = prompt("approval", json!({"command": "ls", "description": "  "})).approval().expect("an approval");
-        assert_eq!((a.choices, a.description.as_str()), (vec![Choice::Once, Choice::Deny], "dangerous command"));
+        assert_eq!(
+            (a.choices, a.description.name()),
+            (vec![Choice::Once, Choice::Deny], Some("prompt.dangerous_command"))
+        );
         assert_eq!(prompt("clarify", json!({})).approval(), None);
     }
 
