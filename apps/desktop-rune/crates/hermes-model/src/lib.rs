@@ -184,6 +184,23 @@ pub struct Recovered {
     pub sending: Option<Sending>,
 }
 
+/// The user's words, kept with a request that may have to give them back: they print as their
+/// length, never their content (a `Debug` of a tag or an event must not carry a message).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Words(pub String);
+
+impl fmt::Debug for Words {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} chars>", self.0.chars().count())
+    }
+}
+
+impl From<&str> for Words {
+    fn from(text: &str) -> Words {
+        Words(text.to_owned())
+    }
+}
+
 /// What an answer the model waits for belongs to. `epoch`: the connection it was asked on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tag {
@@ -243,7 +260,7 @@ pub enum Tag {
         epoch: u64,
         session_id: String,
         input_id: String,
-        text: String,
+        text: Words,
         mode: composer::BusyMode,
     },
 }
@@ -542,6 +559,10 @@ pub struct State {
     pub inputs: BTreeMap<String, String>,
     /// What each unsettled input sent (a send that never reached the journal is sent again as it was).
     sent_params: BTreeMap<String, Value>,
+    /// The attachments each unsettled input took, given back with its words if it never went.
+    sent_attachments: BTreeMap<String, Vec<composer::Attachment>>,
+    /// Steers and redirects awaiting their answer: input id → (session, the words).
+    steering: BTreeMap<String, (String, String)>,
     /// Inputs a crashed run left in the journal, waiting for an explicit retry or discard.
     pub recovered: Vec<Recovered>,
     /// Journal keys whose entry did not parse (kept until discarded).
@@ -820,7 +841,12 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         Event::SelectConnection { connection_id } => {
             if connection_id != state.active_connection || !state.connected {
                 // Another gateway: nothing of this one carries over, and its late answers are
-                // recognised by their epoch.
+                // recognised by their epoch. The words of a steer still awaiting its answer are
+                // the user's: they go back into their session's draft.
+                for (session_id, text) in std::mem::take(&mut state.steering).into_values() {
+                    let draft = state.drafts.entry(session_id).or_default();
+                    *draft = if draft.trim().is_empty() { text } else { format!("{text}\n{draft}") };
+                }
                 *state = State {
                     connections: std::mem::take(&mut state.connections),
                     active_connection: connection_id.clone(),
@@ -1033,6 +1059,11 @@ fn gateway(state: &mut State, event: GatewayEvent, out: &mut Vec<Command>) {
                 for session_id in unread {
                     read_session(state, &session_id, out);
                 }
+                // A busy mode that could not be read before is asked for again.
+                let open_ids: Vec<String> = state.open.keys().cloned().collect();
+                for session_id in open_ids {
+                    composer::load_busy_mode(state, &session_id, out);
+                }
             }
         }
         GatewayEvent::Event { frame, .. } => live(state, frame, out),
@@ -1098,6 +1129,7 @@ fn prune_inputs(state: &mut State, session_id: &str) {
     state.inputs.retain(|id, s| s != session_id || queued.contains(&id.as_str()));
     let inputs = &state.inputs;
     state.sent_params.retain(|id, _| inputs.contains_key(id));
+    state.sent_attachments.retain(|id, _| inputs.contains_key(id));
 }
 
 /// A live event: the session's transcript and state, or the connection's own events.
@@ -1267,7 +1299,7 @@ fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &m
         }
         Tag::Control { session_id, what, .. } => composer::control_answered(state, &session_id, what, result),
         Tag::Steer { session_id, input_id, text, mode, .. } => {
-            composer::steer_answered(state, &session_id, input_id, text, mode, result, out);
+            composer::steer_answered(state, &session_id, input_id, text.0, mode, result, out);
         }
         Tag::AnswerPrompt { session_id, prompt_id, .. } => {
             // A refused answer leaves the prompt open to answer again.
@@ -1358,13 +1390,16 @@ fn set_sending(state: &mut State, input_id: &str, sending: Sending) {
 fn take_back(state: &mut State, input_id: &str, restore_draft: bool) {
     let Some(session_id) = state.inputs.remove(input_id) else { return };
     state.sent_params.remove(input_id);
+    let attachments = state.sent_attachments.remove(input_id).unwrap_or_default();
     let Some(open) = state.open.get_mut(&session_id) else { return };
     open.version += 1;
     if let Some(user) = open.transcript.unqueue(input_id)
         && restore_draft
         && state.drafts.get(&session_id).is_none_or(|d| d.trim().is_empty())
     {
-        state.drafts.insert(session_id, user.text);
+        state.drafts.insert(session_id.clone(), user.text);
+        // The staged attachments come back with the words.
+        state.composers.entry(session_id).or_default().attachments.extend(attachments);
     }
 }
 

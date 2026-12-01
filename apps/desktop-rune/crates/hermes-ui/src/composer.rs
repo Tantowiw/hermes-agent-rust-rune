@@ -265,7 +265,9 @@ impl App {
                 self.send(SendHow::Queue);
                 true
             }
-            Key::Escape if self.active().is_some_and(|o| o.running) => {
+            // A turn parked on a question or an approval is not stopped with Esc (Electron: only
+            // when it is not waiting for input): Reject or Skip is how it moves on.
+            Key::Escape if self.active().is_some_and(|o| o.running && !self.model.needs_you(&o.session_id)) => {
                 self.stop();
                 true
             }
@@ -336,7 +338,8 @@ pub fn primary(s: &App, open: &OpenSession, has_text: bool, has_attachments: boo
     if !has_text && !has_attachments {
         return Primary::Stop;
     }
-    if has_attachments {
+    // With attachments, or while something waits for an answer, a message is queued.
+    if has_attachments || s.model.needs_you(&open.session_id) {
         return Primary::Queue;
     }
     match s.busy_mode(open) {
@@ -512,7 +515,7 @@ pub(crate) fn popover(s: &App, cx: &mut Cx<App>) -> Option<El> {
 }
 
 /// The composer for the open session.
-pub fn view(s: &App, open: &OpenSession, cx: &mut Cx<App>) -> El {
+pub fn view(s: &App, open: &OpenSession) -> El {
     let t = tok::theme(s.dark);
     let empty = TextEdit::default();
     let edit = s.drafts.get(&open.session_id).map_or(&empty, |d| &d.edit);
@@ -586,7 +589,14 @@ pub fn view(s: &App, open: &OpenSession, cx: &mut Cx<App>) -> El {
     };
     let mut buttons = row().gap(8.0).items_center();
     // Steer is a button of its own while another mode is the default, for a text-only message.
-    if open.running && has_text && !has_attachments && s.busy_mode(open) != Some(BusyMode::Steer) && hold.is_none() {
+    let waiting = s.model.needs_you(&open.session_id);
+    if open.running
+        && has_text
+        && !has_attachments
+        && !waiting
+        && s.busy_mode(open) != Some(BusyMode::Steer)
+        && hold.is_none()
+    {
         buttons = buttons.child(action("steer", "Steer", s.dark, true, |s| s.send(SendHow::Steer)));
     }
     let press = move |s: &mut App| match primary {
@@ -595,7 +605,6 @@ pub fn view(s: &App, open: &OpenSession, cx: &mut Cx<App>) -> El {
     };
     buttons = buttons.child(action("send", primary.label(), s.dark, can_send, press));
     out = out.child(row().w_full().gap(12.0).items_center().child(muted(hint, s.dark).grow(1.0)).child(buttons));
-    let _ = cx;
     out
 }
 

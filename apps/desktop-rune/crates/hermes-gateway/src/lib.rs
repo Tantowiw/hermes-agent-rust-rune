@@ -113,7 +113,7 @@ pub struct GatewayConfig {
 }
 
 /// The server requests the Fase 2a desktop UI answers.
-pub const DESKTOP_SERVER_REQUESTS: [&str; 5] = ["approval", "clarify", "sudo", "secret", "display.install.sudo"];
+pub const DESKTOP_SERVER_REQUESTS: [&str; 3] = ["sudo", "secret", "display.install.sudo"];
 
 /// The name this client announces (Electron announces `hermes-desktop`).
 pub const CLIENT_NAME: &str = "hermes-desktop-rune";

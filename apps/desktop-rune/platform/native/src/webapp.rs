@@ -34,6 +34,17 @@ pub fn opened(output: &str) -> bool {
     output.contains("Opened the Webapp in your browser")
 }
 
+/// What `hermes webapp` said when it failed, if it said it in words a user can use: its last line
+/// of output, unless that could hold a link or a ticket (a failed run prints a reason, never a
+/// link, but nothing that looks like one is ever shown).
+pub fn reason(output: &str) -> Option<String> {
+    let line = output.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let lower = line.to_ascii_lowercase();
+    let unsafe_to_show =
+        lower.contains("://") || lower.contains("ticket") || lower.contains("token") || line.chars().count() > 240;
+    (!unsafe_to_show).then(|| line.trim_start_matches(['✗', ' ']).to_owned())
+}
+
 /// `url` as a plain web address for the browser: http(s) only, no user or password, no fragment
 /// (nothing in it is a secret to leave in a browser's history).
 pub fn public_url(url: &str) -> Option<String> {
@@ -75,7 +86,10 @@ pub async fn open_local(template: &HermesCommand, facts: &LocalFacts) -> Result<
     if out.status.success() {
         return Err("Hermes could not open your browser. Run `hermes webapp` in a terminal for a link.".into());
     }
-    Err(format!("hermes webapp failed (exit {:?}). Run it in a terminal to see why.", out.status.code()))
+    match reason(&stdout) {
+        Some(why) => Err(format!("Hermes could not open the Webapp: {why}")),
+        None => Err(format!("hermes webapp failed (exit {:?}). Run it in a terminal to see why.", out.status.code())),
+    }
 }
 
 /// Open a remote gateway's address.
@@ -99,6 +113,24 @@ mod tests {
         assert_eq!(public_url("ftp://gw.example"), None);
         assert_eq!(public_url("file:///etc/passwd"), None);
         assert_eq!(public_url("not a url"), None);
+    }
+
+    #[test]
+    fn the_reason_hermes_gives_is_shown_unless_it_could_be_a_link_or_a_ticket() {
+        assert_eq!(
+            reason("✗ The Webapp is off. Set webapp.enabled: true in config.yaml.\n").as_deref(),
+            Some("The Webapp is off. Set webapp.enabled: true in config.yaml.")
+        );
+        assert_eq!(reason("noise\n\n  Build it explicitly:\n").as_deref(), Some("Build it explicitly:"));
+        for risky in [
+            "Open this link: http://127.0.0.1:9120/webapp/launch#ticket=abc",
+            "  ticket=abcdef",
+            "the session token is abc",
+            &"x".repeat(300),
+        ] {
+            assert_eq!(reason(risky), None, "{risky}");
+        }
+        assert_eq!(reason(""), None);
     }
 
     #[test]

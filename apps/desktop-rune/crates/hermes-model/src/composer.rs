@@ -28,7 +28,7 @@
 //! Reading a file is IO: the model asks for it ([`crate::Command::ReadFile`]) and hears back
 //! ([`crate::Event::FileRead`]).
 
-use crate::{Command, Failure, State, Tag};
+use crate::{Command, Failure, State, Tag, Words};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
@@ -41,8 +41,9 @@ pub enum BusyMode {
 }
 
 impl BusyMode {
+    /// Electron's `normalizeBusyInputMode`: case and spaces do not matter.
     fn parse(value: &str) -> Option<BusyMode> {
-        match value {
+        match value.trim().to_ascii_lowercase().as_str() {
             "interrupt" => Some(BusyMode::Interrupt),
             "queue" => Some(BusyMode::Queue),
             "steer" => Some(BusyMode::Steer),
@@ -212,16 +213,11 @@ pub(crate) fn load_busy_mode(state: &mut State, session_id: &str, out: &mut Vec<
 
 pub(crate) fn busy_mode_answered(state: &mut State, session_id: &str, result: Result<Value, Failure>) {
     match result {
+        // A word the gateway gave that is none of the three is read as Electron reads it: the
+        // default, `interrupt`. (Only a mode that was never learnt is never an interrupt.)
         Ok(v) => {
-            let mode = v.get("value").and_then(Value::as_str).and_then(BusyMode::parse);
-            match mode {
-                Some(mode) => {
-                    state.busy_modes.insert(session_id.to_owned(), BusyLoad::Loaded(mode));
-                }
-                None => {
-                    state.busy_modes.remove(session_id);
-                }
-            }
+            let mode = v.get("value").and_then(Value::as_str).and_then(BusyMode::parse).unwrap_or(BusyMode::Interrupt);
+            state.busy_modes.insert(session_id.to_owned(), BusyLoad::Loaded(mode));
         }
         // A gateway without the setting: never interrupt on a guess.
         Err(e) if e.code == Some(-32601) => {
@@ -337,13 +333,28 @@ pub fn held(state: &State, session_id: &str) -> Option<Held> {
     (busy && unknown && !queued_anyway).then_some(Held::BusyMode)
 }
 
-/// Journal and send `sent` as a new input of the session.
-fn submit_input(state: &mut State, session_id: &str, input_id: String, sent: Outgoing, out: &mut Vec<Command>) {
+/// Put `sent` in the transcript as this client's input of the session, waiting to be journaled, and
+/// return the command that sends it. `take_composer`: it is the message the user composed (its
+/// draft and staged attachments go with it); a message sent again after a refused steer is not, and
+/// leaves what the user has typed since untouched.
+fn enqueue(
+    state: &mut State,
+    session_id: &str,
+    input_id: String,
+    sent: Outgoing,
+    take_composer: bool,
+) -> Option<Command> {
     use crate::transcript::{Sending, UserEntry};
-    let Some(open) = state.open.get_mut(session_id) else { return };
-    state.drafts.remove(session_id);
-    if let Some(c) = state.composers.get_mut(session_id) {
-        c.attachments.retain(|a| a.state != AttachState::Ready);
+    let open = state.open.get_mut(session_id)?;
+    if take_composer {
+        state.drafts.remove(session_id);
+        if let Some(c) = state.composers.get_mut(session_id) {
+            let (ready, rest): (Vec<Attachment>, Vec<Attachment>) =
+                std::mem::take(&mut c.attachments).into_iter().partition(|a| a.state == AttachState::Ready);
+            c.attachments = rest;
+            // Kept until the gateway has it, so a refused send gives them back with the words.
+            state.sent_attachments.insert(input_id.clone(), ready);
+        }
     }
     state.inputs.insert(input_id.clone(), session_id.to_owned());
     state.sent_params.insert(input_id.clone(), sent.params.clone());
@@ -354,7 +365,11 @@ fn submit_input(state: &mut State, session_id: &str, input_id: String, sent: Out
         admission_id: None,
         sending: Some(Sending::Journaling),
     });
-    out.push(Command::Submit { input_id, params: sent.params });
+    Some(Command::Submit { input_id, params: sent.params })
+}
+
+fn submit_input(state: &mut State, session_id: &str, input_id: String, sent: Outgoing, out: &mut Vec<Command>) {
+    out.extend(enqueue(state, session_id, input_id, sent, true));
 }
 
 fn redirect(
@@ -367,8 +382,11 @@ fn redirect(
     out: &mut Vec<Command>,
 ) {
     state.drafts.remove(session_id);
+    // Held until the answer: if the connection changes first, the words go back to the draft.
+    state.steering.insert(input_id.clone(), (session_id.to_owned(), text.clone()));
     let method = if mode == BusyMode::Steer { "session.steer" } else { "session.redirect" };
-    let tag = Tag::Steer { epoch: state.epoch, session_id: session_id.to_owned(), input_id, text: text.clone(), mode };
+    let tag =
+        Tag::Steer { epoch: state.epoch, session_id: session_id.to_owned(), input_id, text: Words(text.clone()), mode };
     out.push(Command::Call {
         tag,
         method,
@@ -386,19 +404,17 @@ pub(crate) fn steer_answered(
     result: Result<Value, Failure>,
     out: &mut Vec<Command>,
 ) {
+    state.steering.remove(&input_id);
+    // The message as it was composed, queued behind the turn: on its own, so what the user has
+    // typed (and attached) since stays where it is.
+    let queued_params = || json!({"session_id": session_id, "text": text, "queued": true});
     let queue_instead = |state: &mut State, out: &mut Vec<Command>| {
-        let params = json!({"session_id": session_id, "text": text, "queued": true});
-        submit_input(
-            state,
-            session_id,
-            input_id.clone(),
-            Outgoing { text: text.clone(), params, has_attachments: false },
-            out,
-        );
+        let sent = Outgoing { text: text.clone(), params: queued_params(), has_attachments: false };
+        out.extend(enqueue(state, session_id, input_id.clone(), sent, false));
     };
-    let note = |state: &mut State, kind: &str, line: String| {
+    let note = |state: &mut State, line: String| {
         if let Some(open) = state.open.get_mut(session_id) {
-            open.transcript.notice(kind, line);
+            open.transcript.notice("steer", line);
             open.version += 1;
         }
     };
@@ -406,12 +422,12 @@ pub(crate) fn steer_answered(
         Ok(v) => match v.get("status").and_then(Value::as_str) {
             Some("queued") | Some("redirected") => {
                 let verb = if mode == BusyMode::Steer { "Steering" } else { "Redirected" };
-                note(state, "steer", format!("{verb}: {text}"));
+                note(state, format!("{verb}: {text}"));
             }
             // No agent was live: nothing took it, so it is a new prompt.
             Some("rejected") if v.get("delivered").and_then(Value::as_bool) == Some(false) => queue_instead(state, out),
             // May follow delivery: never resent.
-            _ => note(state, "steer", format!("The turn did not take this: {text}")),
+            _ => note(state, format!("The turn did not take this: {text}")),
         },
         Err(e) => {
             let undelivered = e
@@ -423,10 +439,12 @@ pub(crate) fn steer_answered(
             if undelivered {
                 queue_instead(state, out);
             } else {
-                // The words are the user's again.
-                if state.drafts.get(session_id).is_none_or(|d| d.trim().is_empty()) {
-                    state.drafts.insert(session_id.to_owned(), text);
-                }
+                // Not sent, and the words are the user's: back into the draft when it is empty,
+                // else kept as a row to send again or drop, exactly as a send the journal
+                // refused.
+                let sent = Outgoing { text: text.clone(), params: queued_params(), has_attachments: false };
+                let _ = enqueue(state, session_id, input_id.clone(), sent, false);
+                crate::not_sent(state, &input_id, e.message.clone());
                 if let Some(open) = state.open.get_mut(session_id) {
                     open.control_error = Some(e.message);
                     open.version += 1;
@@ -518,7 +536,10 @@ fn issue(state: &mut State, session_id: &str, out: &mut Vec<Command>) {
     composer.generation += 1;
     composer.in_flight = true;
     let generation = composer.generation;
-    let previous = composer.completion.take().map(|c| (c.items, c.replace_from)).unwrap_or_default();
+    // The previous list stays while the new one loads, but only for the same kind of token: a
+    // `/command`'s items must never be taken for an `@path`'s.
+    let previous =
+        composer.completion.take().filter(|c| c.kind == kind).map(|c| (c.items, c.replace_from)).unwrap_or_default();
     composer.completion =
         Some(Completion { kind, query: query.clone(), items: previous.0, replace_from: previous.1, loading: true });
     let (method, params) = match kind {

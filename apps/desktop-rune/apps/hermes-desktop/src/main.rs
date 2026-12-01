@@ -137,8 +137,8 @@ fn setup(app: &mut App, waker: Waker) {
     }
 }
 
-fn poll(app: &mut App, _: f64, _: &mut Tx) -> bool {
-    app.poll()
+fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
+    app.drive(now, tx)
 }
 
 fn main() {

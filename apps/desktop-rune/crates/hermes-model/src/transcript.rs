@@ -448,12 +448,12 @@ impl Transcript {
         }
     }
 
-    /// Queue this client's input (shown after the rows until its turn starts).
     /// A row this client wrote about what it did (a steer sent): not a person's message.
     pub fn notice(&mut self, kind: &str, text: String) {
         self.row(None, None, Entry::Notice { kind: kind.to_owned(), text });
     }
 
+    /// Queue this client's input (shown after the rows until its turn starts).
     pub fn queue(&mut self, user: UserEntry) {
         self.queued.push(user);
     }

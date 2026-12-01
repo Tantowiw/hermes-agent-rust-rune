@@ -22,12 +22,18 @@ use crate::widgets::{dot, muted};
 use hermes_model::prompts::{self, Approval, Choice, Clarify, RequestKind, bare_choice, recommended};
 use hermes_model::{Event, OpenSession, Prompt, Request};
 use rune::tok::{self, type_};
-use rune::{El, Key, KeyEvent, TextEdit, col, row, text, text_input};
+use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, col, row, text, text_input};
 use std::collections::BTreeMap;
 
-/// The longest command shown whole; a longer one is cut with a note (the user can still see all of
-/// it in the transcript's tool row).
-const COMMAND_CHARS: usize = 1_200;
+/// How long a card that has just come in ignores presses. What waits on the user can change under
+/// their pointer (the next approval takes the place of the one just answered, with the same
+/// buttons), and a double click or a click meant for something else must never answer a command
+/// the person has not read.
+pub const SETTLE_S: f64 = 0.6;
+
+/// The tallest the command being approved grows before it scrolls: the whole command is always
+/// there to read, however long (a tail hidden by a cut would be a way to approve what was not seen).
+const COMMAND_MAX_HEIGHT: f32 = 180.0;
 
 /// What the cards hold between frames: the open confirmation, what is picked or typed in a
 /// question, the hidden fields. Entries leave with the prompt (a hidden field is wiped on drop).
@@ -41,6 +47,15 @@ pub struct PromptUi {
     pub other: BTreeMap<String, TextEdit>,
     /// Sudo and secret fields by request id.
     pub secrets: BTreeMap<String, TextEdit>,
+}
+
+/// The card at the front and since when it has been (on the app's clock).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrontCard {
+    pub id: String,
+    pub since: f64,
+    /// The hidden field was given the focus (once per card).
+    pub focused: bool,
 }
 
 impl PromptUi {
@@ -58,6 +73,13 @@ impl PromptUi {
 impl App {
     /// The prompts and requests that wait, for the housekeeping of [`PromptUi`].
     pub(crate) fn prune_prompt_ui(&mut self) {
+        // A hidden field that has the focus and is about to go: Rune would hand the focus to the
+        // message field, and the rest of what the user is typing would land there. The focus is
+        // dropped instead ([`App::drive`]).
+        let live: Vec<&str> = self.model.requests.iter().map(|r| r.id.as_str()).collect();
+        if self.prompt_ui.secrets.iter().any(|(id, edit)| edit.focused && !live.contains(&id.as_str())) {
+            self.blur_wanted = true;
+        }
         let prompts: Vec<&str> =
             self.model.open.values().flat_map(|o| o.prompts.iter().map(|p| p.prompt_id.as_str())).collect();
         let requests: Vec<&str> = self.model.requests.iter().map(|r| r.id.as_str()).collect();
@@ -71,6 +93,9 @@ impl App {
     }
 
     pub fn answer_approval(&mut self, session_id: &str, prompt_id: &str, choice: Choice) {
+        if !self.card_settled() {
+            return;
+        }
         self.prompt_ui.confirm_always = None;
         self.dispatch(Event::AnswerApproval {
             session_id: session_id.to_owned(),
@@ -80,6 +105,9 @@ impl App {
     }
 
     pub fn ask_always(&mut self, prompt_id: &str) {
+        if !self.card_settled() {
+            return;
+        }
         self.prompt_ui.confirm_always = Some(prompt_id.to_owned());
     }
 
@@ -89,6 +117,9 @@ impl App {
 
     /// Pick (or unpick, in a multi-select) a choice of a question.
     pub fn pick(&mut self, prompt_id: &str, choice: &str, multi: bool) {
+        if !self.card_settled() {
+            return;
+        }
         let picks = self.prompt_ui.picks.entry(prompt_id.to_owned()).or_default();
         match (picks.iter().position(|c| c == choice), multi) {
             (Some(i), true) => {
@@ -105,6 +136,9 @@ impl App {
 
     /// Answer the question (`skip`: with nothing, which the gateway records as skipped).
     pub fn answer_clarify(&mut self, session_id: &str, prompt_id: &str, skip: bool) {
+        if !self.card_settled() {
+            return;
+        }
         let Some(clarify) = self
             .model
             .session(session_id)
@@ -120,6 +154,10 @@ impl App {
             let other = self.prompt_ui.other.get(prompt_id).map(|e| e.text.clone()).unwrap_or_default();
             prompts::clarify_answer(&clarify, &picks, &other)
         };
+        // Nothing picked or typed is "skip", which is its own button: Enter in an empty field is not it.
+        if answer.is_empty() && !skip {
+            return;
+        }
         self.dispatch(Event::AnswerClarify {
             session_id: session_id.to_owned(),
             prompt_id: prompt_id.to_owned(),
@@ -127,56 +165,144 @@ impl App {
         });
     }
 
+    /// The hidden field of a request. It is made unfocused: it takes the focus only through
+    /// [`App::tick`] (when nothing else is being typed into) or by the user's own Tab or click, so
+    /// it can never receive keys meant for a message.
     pub(crate) fn secret_mut(&mut self, request_id: &str) -> &mut TextEdit {
-        self.prompt_ui.secrets.entry(request_id.to_owned()).or_insert_with(|| {
-            let mut edit = TextEdit::default().secure();
-            // The user is asked to type it: the field has the focus.
-            edit.focused = true;
-            edit
-        })
+        self.prompt_ui.secrets.entry(request_id.to_owned()).or_insert_with(|| TextEdit::default().secure())
     }
 
-    /// Send the typed value, or (`cancel`) an empty one. The value is wiped from the field.
+    /// Send the typed value, or (`cancel`) an empty one. The field is dropped, which wipes it.
     pub fn submit_secret(&mut self, request_id: &str, cancel: bool) {
-        let value = match self.prompt_ui.secrets.get_mut(request_id) {
-            Some(edit) if !cancel => {
-                let value = edit.text.clone();
-                edit.replace_text("");
-                value
-            }
-            Some(edit) => {
-                edit.replace_text("");
-                String::new()
-            }
-            None => String::new(),
+        if !self.card_settled() {
+            return;
+        }
+        let value = match self.prompt_ui.secrets.get(request_id) {
+            Some(edit) if !cancel => edit.text.clone(),
+            _ => String::new(),
         };
+        // Nothing typed is a cancel only when the user cancels: Enter on an empty field sends nothing.
         if cancel || !value.is_empty() {
             self.prompt_ui.secrets.remove(request_id);
             self.dispatch(Event::AnswerRequest { request_id: request_id.to_owned(), value: prompts::reply(&value) });
+        }
+    }
+
+    /// One turn of the app's loop, given the clock and the frame's `Tx`: what the port reported is
+    /// applied, the clock moves on, and the focus is dropped where it must not move on its own.
+    /// Whether anything changed on screen.
+    pub fn drive(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        let polled = self.poll();
+        let (ticked, wake) = self.tick(now);
+        if let Some(due) = wake {
+            // A card that has just come in settles at a known time: wake then.
+            tx.wake_at(due);
+        }
+        if std::mem::take(&mut self.blur_wanted) {
+            tx.blur();
+        }
+        polled || ticked
+    }
+
+    /// The app's clock moves on. Returns whether something changed on screen and when to be woken
+    /// next (a card that has just come in settles at a known time). The card at the front is
+    /// noticed here, which starts its settle time; and a hidden field is given the focus once its
+    /// card has settled, if nothing else is being typed into: the focus is dropped from the message
+    /// fields first, so what the user was typing does not end up in it.
+    pub fn tick(&mut self, now: f64) -> (bool, Option<f64>) {
+        self.clock = now;
+        let mut changed = false;
+        let front = self.front_id();
+        if self.front_card.as_ref().map(|c| &c.id) != front.as_ref() {
+            self.front_card = front.clone().map(|id| FrontCard { id, since: now, focused: false });
+            changed = true;
+        }
+        let Some(card) = self.front_card.clone() else { return (changed, None) };
+        let due = card.since + SETTLE_S;
+        if now < due {
+            return (changed, Some(due));
+        }
+        if !card.focused {
+            if let Some(edit) = self.prompt_ui.secrets.get(&card.id)
+                && !edit.focused
+                && !self.message_field_focused()
+            {
+                for d in self.drafts.values_mut() {
+                    d.edit.focused = false;
+                }
+                self.scratch.focused = false;
+                self.secret_mut(&card.id).focused = true;
+            }
+            if let Some(c) = self.front_card.as_mut() {
+                c.focused = true;
+            }
+            // The card's buttons come alive when it settles.
+            changed = true;
+        }
+        (changed, None)
+    }
+
+    fn message_field_focused(&self) -> bool {
+        self.scratch.focused || self.drafts.values().any(|d| d.edit.focused)
+    }
+
+    /// The id of the card at the front: a prompt of the open session's turn, else a typed request.
+    fn front_id(&self) -> Option<String> {
+        let open = self.active()?;
+        match waiting(self, open).0? {
+            Front::Prompt(p) => Some(p.prompt_id.clone()),
+            Front::Request(r, _) => Some(r.id.clone()),
+        }
+    }
+
+    /// Whether the card at the front has been there long enough to be pressed. Before the clock
+    /// has ever run (a scene, a snapshot) there is nothing to wait for.
+    pub fn card_settled(&self) -> bool {
+        match (&self.front_card, self.front_id()) {
+            (Some(card), Some(id)) if card.id == id => self.clock - card.since >= SETTLE_S,
+            // A card the clock has not met yet is new: it is not settled.
+            (Some(_), Some(_)) => false,
+            _ => true,
+        }
+    }
+
+    /// The card at the front changed (an answer sent, another one coming in): its settle time
+    /// starts now, before anything else can press it. Only once the clock runs (a snapshot
+    /// has nothing to wait for).
+    pub(crate) fn note_front(&mut self) {
+        if self.front_card.is_none() {
+            return;
+        }
+        let front = self.front_id();
+        if self.front_card.as_ref().map(|c| &c.id) != front.as_ref() {
+            self.front_card = front.map(|id| FrontCard { id, since: self.clock, focused: false });
         }
     }
 }
 
 impl App {
     /// The control of the card at the front that a keyboard user lands on (Tab in an empty message
-    /// field): an approval's first choice, a question's first choice or its free field. `None`
-    /// when nothing waits (or the card is a hidden field, which already has the focus).
-    pub fn prompt_focus_key(&self) -> Option<&'static str> {
+    /// field): an approval's first choice, a question's first choice or its free field, a hidden
+    /// field. `None` when nothing waits.
+    pub fn prompt_focus_key(&self) -> Option<String> {
         let open = self.active()?;
         let (front, _, _) = waiting(self, open);
         match front? {
             Front::Prompt(p) => match (p.approval(), p.clarify()) {
-                (Some(a), _) => Some(match a.choices.first()? {
-                    Choice::Once => "approval-once",
-                    Choice::Session => "approval-session",
-                    Choice::Always => "approval-always",
-                    Choice::Deny => "approval-deny",
-                }),
-                (None, Some(c)) if c.choices.is_empty() => Some("clarify-other"),
-                (None, Some(_)) => Some("clarify-choice-0"),
+                (Some(a), _) => Some(
+                    match a.choices.first()? {
+                        Choice::Once => "approval-once",
+                        Choice::Session => "approval-session",
+                        Choice::Always => "approval-always",
+                        Choice::Deny => "approval-deny",
+                    }
+                    .to_owned(),
+                ),
+                (None, Some(c)) if c.choices.is_empty() => Some("clarify-other".to_owned()),
+                (None, Some(_)) => Some("clarify-choice-0".to_owned()),
                 (None, None) => None,
             },
-            Front::Request(..) => None,
+            Front::Request(r, _) => Some(format!("secret-input-{}", r.id)),
         }
     }
 }
@@ -253,25 +379,21 @@ fn card(s: &App, key: &str, label: &str, title: &str, more: usize) -> El {
         .child(head)
 }
 
-fn clip(text: &str) -> String {
-    if text.chars().count() <= COMMAND_CHARS {
-        return text.to_owned();
-    }
-    format!("{}…", text.chars().take(COMMAND_CHARS).collect::<String>())
-}
-
 fn command_block(s: &App, command: &str) -> El {
     let t = tok::theme(s.dark);
+    // The whole command, in a block that scrolls when it is tall.
     col()
         .key("prompt-command")
         .role("group")
         .label("Command")
         .w_full()
+        .max_h(COMMAND_MAX_HEIGHT)
+        .scroll(ScrollSpec { stick_bottom: false })
         .px(10.0)
         .py(8.0)
         .radius(8.0)
         .fill(t.control_off)
-        .child(text(clip(command)).wrap().font(type_::MONO_CAPTION.mono()).color(t.text))
+        .child(text(command.to_owned()).wrap().font(type_::MONO_CAPTION.mono()).color(t.text))
 }
 
 fn timeout_note(s: &App, seconds: Option<u64>) -> Option<El> {
@@ -282,6 +404,7 @@ fn timeout_note(s: &App, seconds: Option<u64>) -> Option<El> {
 
 fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: usize) -> El {
     let t = tok::theme(s.dark);
+    let live = s.card_settled();
     let mut out = card(s, "approval", "Approval needed", "Approval needed", more);
     if !a.command.is_empty() {
         out = out.child(command_block(s, &a.command));
@@ -299,26 +422,26 @@ fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: us
             .child(
                 row()
                     .gap(8.0)
-                    .child(action("approval-always-confirm", "Always allow", s.dark, true, move |s| {
+                    .child(action("approval-always-confirm", "Always allow", s.dark, live, move |s| {
                         s.answer_approval(&yes_session, &yes_prompt, Choice::Always);
                     }))
-                    .child(action("approval-always-cancel", "Cancel", s.dark, true, |s| s.cancel_always())),
+                    .child(action("approval-always-cancel", "Cancel", s.dark, live, |s| s.cancel_always())),
             );
     }
     let mut buttons = row().gap(8.0).flex_wrap();
     for choice in &a.choices {
         let (session, prompt) = (session.clone(), prompt.clone());
         buttons = buttons.child(match choice {
-            Choice::Once => action("approval-once", "Run", s.dark, true, move |s| {
+            Choice::Once => action("approval-once", "Run", s.dark, live, move |s| {
                 s.answer_approval(&session, &prompt, Choice::Once);
             }),
-            Choice::Session => action("approval-session", "Allow this session", s.dark, true, move |s| {
+            Choice::Session => action("approval-session", "Allow this session", s.dark, live, move |s| {
                 s.answer_approval(&session, &prompt, Choice::Session);
             }),
             Choice::Always => {
-                action("approval-always", "Always allow…", s.dark, true, move |s| s.ask_always(&prompt))
+                action("approval-always", "Always allow…", s.dark, live, move |s| s.ask_always(&prompt))
             }
-            Choice::Deny => action("approval-deny", "Reject", s.dark, true, move |s| {
+            Choice::Deny => action("approval-deny", "Reject", s.dark, live, move |s| {
                 s.answer_approval(&session, &prompt, Choice::Deny);
             }),
         });
@@ -328,6 +451,7 @@ fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: us
 
 fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usize) -> El {
     let t = tok::theme(s.dark);
+    let live = s.card_settled();
     let mut out = card(s, "clarify", "Hermes has a question", "Hermes has a question", more);
     out = out.child(text(c.question.clone()).wrap().color(t.text));
     let prompt = p.prompt_id.clone();
@@ -394,7 +518,7 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
             .on_edit(move |s: &mut App| s.other_mut(&lens_prompt))
             .on_submit(move |s: &mut App, _| s.answer_clarify(&submit_session, &submit_prompt, false)),
     );
-    let can_send = !picked.is_empty() || !other.text.trim().is_empty();
+    let can_send = live && (!picked.is_empty() || !other.text.trim().is_empty());
     let (send_session, send_prompt) = (open.session_id.clone(), prompt.clone());
     let (skip_session, skip_prompt) = (open.session_id.clone(), prompt);
     out = out.child(
@@ -403,7 +527,7 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
             .child(action("clarify-send", "Send answer", s.dark, can_send, move |s| {
                 s.answer_clarify(&send_session, &send_prompt, false);
             }))
-            .child(action("clarify-skip", "Skip", s.dark, true, move |s| {
+            .child(action("clarify-skip", "Skip", s.dark, live, move |s| {
                 s.answer_clarify(&skip_session, &skip_prompt, true)
             })),
     );
@@ -423,6 +547,7 @@ fn secret_card(s: &App, r: &Request, kind: &RequestKind, more: usize) -> El {
             Some("To install the Bot Screen packages. It is sent only to that host.".to_owned()),
         ),
     };
+    let live = s.card_settled();
     let label = if matches!(kind, RequestKind::Secret { .. }) { "Secret value" } else { "Sudo password" };
     let mut out = card(s, "secret", label, &title, more);
     if let RequestKind::Sudo { command } = kind {
@@ -455,7 +580,7 @@ fn secret_card(s: &App, r: &Request, kind: &RequestKind, more: usize) -> El {
     let (lens, submit, escape, send, cancel) = (r.id.clone(), r.id.clone(), r.id.clone(), r.id.clone(), r.id.clone());
     out = out.child(
         text_input(edit, type_::BODY)
-            .key("secret-input")
+            .key(format!("secret-input-{}", r.id))
             .label(label)
             .placeholder(label, t.text_secondary)
             .secure()
@@ -480,7 +605,9 @@ fn secret_card(s: &App, r: &Request, kind: &RequestKind, more: usize) -> El {
     out.child(
         row()
             .gap(8.0)
-            .child(action("secret-send", "Send", s.dark, !edit.text.is_empty(), move |s| s.submit_secret(&send, false)))
-            .child(action("secret-cancel", "Cancel", s.dark, true, move |s| s.submit_secret(&cancel, true))),
+            .child(action("secret-send", "Send", s.dark, live && !edit.text.is_empty(), move |s| {
+                s.submit_secret(&send, false);
+            }))
+            .child(action("secret-cancel", "Cancel", s.dark, live, move |s| s.submit_secret(&cancel, true))),
     )
 }

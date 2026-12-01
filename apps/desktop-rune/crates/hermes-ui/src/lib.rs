@@ -91,6 +91,12 @@ pub struct App {
     pub moved: bool,
     /// What the prompt cards hold: picks, typed answers, hidden fields.
     pub prompt_ui: prompts::PromptUi,
+    /// The app's clock in seconds (what [`App::tick`] was last given) and the card at the front
+    /// since when: a card that has just come in ignores presses for [`prompts::SETTLE_S`].
+    pub clock: f64,
+    pub front_card: Option<prompts::FrontCard>,
+    /// A focused field is going away: the next [`App::drive`] drops the focus.
+    pub(crate) blur_wanted: bool,
     markdown: [MarkdownStyle; 2],
     outbox: Vec<Command>,
     port: Option<Box<dyn Port>>,
@@ -114,6 +120,9 @@ impl Default for App {
             pick: 0,
             moved: false,
             prompt_ui: prompts::PromptUi::default(),
+            clock: 0.0,
+            front_card: None,
+            blur_wanted: false,
             markdown: [MarkdownStyle::neutral(false), MarkdownStyle::neutral(true)],
             outbox: Vec::new(),
             port: None,
@@ -131,6 +140,7 @@ impl App {
         let commands = step(&mut self.model, event);
         self.outbox.extend(commands);
         self.prune_prompt_ui();
+        self.note_front();
     }
 
     /// Commands not handed to the port yet (tests read them).

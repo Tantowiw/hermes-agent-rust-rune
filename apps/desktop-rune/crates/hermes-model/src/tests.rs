@@ -4,7 +4,7 @@
 use super::*;
 use crate::edits::EditState;
 use hermes_gateway::Status;
-use hermes_platform::Sensitive;
+use hermes_platform::{Millis, Sensitive};
 use serde_json::json;
 use transcript::{AssistantState, Entry};
 
@@ -1691,4 +1691,237 @@ fn the_update_check_offers_a_newer_version_once_and_opens_only_the_page_it_found
     step(&mut state, Event::CheckUpdate);
     step(&mut state, Event::UpdateChecked { result: Err("offline".into()) });
     assert_eq!(state.update, UpdateState::Failed("offline".into()));
+}
+
+// ── fixes from the review: steer fallbacks, attachments, completion kinds, fences ──────────────
+
+fn steer_answer(state: &mut State, text: &str, result: Result<Value, Failure>) -> Vec<Command> {
+    let tag = Tag::Steer {
+        epoch: state.epoch(),
+        session_id: "s1".into(),
+        input_id: "in-1".into(),
+        text: text.into(),
+        mode: crate::composer::BusyMode::Interrupt,
+    };
+    step(state, Event::Answered { tag, result })
+}
+
+fn stage_image(state: &mut State, id: &str) {
+    let out = attach(state, id, Source::Bytes { name: "p.png".into(), bytes: PNG.to_vec() });
+    let tag = call_tag(&out, "image.attach_bytes");
+    step(state, Event::Answered { tag, result: Ok(json!({"path": "/p.png", "mime": "image/png"})) });
+}
+
+#[test]
+fn a_redirect_that_was_not_delivered_is_queued_without_touching_what_was_typed_since() {
+    let mut state = running_with("interrupt");
+    draft(&mut state, "pertama");
+    send(&mut state, "in-1");
+    // While it was in flight the user composed the next message and staged an image for it.
+    draft(&mut state, "kedua");
+    stage_image(&mut state, "a1");
+    let out = steer_answer(&mut state, "pertama", Ok(json!({"status": "rejected", "delivered": false})));
+    assert_eq!(
+        submits(&out),
+        [json!({"session_id": "s1", "text": "pertama", "queued": true})],
+        "no attachments of the new message"
+    );
+    assert_eq!(state.drafts.get("s1").map(String::as_str), Some("kedua"), "the new draft stays");
+    assert_eq!(state.composers["s1"].attachments.len(), 1, "and so does its image");
+    assert_eq!(state.session("s1").map(|o| o.transcript.queued.len()), Some(1));
+}
+
+#[test]
+fn a_redirect_that_failed_never_loses_its_words_even_when_the_draft_is_taken() {
+    // Draft empty: the words go back into it.
+    let mut state = running_with("interrupt");
+    draft(&mut state, "pertama");
+    send(&mut state, "in-1");
+    steer_answer(&mut state, "pertama", Err(Failure::new("no answer")));
+    assert_eq!(state.drafts.get("s1").map(String::as_str), Some("pertama"));
+    assert!(state.session("s1").is_some_and(|o| o.transcript.queued.is_empty()));
+
+    // Draft taken: the words wait as a row that can be sent again or dropped.
+    let mut state = running_with("interrupt");
+    draft(&mut state, "pertama");
+    send(&mut state, "in-1");
+    draft(&mut state, "kedua");
+    steer_answer(&mut state, "pertama", Err(Failure::new("no answer")));
+    assert_eq!(state.drafts.get("s1").map(String::as_str), Some("kedua"));
+    assert_eq!(seen(&state), [pair("queued", "pertama")]);
+    // Dropped (it never reached the journal, so there is nothing to discard but the row).
+    let mut dropped = state.clone();
+    step(&mut dropped, Event::DiscardInput { input_id: "in-1".into() });
+    assert!(seen(&dropped).is_empty() && dropped.inputs.is_empty());
+    // Or sent again, as it was composed.
+    let out = step(&mut state, Event::RetryInput { input_id: "in-1".into() });
+    assert_eq!(submits(&out), [json!({"session_id": "s1", "text": "pertama", "queued": true})]);
+}
+
+#[test]
+fn a_steer_in_flight_when_the_connection_changes_gives_its_words_back() {
+    let mut state = running_with("interrupt");
+    draft(&mut state, "pertama");
+    send(&mut state, "in-1");
+    assert!(!state.drafts.contains_key("s1"));
+    step(&mut state, Event::SelectConnection { connection_id: Some("vps".into()) });
+    assert_eq!(state.drafts.get("s1").map(String::as_str), Some("pertama"));
+    // Words already in the draft of that session are kept, with these in front.
+    let mut state = running_with("interrupt");
+    draft(&mut state, "pertama");
+    send(&mut state, "in-1");
+    draft(&mut state, "kedua");
+    step(&mut state, Event::SelectConnection { connection_id: Some("vps".into()) });
+    assert_eq!(state.drafts.get("s1").map(String::as_str), Some("pertama\nkedua"));
+}
+
+#[test]
+fn a_send_the_journal_never_took_gives_its_image_back_with_its_words() {
+    let mut state = with_open_session();
+    stage_image(&mut state, "a1");
+    draft(&mut state, "lihat");
+    send(&mut state, "in-1");
+    assert!(state.composers["s1"].attachments.is_empty(), "it went with the message");
+    submission(&mut state, SubmissionEvent::NotSent { input_id: "in-1".into(), reason: "offline".into() });
+    assert_eq!(state.drafts.get("s1").map(String::as_str), Some("lihat"));
+    let back = &state.composers["s1"].attachments;
+    assert_eq!((back.len(), back[0].state.clone()), (1, AttachState::Ready), "the staged image is back");
+    // And sent again, it carries the image.
+    let out = send(&mut state, "in-2");
+    assert_eq!(submits(&out)[0]["attachments"][0]["path"], "/p.png");
+}
+
+#[test]
+fn completion_items_never_carry_over_to_another_kind_of_token() {
+    let mut state = with_open_session();
+    let first = step(
+        &mut state,
+        Event::Complete { session_id: "s1".into(), kind: CompletionKind::Slash, query: "/model ".into() },
+    );
+    step(
+        &mut state,
+        Event::Answered {
+            tag: call_tag(&first, "complete.slash"),
+            result: Ok(json!({"items": [{"text": "gpt-5", "display": "gpt-5"}], "replace_from": 7})),
+        },
+    );
+    step(&mut state, Event::Complete { session_id: "s1".into(), kind: CompletionKind::Path, query: "@sr".into() });
+    let shown = state.composers["s1"].completion.clone().expect("loading");
+    assert!(shown.loading && shown.items.is_empty() && shown.replace_from.is_none(), "{shown:?}");
+}
+
+#[test]
+fn the_busy_mode_is_read_as_electron_reads_it() {
+    let mut state = with_open_session();
+    let epoch = state.epoch();
+    let answer = |state: &mut State, value: &str| {
+        let tag = Tag::BusyMode { epoch, session_id: "s1".into() };
+        step(state, Event::Answered { tag, result: Ok(json!({"key": "busy", "value": value})) });
+        state.busy_modes.get("s1").copied()
+    };
+    assert_eq!(answer(&mut state, " Steer "), Some(BusyLoad::Loaded(crate::composer::BusyMode::Steer)));
+    assert_eq!(answer(&mut state, "QUEUE"), Some(BusyLoad::Loaded(crate::composer::BusyMode::Queue)));
+    // A word that is none of them is the default; it is not asked for again on every Enter.
+    assert_eq!(answer(&mut state, "whatever"), Some(BusyLoad::Loaded(crate::composer::BusyMode::Interrupt)));
+}
+
+#[test]
+fn a_busy_mode_that_could_not_be_read_is_asked_again_when_the_gateway_is_ready_again() {
+    let mut state = with_open_session();
+    let epoch = state.epoch();
+    state.busy_modes.clear();
+    let out = step(&mut state, Event::Gateway { epoch, event: GatewayEvent::Status(Status::Ready) });
+    // It was ready already: no transition, nothing asked. Down and up again:
+    assert!(out.iter().all(|c| !matches!(c, Command::Call { method: "config.get", .. })));
+    step(
+        &mut state,
+        Event::Gateway {
+            epoch,
+            event: GatewayEvent::Status(Status::Reconnecting {
+                attempt: 1,
+                retry_at: Millis(0),
+                last_error: "x".into(),
+            }),
+        },
+    );
+    let out = step(&mut state, Event::Gateway { epoch, event: GatewayEvent::Status(Status::Ready) });
+    assert_eq!(call(&out, "config.get"), json!({"key": "busy", "session_id": "s1"}));
+}
+
+#[test]
+fn the_fences_and_the_cleanup_that_make_controls_safe() {
+    // Only a running turn is stopped, even when its generation is known.
+    let mut idle = with_open_session();
+    step(&mut idle, event("session.info", "s1", None, json!({"running": false, "execution_generation": 5})));
+    assert!(step(&mut idle, Event::Interrupt { session_id: "s1".into() }).is_empty());
+
+    // The generation only ever goes up: a frame of an earlier execution never lowers it.
+    let mut state = running_with("queue");
+    let mut old: EventFrame = serde_json::from_value(json!({"type": "message.delta", "session_id": "s1",
+        "execution_generation": 1, "payload": {"text": "x", "turn_id": "t", "segment": 0, "offset": 0}}))
+    .expect("an envelope");
+    old.authority_epoch = None;
+    step(&mut state, gw(GatewayEvent::Event { frame: old, replayed: true }));
+    let out = step(&mut state, Event::Interrupt { session_id: "s1".into() });
+    assert_eq!(call(&out, "session.interrupt")["execution_generation"], 3);
+
+    // Without a known generation a redirect cannot be fenced, so the message is queued instead.
+    let mut state = with_open_session();
+    let epoch = state.epoch();
+    step(
+        &mut state,
+        Event::Answered {
+            tag: Tag::BusyMode { epoch, session_id: "s1".into() },
+            result: Ok(json!({"value": "interrupt"})),
+        },
+    );
+    step(
+        &mut state,
+        Event::Gateway {
+            epoch,
+            event: GatewayEvent::Event {
+                frame: serde_json::from_value(
+                    json!({"type": "message.start", "session_id": "s1", "admission_id": "run", "payload": {}}),
+                )
+                .expect("an envelope"),
+                replayed: false,
+            },
+        },
+    );
+    assert!(state.session("s1").is_some_and(|o| o.running && o.execution_generation.is_none()));
+    draft(&mut state, "halo");
+    assert_eq!(submits(&send(&mut state, "in-1")), [json!({"session_id": "s1", "text": "halo", "queued": true})]);
+
+    // A session that is gone takes its composer and its busy mode with it.
+    let mut state = with_open_session();
+    stage_image(&mut state, "a1");
+    assert!(state.composers.contains_key("s1") && state.busy_modes.contains_key("s1"));
+    step(&mut state, gw(GatewayEvent::SessionGone { session_id: "s1".into() }));
+    assert!(!state.composers.contains_key("s1") && !state.busy_modes.contains_key("s1"));
+
+    // A file that arrives for an attachment that is no longer being read changes nothing.
+    let mut state = with_open_session();
+    stage_image(&mut state, "a1");
+    let read = Event::FileRead {
+        session_id: "s1".into(),
+        id: "a1".into(),
+        result: Ok(crate::composer::FileData { name: "p.png".into(), bytes: PNG.to_vec() }),
+    };
+    assert!(step(&mut state, read).is_empty());
+}
+
+#[test]
+fn the_words_of_a_steer_never_print() {
+    let tag = Tag::Steer {
+        epoch: 0,
+        session_id: "s1".into(),
+        input_id: "in-1".into(),
+        text: "rahasia kantor".into(),
+        mode: crate::composer::BusyMode::Steer,
+    };
+    let event = Event::Answered { tag: tag.clone(), result: Ok(json!({})) };
+    let command = Command::Call { tag, method: "session.steer", params: json!({"text": "rahasia kantor"}) };
+    for printed in [format!("{event:?}"), format!("{command:?}")] {
+        assert!(!printed.contains("rahasia"), "{printed}");
+    }
 }

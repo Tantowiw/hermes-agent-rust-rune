@@ -591,7 +591,6 @@ fn the_list_says_why_it_is_empty_and_can_be_read_again() {
 
 // ── the composer ────────────────────────────────────────────────────────────
 
-use hermes_model::composer::{CompletionKind, SendHow};
 use rune::{Key, KeyEvent, Mods};
 
 fn key(rt: &mut Runtime<App>, k: Key) {
@@ -608,6 +607,16 @@ fn typed(rt: &mut Runtime<App>, text: &str) {
     for ch in text.chars() {
         rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
     }
+    rt.frame(1.0 / 60.0);
+}
+
+/// Let the clock run past a card's settle time (and give a hidden field its focus).
+fn settle_card(rt: &mut Runtime<App>) {
+    let now = rt.state.clock + 100.0;
+    rt.update(move |s, tx| {
+        s.drive(now, tx);
+        s.drive(now + 1.0, tx);
+    });
     rt.frame(1.0 / 60.0);
 }
 
@@ -936,12 +945,9 @@ fn a_failed_stop_says_why() {
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.find("control-error").is_some());
-    let _ = (SendHow::Default, CompletionKind::Slash);
 }
 
 // ── prompt cards ────────────────────────────────────────────────────────────
-
-use hermes_model::prompts::Choice;
 
 fn responds(commands: &[Command]) -> Vec<(String, Result<serde_json::Value, String>)> {
     commands
@@ -1006,7 +1012,6 @@ fn an_approval_offers_only_what_the_gateway_lists_and_always_asks_twice() {
     });
     rt.frame(0.0);
     assert!(rt.find("approval-session").is_none() && rt.find("approval-always").is_none());
-    let _ = Choice::Once;
 }
 
 #[test]
@@ -1047,7 +1052,8 @@ fn a_question_takes_a_pick_or_typed_text_and_skipping_sends_nothing() {
 fn a_password_goes_to_the_gateway_only_and_cancelling_sends_an_empty_value() {
     let (mut rt, fake) = scene(scenes::sudo);
     rt.frame(0.0);
-    assert!(rt.find("secret-input").is_some() && rt.find("prompt-command").is_some());
+    settle_card(&mut rt);
+    assert!(rt.find("secret-input-srq-1").is_some() && rt.find("prompt-command").is_some());
     // Nothing typed: Enter sends nothing (an empty value would read as a cancel).
     key(&mut rt, Key::Enter);
     assert!(responds(&sent(&mut rt, &fake)).is_empty());
@@ -1063,10 +1069,12 @@ fn a_password_goes_to_the_gateway_only_and_cancelling_sends_an_empty_value() {
 
     // Cancel (and Esc) reply with an empty value: a decision, never silence.
     let (mut rt, fake) = scene(scenes::sudo);
+    settle_card(&mut rt);
     press(&mut rt, "secret-cancel");
     assert_eq!(responds(&sent(&mut rt, &fake)), [("srq-1".to_owned(), Ok(json!({"value": ""})))]);
     let (mut rt, fake) = scene(scenes::secret);
     rt.frame(0.0);
+    settle_card(&mut rt);
     key(&mut rt, Key::Escape);
     assert_eq!(responds(&sent(&mut rt, &fake)), [("srq-2".to_owned(), Ok(json!({"value": ""})))]);
 }
@@ -1075,7 +1083,8 @@ fn a_password_goes_to_the_gateway_only_and_cancelling_sends_an_empty_value() {
 fn an_app_level_request_shows_in_whatever_session_is_open_and_a_missing_command_is_warned() {
     let (mut rt, fake) = scene(scenes::install_sudo);
     rt.frame(0.0);
-    assert!(rt.find("secret-input").is_some());
+    settle_card(&mut rt);
+    assert!(rt.find("secret-input-srq-3").is_some());
     typed(&mut rt, "pw");
     key(&mut rt, Key::Enter);
     assert_eq!(responds(&sent(&mut rt, &fake)), [("srq-3".to_owned(), Ok(json!({"value": "pw"})))]);
@@ -1303,4 +1312,227 @@ fn the_update_check_says_what_it_found_and_opens_the_download_page_on_request() 
         out.iter().any(|c| matches!(c, Command::OpenDownload { url } if url.ends_with("desktop-rune-v0.2.0"))),
         "{out:?}"
     );
+}
+
+// ── fixes from the review: a card that changes under the pointer, keys that must not move ──────
+
+/// Two approvals of the same shape waiting in `SESSION`.
+fn two_approvals(app: &mut App) {
+    scenes::approval(app);
+    scenes::frame(
+        app,
+        "approval.request",
+        "a1",
+        json!({"kind": "approval", "prompt_id": "ap2", "execution_generation": 8, "command": "rm -rf ./segera",
+            "description": "recursive delete", "choices": ["once", "session", "always", "deny"]}),
+    );
+}
+
+fn tick_to(rt: &mut Runtime<App>, now: f64) {
+    rt.update(move |s, tx| {
+        s.drive(now, tx);
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn responded(commands: &[Command]) -> Vec<String> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            Command::Call { method: "approval.respond", params, .. } => params["prompt_id"].as_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_double_click_on_run_answers_one_command_and_never_the_next_unseen() {
+    let (mut rt, fake) = scene(two_approvals);
+    rt.frame(0.0);
+    tick_to(&mut rt, 10.0);
+    // The card has just come in: presses wait.
+    press(&mut rt, "approval-once");
+    assert!(responded(&sent(&mut rt, &fake)).is_empty(), "a new card ignores a press");
+    tick_to(&mut rt, 10.7);
+    press(&mut rt, "approval-once");
+    // The next approval took its place, with the same buttons under the same pointer: the second
+    // click of a double click lands on it and does nothing.
+    press(&mut rt, "approval-once");
+    assert_eq!(responded(&sent(&mut rt, &fake)), ["ap1"], "only the command that was read");
+    assert!(rt.state.model.needs_you(scenes::SESSION), "the other one still waits");
+    // Later, on purpose, it is answered.
+    tick_to(&mut rt, 11.5);
+    press(&mut rt, "approval-once");
+    assert_eq!(responded(&sent(&mut rt, &fake)), ["ap2"]);
+}
+
+#[test]
+fn a_hidden_field_never_takes_keys_meant_for_a_message_or_gives_them_to_another() {
+    // A message is being typed when the request comes in: the field does not take the focus.
+    let (mut rt, fake) = composing(|app| {
+        scenes::connected(app, 4, false);
+        scenes::open(app, scenes::messages(2), json!({"running": true}));
+    });
+    typed(&mut rt, "ringkas ");
+    let epoch = rt.state.model.epoch();
+    rt.update(move |s, _| {
+        let event = GatewayEvent::ServerRequest {
+            id: "srq-1".into(),
+            method: "sudo".into(),
+            params: json!({"session_id": scenes::SESSION, "command": "apt install x"}),
+            replayed: false,
+        };
+        s.dispatch(Event::Gateway { epoch, event });
+    });
+    settle_card(&mut rt);
+    typed(&mut rt, "ini");
+    assert_eq!(rt.state.drafts[scenes::SESSION].edit.text, "ringkas ini", "the message kept its keys");
+    assert!(rt.state.prompt_ui.secrets["srq-1"].text.is_empty());
+    key(&mut rt, Key::Enter);
+    assert!(responds(&sent(&mut rt, &fake)).is_empty(), "Enter sent the message, not a password");
+
+    // Nothing was being typed: the field takes the focus once the card has settled, and the
+    // message fields give theirs up.
+    let (mut rt, fake) = scene(scenes::sudo);
+    rt.frame(0.0);
+    tick_to(&mut rt, 5.0);
+    typed(&mut rt, "early");
+    assert!(rt.state.prompt_ui.secrets["srq-1"].text.is_empty(), "before it settles nothing is typed into it");
+    tick_to(&mut rt, 6.0);
+    typed(&mut rt, "hunt");
+    assert_eq!(rt.state.prompt_ui.secrets["srq-1"].text, "hunt");
+    // The request leaves while the user is typing (it timed out): the rest goes nowhere, not into
+    // the message field.
+    let epoch = rt.state.model.epoch();
+    rt.update(move |s, tx| {
+        let frame =
+            serde_json::from_value(json!({"type": "request.cancel", "payload": {"id": "srq-1"}})).expect("a frame");
+        s.dispatch(Event::Gateway { epoch, event: GatewayEvent::Event { frame, replayed: false } });
+        let now = s.clock;
+        s.drive(now, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    typed(&mut rt, "er2");
+    assert!(
+        rt.state.drafts.get(scenes::SESSION).is_none_or(|d| !d.edit.text.contains("er2")),
+        "the tail of a password never lands in a message"
+    );
+    assert!(responds(&sent(&mut rt, &fake)).is_empty());
+}
+
+#[test]
+fn tab_in_an_empty_message_field_reaches_a_hidden_field_too() {
+    let (mut rt, _fake) = composing(scenes::sudo);
+    key(&mut rt, Key::Tab);
+    assert_eq!(rt.presented_focus_key(), Some("secret-input-srq-1"));
+}
+
+#[test]
+fn the_whole_command_is_there_to_read_in_a_block_that_scrolls() {
+    let tail = "FINAL-HIDDEN-TAIL";
+    let command = format!("echo {} {tail}", "x".repeat(6_000));
+    let (mut rt, _fake) = scene(move |app| {
+        scenes::connected(app, 4, false);
+        scenes::open(app, scenes::messages(2), json!({"running": true}));
+        scenes::frame(
+            app,
+            "approval.request",
+            "a1",
+            json!({"kind": "approval", "prompt_id": "p", "command": command, "choices": ["once", "deny"]}),
+        );
+    });
+    rt.frame(0.0);
+    rt.frame(0.5);
+    let (rect, _) = rt.presented("prompt-command").expect("the command block");
+    assert!(rect[3] <= 181.0, "a tall command scrolls inside {} pt", rect[3]);
+    let tree = rt.accessibility_json().to_string();
+    assert!(tree.contains(tail), "the end of the command is in the tree: nothing was cut");
+}
+
+#[test]
+fn esc_does_not_stop_a_turn_that_waits_for_an_answer_and_enter_in_an_empty_field_skips_nothing() {
+    let (mut rt, fake) = composing(scenes::approval);
+    key(&mut rt, Key::Escape);
+    assert!(call_of(&sent(&mut rt, &fake), "session.interrupt").is_none(), "Reject or Skip is how it moves on");
+    // The main button queues and Steer is not offered while something waits.
+    assert_eq!(crate::composer::primary(&rt.state, rt.state.active().expect("open"), true, false).label(), "Queue");
+
+    let (mut rt, fake) = scene(scenes::clarify);
+    rt.frame(0.0);
+    rt.update(|s, _| s.prompt_ui.picks.clear());
+    press(&mut rt, "clarify-other");
+    key(&mut rt, Key::Enter);
+    assert!(call_of(&sent(&mut rt, &fake), "clarify.respond").is_none(), "an empty answer is Skip, which has a button");
+}
+
+#[test]
+fn other_sessions_requests_stay_out_and_the_buttons_that_cannot_work_are_off() {
+    // A sudo request of another session never shows in this one.
+    let (mut rt, _fake) = scene(|app| {
+        scenes::connected(app, 4, false);
+        scenes::open(app, scenes::messages(2), json!({"running": true}));
+        let e = app.model.epoch();
+        let event = GatewayEvent::ServerRequest {
+            id: "srq-7".into(),
+            method: "sudo".into(),
+            params: json!({"session_id": "s-3", "command": "apt install y"}),
+            replayed: false,
+        };
+        app.dispatch(Event::Gateway { epoch: e, event });
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("secret").is_none() && rt.find("prompt-command").is_none(),
+        "another session's card is not shown here"
+    );
+
+    // Send answer is off with nothing chosen, on with a pick.
+    let (mut rt, _fake) = scene(scenes::clarify);
+    rt.frame(0.0);
+    rt.update(|s, _| s.prompt_ui.picks.clear());
+    rt.frame(1.0 / 60.0);
+    let disabled = |rt: &Runtime<App>| {
+        let tree = rt.accessibility_json();
+        let mut nodes = Vec::new();
+        a11y_nodes(tree.get("accessibility").unwrap_or(&tree), &mut nodes);
+        nodes
+            .iter()
+            .find(|n| n["key"] == "clarify-send")
+            .map(|n| n["disabled"] == true || n["actions"].as_array().is_none_or(|a| a.is_empty()))
+    };
+    assert_eq!(disabled(&rt), Some(true));
+    rt.update(|s, _| s.pick("cl1", "hijau", false));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(disabled(&rt), Some(false));
+
+    // Steer is its own button only for a text-only message while another mode is the default.
+    let (mut rt, _fake) = composing(running_session);
+    assert!(rt.find("steer").is_none(), "nothing typed: no Steer");
+    typed(&mut rt, "pakai tabel");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("steer").is_some());
+}
+
+#[test]
+fn every_button_says_what_it_is_by_role_and_name() {
+    // The a11y walk above finds a control by its actions; this one pins the roles of the buttons
+    // the cards and the composer are made of, so a control cannot lose its role unnoticed.
+    let (mut rt, _fake) = scene(scenes::approval);
+    rt.frame(0.0);
+    rt.frame(0.5);
+    let tree = rt.accessibility_json();
+    let mut nodes = Vec::new();
+    a11y_nodes(tree.get("accessibility").unwrap_or(&tree), &mut nodes);
+    for (key, name) in [("approval-once", "Run"), ("approval-deny", "Reject"), ("send", "Stop")] {
+        let node = nodes.iter().find(|n| n["key"] == key).unwrap_or_else(|| panic!("{key} is on screen"));
+        assert_eq!((node["role"].as_str(), node["name"].as_str()), (Some("button"), Some(name)), "{key}");
+    }
+    let (mut rt, _fake) = scene(scenes::clarify);
+    rt.frame(0.0);
+    rt.frame(0.5);
+    let tree = rt.accessibility_json();
+    let mut nodes = Vec::new();
+    a11y_nodes(tree.get("accessibility").unwrap_or(&tree), &mut nodes);
+    let choice = nodes.iter().find(|n| n["key"] == "clarify-choice-1").expect("a choice");
+    assert_eq!((choice["role"].as_str(), choice["name"].as_str()), (Some("radio-button"), Some("hijau")));
 }

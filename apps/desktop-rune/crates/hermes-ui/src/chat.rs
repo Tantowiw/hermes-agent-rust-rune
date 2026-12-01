@@ -42,7 +42,7 @@ fn session_pane(s: &App, open: &OpenSession, cx: &mut Cx<App>) -> El {
     if let Some(todos) = todos(s, open) {
         out = out.child(todos);
     }
-    out.child(transcript::view(s, cx)).child(composer::view(s, open, cx))
+    out.child(transcript::view(s, cx)).child(composer::view(s, open))
 }
 
 fn header(s: &App, open: &OpenSession) -> El {
