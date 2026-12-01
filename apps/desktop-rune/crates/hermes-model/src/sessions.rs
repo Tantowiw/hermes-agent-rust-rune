@@ -20,6 +20,7 @@
 //! - Answers are tied to the refresh that asked (`generation`): an older one changes nothing.
 
 use crate::{Command, Failure, State, Tag};
+use hermes_text::Text;
 use hermes_wire::types::CanonicalSessionListRow;
 use serde_json::{Value, json};
 
@@ -51,7 +52,7 @@ pub struct SessionList {
     /// The next stored page is in flight.
     pub loading_more: bool,
     /// Why the last read failed (the rows it had stay).
-    pub error: Option<String>,
+    pub error: Option<Text>,
     /// `error` is of reading the next page, not of a refresh.
     pub error_is_more: bool,
     /// The stored listing has pages this client has not read.
@@ -67,7 +68,7 @@ pub struct SessionList {
     /// Answers of the current refresh still to come (the live feed and the first stored page).
     awaiting: u8,
     /// The first failure of the current refresh (`error` once the refresh has finished).
-    refresh_error: Option<String>,
+    refresh_error: Option<Text>,
     live: Vec<CanonicalSessionListRow>,
     stored: Vec<CanonicalSessionListRow>,
     cursor: Option<String>,
@@ -241,11 +242,11 @@ pub(crate) fn answered(
         }
         (ListPage::More, Err(e)) => {
             list.loading_more = false;
-            list.error = Some(e.message);
+            list.error = Some(e.text());
             list.error_is_more = true;
         }
         (_, Err(e)) => {
-            list.refresh_error.get_or_insert(e.message);
+            list.refresh_error.get_or_insert(e.text());
         }
     }
     if page == ListPage::More {

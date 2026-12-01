@@ -124,6 +124,11 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo xtask check-drift
 
+      # Every sentence a view shows is in the catalog (crates/hermes-text/i18n), not in the view.
+      - name: strings in the catalog
+        if: runner.os == 'Linux'
+        run: cargo xtask check-strings
+
       # PARITY.md must match what the repository holds and the decisions in contract/parity-map.txt
       # (the workflow desktop-rune-ledger runs the same check when only upstream sources change).
       - name: parity ledger

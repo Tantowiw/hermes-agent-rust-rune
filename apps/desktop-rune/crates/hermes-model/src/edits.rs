@@ -23,6 +23,7 @@
 //! automatic retry derives its own from it.
 
 use crate::{Command, Failure, OpenSession, State, Tag};
+use hermes_text::{Msg, Text, msg};
 use hermes_wire::types::ModelOptionsResult;
 use serde_json::{Value, json};
 
@@ -58,9 +59,9 @@ pub enum EditState {
     /// Sent; the answer has not come.
     Working,
     /// It did not apply (the reason, in words a user can act on).
-    Failed(String),
+    Failed(Text),
     /// It was accepted but not applied now (a pick during a turn waits for the next one).
-    Deferred(String),
+    Deferred(Text),
 }
 
 /// The edit the view shows the state of.
@@ -145,7 +146,7 @@ impl Retained {
 pub struct ModelCatalog {
     pub options: Option<ModelOptionsResult>,
     pub loading: bool,
-    pub error: Option<String>,
+    pub error: Option<Text>,
     pub(crate) generation: u64,
 }
 
@@ -172,7 +173,7 @@ pub(crate) fn options_answered(state: &mut State, generation: u64, result: Resul
             catalog.options = Some(options);
             catalog.error = None;
         }
-        Err(e) => catalog.error = Some(e.message),
+        Err(e) => catalog.error = Some(e.text()),
     }
 }
 
@@ -183,16 +184,16 @@ pub(crate) fn start(state: &mut State, session_id: &str, edit: Edit, request_id:
     if matches!(edit, Edit::Model { .. }) {
         open.model_confirm = None;
     }
-    let fail = |open: &mut OpenSession, why: &str| {
-        open.edit = Some(PendingEdit { edit: edit.clone(), state: EditState::Failed(why.to_owned()) });
+    let fail = |open: &mut OpenSession, why: Msg| {
+        open.edit = Some(PendingEdit { edit: edit.clone(), state: EditState::Failed(why.into()) });
         open.version += 1;
     };
     let Some(revision) = open.revision else {
-        return fail(open, "This session is still loading. Try again in a moment.");
+        return fail(open, msg!("edit.loading"));
     };
     let generation = matches!(edit, Edit::Model { .. }).then_some(open.execution_generation);
     if generation == Some(None) {
-        return fail(open, "This session is not connected right now. Try again once it is.");
+        return fail(open, msg!("edit.not_connected"));
     }
     // Only the very next control may retry an ambiguous one: every other request of the session
     // can no longer be replayed. The same edit still unanswered keeps its request id and fences.
@@ -279,7 +280,7 @@ pub(crate) fn answered(
             applied(state, session_id, retained, &answer);
         }
         // The owner answered with a typed refusal: the request is over, and it names the fences.
-        Err(Failure { code: Some(_), data, message }) => {
+        Err(Failure { code: Some(_), data, message, .. }) => {
             let retained = open.retained.remove(index);
             adopt_fences(open, data.as_ref());
             let reason = data.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str).unwrap_or_default();
@@ -316,7 +317,7 @@ pub(crate) fn answered(
                 open.retained.remove(index); // nothing may replay it any more
             }
             if current {
-                let why = format!("No answer from the gateway ({message}). Try again; nothing is applied twice.");
+                let why: Text = msg!("edit.no_answer", message = message).into();
                 open.edit = Some(PendingEdit { edit, state: EditState::Failed(why) });
             }
         }
@@ -334,15 +335,15 @@ fn adopt_fences(open: &mut OpenSession, data: Option<&Value>) {
     }
 }
 
-fn refusal_text(reason: &str, message: &str) -> String {
+/// Why the owner refused an edit: its typed reason in our words, else what it said.
+fn refusal_text(reason: &str, message: &str) -> Text {
     match reason {
-        "revision_conflict" => "This session was changed somewhere else, so your change was not applied. Try again.",
-        "stale_generation" => "The session moved on while you were choosing. Try again.",
-        "session_busy" => "The session is busy right now. Try again when it is idle.",
-        _ if !message.is_empty() => return message.to_owned(),
-        _ => "The gateway refused the change.",
+        "revision_conflict" => msg!("edit.revision_conflict").into(),
+        "stale_generation" => msg!("edit.stale_generation").into(),
+        "session_busy" => msg!("edit.busy").into(),
+        _ if !message.is_empty() => Text::raw(message),
+        _ => msg!("edit.refused").into(),
     }
-    .to_owned()
 }
 
 fn applied(state: &mut State, session_id: &str, retained: Retained, answer: &Value) {
@@ -380,7 +381,7 @@ fn applied(state: &mut State, session_id: &str, retained: Retained, answer: &Val
                 model_asked(open, retained.confirm.is_some(), answer, (model.clone(), provider.clone()));
             }
             Some("deferred") => {
-                let note = format!("{model} will be used from the next turn.");
+                let note: Text = msg!("edit.deferred", model = model).into();
                 open.edit =
                     Some(PendingEdit { edit: Edit::Model { model, provider }, state: EditState::Deferred(note) });
             }
@@ -398,13 +399,13 @@ fn model_asked(open: &mut OpenSession, was_confirmed: bool, answer: &Value, pick
     if was_confirmed {
         // Asked twice: something is wrong. Never loop.
         let edit = Edit::Model { model: text("target_model"), provider: text("target_provider") };
-        let why = "The gateway asked for confirmation again, so the model was not changed.".to_owned();
+        let why: Text = msg!("edit.confirm_again").into();
         open.edit = Some(PendingEdit { edit, state: EditState::Failed(why) });
         return;
     }
     let Some(token) = answer.get("confirm").and_then(Value::as_str).map(str::to_owned) else {
         let edit = Edit::Model { model: text("target_model"), provider: text("target_provider") };
-        let why = "The gateway wants a confirmation this app cannot give.".to_owned();
+        let why: Text = msg!("edit.confirm_unsupported").into();
         open.edit = Some(PendingEdit { edit, state: EditState::Failed(why) });
         return;
     };
@@ -468,7 +469,7 @@ pub(crate) fn deferred_outcome(open: &mut OpenSession, update: &Value) {
         Some("refused") => {
             let model = text("target_model").unwrap_or_default();
             let reason = text("reason").unwrap_or_else(|| "refused".to_owned());
-            let why = format!("{model} was not applied: {reason}");
+            let why: Text = msg!("edit.model_refused", model = model, reason = reason).into();
             open.edit = Some(PendingEdit {
                 edit: Edit::Model { model, provider: text("provider").unwrap_or_default() },
                 state: EditState::Failed(why),

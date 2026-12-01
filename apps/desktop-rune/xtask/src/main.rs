@@ -4,6 +4,8 @@
 //! - `gen-contract`: regenerate `crates/hermes-wire/src/generated.rs` from the OpenRPC catalog and
 //!   `contract/allowlist.txt` (see `contract.rs`).
 //! - `check-drift`: fail when that generated file is stale.
+//! - `check-strings`: no view holds a sentence of its own; they all come from the catalog
+//!   (`crates/hermes-text/i18n`; see `strings.rs`).
 //! - `parity-ledger [--check]`: `PARITY.md`, from the Electron app, the bundled plugins and the
 //!   gateway's method families and routers, with a status per area (see `parity.rs`).
 //! - `golden [--update] [--scene NAME]`: every scene of the app rendered headless against the PNGs
@@ -20,6 +22,7 @@ mod golden;
 mod package;
 mod parity;
 mod portable;
+mod strings;
 
 use std::process::ExitCode;
 
@@ -30,6 +33,7 @@ fn main() -> ExitCode {
         Some("check-portable") => portable::check_portable(flag("--install"), flag("--strict")),
         Some("gen-contract") => contract::gen_contract(),
         Some("check-drift") => contract::check_drift(),
+        Some("check-strings") => strings::check_strings(),
         Some("parity-ledger") => parity::parity_ledger(&args[1..]),
         Some("record-fixtures") => record_fixtures(&args[1..]),
         Some("golden") => golden::golden(&args[1..]),
@@ -37,7 +41,7 @@ fn main() -> ExitCode {
         Some("notarize-macos") => package::notarize_macos(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <check-portable [--install] [--strict] | gen-contract | check-drift | \
+                "usage: cargo xtask <check-portable [--install] [--strict] | gen-contract | check-drift | check-strings | \
                  parity-ledger [--check] | record-fixtures [--hermes PATH] | golden [--update] [--scene NAME] | \
                  package-macos [--out DIR] | notarize-macos FILE...>"
             );

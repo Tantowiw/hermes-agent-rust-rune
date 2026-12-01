@@ -37,7 +37,7 @@ pub fn active_label(s: &App) -> String {
         .iter()
         .find(|c| c.id == id)
         .map(|c| c.label.clone())
-        .unwrap_or_else(|| if id == "local" { "This device".into() } else { id.to_owned() })
+        .unwrap_or_else(|| if id == "local" { t!(s, "connection.this_device").into() } else { id.to_owned() })
 }
 
 /// The status panel's words for the model's state. "Try again" is offered only while a
@@ -54,63 +54,60 @@ pub fn status_text(s: &App) -> StatusText {
     let chosen = s.model.connected;
     let Some(status) = &s.model.status else {
         return match chosen {
-            true => text(format!("Connecting to {label}…"), None, Tone::Busy),
-            false => text("Loading saved connections…".into(), None, Tone::Busy),
+            true => text(tf!(s, "connection.connecting_to", label = label), None, Tone::Busy),
+            false => text(t!(s, "connection.loading").into(), None, Tone::Busy),
         };
     };
     let mut out = match status {
-        Status::Idle => text("Not connected".into(), None, Tone::Busy),
+        Status::Idle => text(t!(s, "connection.not_connected").into(), None, Tone::Busy),
         Status::Discovering => text(
-            "Starting Hermes…".into(),
-            Some(format!(
-                "Finding the gateway on {label}, starting it if it is not running. A first start can take a minute."
-            )),
+            t!(s, "connection.starting.title").into(),
+            Some(tf!(s, "connection.starting.detail", label = label)),
             Tone::Busy,
         ),
-        Status::Minting | Status::Connecting => {
-            text("Connecting…".into(), Some(format!("Opening the connection to {label}.")), Tone::Busy)
-        }
+        Status::Minting | Status::Connecting => text(
+            t!(s, "connection.connecting.title").into(),
+            Some(tf!(s, "connection.connecting.detail", label = label)),
+            Tone::Busy,
+        ),
         Status::Ready => {
-            let sessions = match s.model.sessions.rows.len() {
-                1 => "1 session".into(),
-                n => format!("{n} sessions"),
-            };
-            text(format!("Connected to {label}"), Some(sessions), Tone::Ok)
+            let sessions = tn!(s, "connection.sessions", s.model.sessions.rows.len() as u64);
+            text(tf!(s, "connection.connected", label = label), Some(sessions), Tone::Ok)
         }
         // Lost after it worked: a drop. Never connected yet: still trying (a cold start past the
         // discovery wait, a host that is down).
         Status::Reconnecting { attempt, last_error, .. } if s.model.ever_ready => StatusText {
             retry: true,
             ..text(
-                format!("Reconnecting… (attempt {attempt})"),
-                Some(format!(
-                    "The connection to {label} dropped: {last_error}. What you sent is kept and goes out once it is back."
-                )),
+                tf!(s, "connection.reconnecting", attempt = attempt),
+                Some(tf!(s, "connection.dropped", label = label, error = last_error)),
                 Tone::Busy,
             )
         },
         Status::Reconnecting { attempt, last_error, .. } => StatusText {
             retry: true,
             ..text(
-                format!("Still trying to reach {label}… (attempt {attempt})"),
-                Some(format!("Last error: {last_error}")),
+                tf!(s, "connection.still_trying", label = label, attempt = attempt),
+                Some(tf!(s, "connection.last_error", error = last_error)),
                 Tone::Busy,
             )
         },
-        Status::WaitingForUpdate { reason } => text("Hermes is updating".into(), Some(reason.clone()), Tone::Busy),
+        Status::WaitingForUpdate { reason } => {
+            text(t!(s, "connection.updating").into(), Some(reason.clone()), Tone::Busy)
+        }
         Status::SignInRequired { reason } => StatusText {
             retry: true,
             open_electron: true,
             ..text(
-                "Sign-in needed".into(),
-                Some(format!("{reason} Sign in to {label} in the Hermes app, then try again here.")),
+                t!(s, "connection.sign_in.title").into(),
+                Some(tf!(s, "connection.sign_in.detail", reason = reason, label = label)),
                 Tone::Problem,
             )
         },
         Status::Failed { reason } => StatusText {
             retry: true,
             open_electron: true,
-            ..text(format!("Cannot connect to {label}"), Some(reason.clone()), Tone::Problem)
+            ..text(tf!(s, "connection.cannot_connect", label = label), Some(reason.clone()), Tone::Problem)
         },
     };
     out.retry &= chosen;
@@ -152,7 +149,7 @@ pub fn picker(s: &App, _: &mut Cx<App>) -> El {
     let current = row()
         .key("connection-picker")
         .role("button")
-        .label("Connection")
+        .label(t!(s, "connection.picker_label"))
         .focusable(true)
         .gap(8.0)
         .px(10.0)
@@ -166,32 +163,31 @@ pub fn picker(s: &App, _: &mut Cx<App>) -> El {
     let mut out = col().key("connections").gap(4.0).child(current);
     if s.picker_open {
         let active = s.model.active_connection.as_deref().unwrap_or("local");
-        let local =
-            Connection { id: "local".into(), kind: "local".into(), label: "This device".into(), unusable: None };
+        let local = Connection {
+            id: "local".into(),
+            kind: "local".into(),
+            label: t!(s, "connection.this_device").into(),
+            unusable: None,
+        };
         let saved = s.model.connections.iter().filter(|c| c.id != "local");
         let listed =
             std::iter::once(s.model.connections.iter().find(|c| c.id == "local").unwrap_or(&local)).chain(saved);
         for c in listed {
-            out = out.child(choice(c, c.id == active, s.dark));
+            out = out.child(choice(s, c, c.id == active));
         }
-        out = out.child(
-            text("New connections are added in the Hermes app (Settings → Connections).")
-                .wrap()
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        );
+        out = out.child(text(t!(s, "connection.add_hint")).wrap().font(type_::LABEL).color(t.text_secondary));
     }
     out
 }
 
-fn choice(c: &Connection, active: bool, dark: bool) -> El {
-    let t = tok::theme(dark);
+fn choice(s: &App, c: &Connection, active: bool) -> El {
+    let t = tok::theme(s.dark);
     let id = c.id.clone();
     let kind = match c.kind.as_str() {
-        "local" => "On this device",
-        "ssh" => "SSH",
-        "cloud" => "Hermes Cloud",
-        _ => "Remote gateway",
+        "local" => t!(s, "connection.kind.local"),
+        "ssh" => t!(s, "connection.kind.ssh"),
+        "cloud" => t!(s, "connection.kind.cloud"),
+        _ => t!(s, "connection.kind.remote"),
     };
     let mut item = col()
         .key(format!("connection-{}", c.id))
@@ -206,7 +202,7 @@ fn choice(c: &Connection, active: bool, dark: bool) -> El {
         .child(text(c.label.as_str()).color(if c.unusable.is_some() { t.text_secondary } else { t.text }))
         .child(text(kind).font(type_::LABEL).color(t.text_secondary));
     if let Some(why) = &c.unusable {
-        item = item.child(text(why.as_str()).wrap().font(type_::LABEL).color(t.text_secondary));
+        item = item.child(text(s.say(why)).wrap().font(type_::LABEL).color(t.text_secondary));
     } else {
         item = item.hover_fill(t.hover).on_press(move |s: &mut App| {
             s.picker_open = false;
@@ -233,14 +229,15 @@ pub fn status_panel(s: &App, _: &mut Cx<App>) -> El {
     }
     let mut actions = row().key("connection-actions").gap(8.0);
     if status.retry {
-        actions = actions.child(button("retry", "Try again", s.dark, |s| s.dispatch(Event::Reconnect)));
+        actions = actions.child(button("retry", t!(s, "connection.retry"), s.dark, |s| s.dispatch(Event::Reconnect)));
     }
     if status.open_electron {
-        actions = actions.child(button("open-electron", "Open the Hermes app", s.dark, App::open_electron));
+        actions = actions.child(button("open-electron", t!(s, "connection.open_electron"), s.dark, App::open_electron));
     }
     panel = panel.child(actions);
     if let Some(e) = &s.electron_error {
-        panel = panel.child(text(format!("The Hermes app did not open: {e}")).wrap().color(t.text_secondary));
+        panel =
+            panel.child(text(tf!(s, "connection.electron_failed", error = s.say(e))).wrap().color(t.text_secondary));
     }
     panel
 }

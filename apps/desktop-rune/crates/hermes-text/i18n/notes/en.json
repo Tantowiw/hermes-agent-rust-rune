@@ -1,0 +1,5 @@
+{
+  "note.steering": "Steering: {{text}}",
+  "note.redirected": "Redirected: {{text}}",
+  "note.not_taken": "The turn did not take this: {{text}}"
+}

@@ -26,6 +26,7 @@
 //!   [`Transcript::status`]; this client's inputs not started yet are [`Transcript::queued`],
 //!   shown after the rows and moved in when their admission starts.
 
+use hermes_text::{Text, msg};
 use serde_json::{Map, Value};
 
 pub type RowId = u64;
@@ -70,7 +71,7 @@ pub enum AssistantState {
     },
     /// The turn failed; the error as the gateway said it.
     Failed {
-        error: String,
+        error: Text,
     },
 }
 
@@ -105,7 +106,7 @@ pub enum Entry {
     /// `content_refused`, ...).
     Notice {
         kind: String,
-        text: String,
+        text: Text,
     },
 }
 
@@ -278,7 +279,7 @@ impl Transcript {
                     ("failed_turn", Some(error)) if text.is_empty() => error,
                     _ => text,
                 };
-                self.row(row_id, timestamp, Entry::Notice { kind: kind.to_owned(), text });
+                self.row(row_id, timestamp, Entry::Notice { kind: kind.to_owned(), text: Text::raw(text) });
                 continue;
             }
             match m.get("role").and_then(Value::as_str) {
@@ -449,7 +450,7 @@ impl Transcript {
     }
 
     /// A row this client wrote about what it did (a steer sent): not a person's message.
-    pub fn notice(&mut self, kind: &str, text: String) {
+    pub fn notice(&mut self, kind: &str, text: Text) {
         self.row(None, None, Entry::Notice { kind: kind.to_owned(), text });
     }
 
@@ -618,7 +619,7 @@ impl Transcript {
             "error" => {
                 let error = str_of(payload.get("message"))
                     .or_else(|| str_of(payload.get("error")))
-                    .unwrap_or_else(|| "the turn failed".into());
+                    .map_or_else(|| Text::from(msg!("turn.failed")), Text::raw);
                 // The turn already failed (its completion said so): the same failure, once.
                 if self.live.is_none()
                     && let Some(Entry::Assistant(a)) = self.rows.last_mut().map(|r| &mut r.entry)
@@ -806,7 +807,7 @@ impl Transcript {
         let reasoning = str_of(payload.get("reasoning"));
         let outcome = str_of(payload.get("outcome"));
         let error = (payload.get("status").and_then(Value::as_str) == Some("error"))
-            .then(|| str_of(payload.get("error")).unwrap_or_else(|| "the turn failed".into()));
+            .then(|| str_of(payload.get("error")).map_or_else(|| Text::from(msg!("turn.failed")), Text::raw));
         if let Some(live) = &self.live
             && let (Some(theirs), Some(ours)) = (admission_id, live.admission_id.as_deref())
             && theirs != ours

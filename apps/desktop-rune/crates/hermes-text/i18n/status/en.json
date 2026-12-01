@@ -1,0 +1,9 @@
+{
+  "app.sidebar": "Sidebar",
+  "app.name": "Hermes",
+  "app.no_platform": "There is no platform to open it with.",
+  "electron.open_from_menu": "open it from your applications menu",
+  "electron.not_installed": "it is not installed",
+  "startup.no_home": "No Hermes home was found on this computer. Install Hermes first.",
+  "startup.no_thread": "The app could not start its connection thread: {{error}}"
+}

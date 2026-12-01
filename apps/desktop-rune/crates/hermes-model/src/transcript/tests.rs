@@ -20,9 +20,9 @@ fn seen(t: &Transcript) -> Vec<(String, String)> {
         .iter()
         .map(|r| match &r.entry {
             Entry::User(u) => ("user".into(), u.text.clone()),
-            Entry::Assistant(a) => (format!("{:?}", a.state), a.text.clone()),
+            Entry::Assistant(a) => (state_name(&a.state), a.text.clone()),
             Entry::Tool(tool) => (format!("tool:{}", if tool.running { "running" } else { "done" }), tool.name.clone()),
-            Entry::Notice { kind, text } => (format!("notice:{kind}"), text.clone()),
+            Entry::Notice { kind, text } => (format!("notice:{kind}"), text.english()),
         })
         .collect();
     out.extend(t.queued.iter().map(|u| ("queued".to_owned(), u.text.clone())));
@@ -458,4 +458,12 @@ fn a_re_read_keeps_the_ids_of_the_rows_it_reads_again() {
     let ids: Vec<RowId> = t.rows.iter().map(|r| r.id).collect();
     t.adopt(&tool_turn("ok lagi"), false, None);
     assert_eq!(t.rows.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
+}
+
+/// An assistant row's state as the tests name it (a failure with its words in English).
+fn state_name(state: &AssistantState) -> String {
+    match state {
+        AssistantState::Failed { error } => format!("Failed {{ error: {:?} }}", error.english()),
+        other => format!("{other:?}"),
+    }
 }

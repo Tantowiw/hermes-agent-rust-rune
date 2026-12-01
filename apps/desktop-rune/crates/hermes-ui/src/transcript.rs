@@ -38,15 +38,15 @@ pub fn status_line(s: &App) -> Option<String> {
     let open = s.active()?;
     let t = &open.transcript;
     if s.model.needs_you(&open.session_id) {
-        return Some("Waiting for your answer.".to_owned());
+        return Some(t!(s, "transcript.waiting").to_owned());
     }
     if let Some(tool) = t.live.as_ref().and_then(|l| l.generating.as_deref()) {
-        return Some(format!("Preparing {tool}…"));
+        return Some(tf!(s, "transcript.preparing", tool = tool));
     }
     if let Some(status) = &t.status {
         return Some(status.clone());
     }
-    (t.live.is_some() || open.running).then(|| "Working…".to_owned())
+    (t.live.is_some() || open.running).then(|| t!(s, "transcript.working").to_owned())
 }
 
 /// The transcript list for the session on screen.
@@ -59,7 +59,7 @@ pub fn view(s: &App, _: &mut Cx<App>) -> El {
             .w_full()
             .grow(1.0)
             .center()
-            .child(muted("Reading this session…", s.dark));
+            .child(muted(t!(s, "transcript.reading"), s.dark));
     }
     if item_count(s) == 0 {
         return col()
@@ -68,8 +68,8 @@ pub fn view(s: &App, _: &mut Cx<App>) -> El {
             .grow(1.0)
             .center()
             .gap(6.0)
-            .child(text("This session is empty").font(type_::TITLE).color(t.text))
-            .child(muted("Messages you and Hermes exchange appear here.", s.dark));
+            .child(text(t!(s, "transcript.empty_title")).font(type_::TITLE).color(t.text))
+            .child(muted(t!(s, "transcript.empty_detail"), s.dark));
     }
     // The list is keyed by its session: another session starts at its own end, not where the last
     // one was scrolled (and does not inherit its rows' measured heights).
@@ -123,7 +123,7 @@ fn item_view(s: &App, i: usize) -> El {
             Entry::User(u) => user_bubble(s, u, None),
             Entry::Assistant(a) => assistant(s, &session, row.id, a),
             Entry::Tool(tool) => tool_pill(s, &session, row.id, tool),
-            Entry::Notice { text, .. } => notice(s, text),
+            Entry::Notice { text, .. } => notice(s, &s.say(text)),
         },
         Some(Item::Queued(u)) => queued(s, u),
         Some(Item::Status(line)) => status_row(s, &line),
@@ -153,21 +153,21 @@ fn queued(s: &App, user: &UserEntry) -> El {
     let t = tok::theme(s.dark);
     let id = user.input_id.clone().or_else(|| user.admission_id.clone()).unwrap_or_default();
     let (what, needs_user) = match &user.sending {
-        None | Some(Sending::Admitted { .. }) => ("Waiting for its turn".to_owned(), false),
-        Some(Sending::Journaling) => ("Sending…".to_owned(), false),
-        Some(Sending::Deferred(_)) => ("Waiting for the connection".to_owned(), false),
-        Some(Sending::Uncertain(_)) => ("Not sure it was sent".to_owned(), true),
-        Some(Sending::Refused(why)) => (format!("Not accepted: {why}"), true),
-        Some(Sending::NotSent(_)) => ("Not sent".to_owned(), true),
+        None | Some(Sending::Admitted { .. }) => (t!(s, "transcript.queued.waiting").to_owned(), false),
+        Some(Sending::Journaling) => (t!(s, "transcript.queued.sending").to_owned(), false),
+        Some(Sending::Deferred(_)) => (t!(s, "transcript.queued.deferred").to_owned(), false),
+        Some(Sending::Uncertain(_)) => (t!(s, "transcript.queued.uncertain").to_owned(), true),
+        Some(Sending::Refused(why)) => (tf!(s, "transcript.queued.refused", why = why), true),
+        Some(Sending::NotSent(_)) => (t!(s, "transcript.queued.not_sent").to_owned(), true),
     };
     let mut caption = row().gap(8.0).items_center().child(text(what).font(type_::LABEL).color(t.text_secondary));
     if needs_user {
         let (retry, discard) = (id.clone(), id.clone());
         caption = caption
-            .child(button(format!("retry-{id}"), "Send again", s.dark, move |s| {
+            .child(button(format!("retry-{id}"), t!(s, "transcript.send_again"), s.dark, move |s| {
                 s.dispatch(Event::RetryInput { input_id: retry.clone() });
             }))
-            .child(button(format!("discard-{id}"), "Discard", s.dark, move |s| {
+            .child(button(format!("discard-{id}"), t!(s, "transcript.discard"), s.dark, move |s| {
                 s.dispatch(Event::DiscardInput { input_id: discard.clone() });
             }));
     }
@@ -181,8 +181,11 @@ fn assistant(s: &App, session: &str, row_id: u64, reply: &AssistantEntry) -> El 
         let open = s.is_open(session, row_id);
         let id = session.to_owned();
         let arrow = if open { "▾" } else { "▸" };
-        let label =
-            if reply.text.is_empty() && reply.state == AssistantState::Streaming { "Thinking…" } else { "Thinking" };
+        let label = if reply.text.is_empty() && reply.state == AssistantState::Streaming {
+            t!(s, "transcript.thinking_now")
+        } else {
+            t!(s, "transcript.thinking")
+        };
         out = out.child(
             el().key(format!("thinking-{row_id}"))
                 .role("button")
@@ -195,7 +198,7 @@ fn assistant(s: &App, session: &str, row_id: u64, reply: &AssistantEntry) -> El 
                 .center_y()
                 .hover_fill(t.hover)
                 .on_press(move |s: &mut App| s.toggle_row(&id, row_id))
-                .child(text(format!("{arrow} {label}")).font(type_::LABEL).color(t.text_secondary)),
+                .child(text(format!("{arrow} {label}")).font(type_::LABEL).color(t.text_secondary)), // i18n-ok: a mark and a label
         );
         if open {
             out = out.child(
@@ -213,7 +216,8 @@ fn assistant(s: &App, session: &str, row_id: u64, reply: &AssistantEntry) -> El 
     }
     match &reply.state {
         AssistantState::Failed { error } => {
-            let message = if error.is_empty() { "The turn failed." } else { error.as_str() };
+            let said = s.say(error);
+            let message = if said.is_empty() { t!(s, "transcript.turn_failed").to_owned() } else { said };
             out = out.child(
                 col()
                     .key(format!("failed-{row_id}"))
@@ -226,7 +230,7 @@ fn assistant(s: &App, session: &str, row_id: u64, reply: &AssistantEntry) -> El 
             );
         }
         AssistantState::Complete { outcome: Some(outcome) } if outcome == "interrupted" || outcome == "cancelled" => {
-            out = out.child(muted("Stopped", s.dark));
+            out = out.child(muted(t!(s, "transcript.stopped"), s.dark));
         }
         _ => {}
     }
@@ -236,13 +240,13 @@ fn assistant(s: &App, session: &str, row_id: u64, reply: &AssistantEntry) -> El 
 /// What a tool's state is called, and the colour of its dot.
 fn tool_state(s: &App, tool: &ToolEntry) -> (&'static str, rune::Color) {
     if tool.running {
-        ("Running", tok::accent(3, s.dark))
+        (t!(s, "tool.running"), tok::accent(3, s.dark))
     } else if tool.error {
-        ("Failed", tok::accent(2, s.dark))
+        (t!(s, "tool.failed"), tok::accent(2, s.dark))
     } else if tool.stopped {
-        ("Stopped", tok::theme(s.dark).text_secondary)
+        (t!(s, "tool.stopped"), tok::theme(s.dark).text_secondary)
     } else {
-        ("Done", tok::accent(4, s.dark))
+        (t!(s, "tool.done"), tok::accent(4, s.dark))
     }
 }
 
@@ -251,7 +255,7 @@ fn tool_pill(s: &App, session: &str, row_id: u64, tool: &ToolEntry) -> El {
     let (state, color) = tool_state(s, tool);
     let open = s.is_open(session, row_id);
     let id = session.to_owned();
-    let name = if tool.name.is_empty() { "tool".to_owned() } else { tool.name.clone() };
+    let name = if tool.name.is_empty() { t!(s, "tool.unnamed").to_owned() } else { tool.name.clone() };
     let mut head = row()
         .gap(8.0)
         .items_center()
@@ -265,7 +269,7 @@ fn tool_pill(s: &App, session: &str, row_id: u64, tool: &ToolEntry) -> El {
     let mut pill = col()
         .key(format!("tool-{row_id}"))
         .role("button")
-        .label(format!("{name}, {state}"))
+        .label(tf!(s, "tool.label", name = name, state = state))
         .expanded(open)
         .focusable(true)
         .w_full()
@@ -290,25 +294,25 @@ fn tool_details(s: &App, tool: &ToolEntry) -> El {
     if !tool.args.is_null() {
         let args = serde_json::to_string_pretty(&tool.args).unwrap_or_default();
         out = out
-            .child(text("Arguments").font(type_::SECTION).color(t.text_secondary))
-            .child(text(clip(&args)).wrap().font(type_::MONO_CAPTION.mono()).color(t.text));
+            .child(text(t!(s, "tool.arguments")).font(type_::SECTION).color(t.text_secondary))
+            .child(text(clip(s, &args)).wrap().font(type_::MONO_CAPTION.mono()).color(t.text));
     }
     if let Some(result) = &tool.result {
-        let heading = if tool.error { "Error" } else { "Result" };
+        let heading = if tool.error { t!(s, "tool.error") } else { t!(s, "tool.result") };
         out = out
             .child(text(heading).font(type_::SECTION).color(t.text_secondary))
-            .child(text(clip(result)).wrap().font(type_::MONO_CAPTION.mono()).color(t.text));
+            .child(text(clip(s, result)).wrap().font(type_::MONO_CAPTION.mono()).color(t.text));
     }
     out
 }
 
 /// `text` up to the detail limit, saying how much was left out.
-pub fn clip(text: &str) -> String {
+pub fn clip(s: &App, text: &str) -> String {
     match text.char_indices().nth(DETAIL_LIMIT) {
         None => text.to_owned(),
         Some((end, _)) => {
             let left = text[end..].chars().count();
-            format!("{}\n… {left} more characters", &text[..end])
+            format!("{}\n{}", &text[..end], tn!(s, "tool.clipped", left as u64))
         }
     }
 }

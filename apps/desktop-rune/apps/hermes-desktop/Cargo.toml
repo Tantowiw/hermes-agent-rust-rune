@@ -12,6 +12,7 @@ rune = { workspace = true, default-features = true }
 hermes-ui.workspace = true
 hermes-native.workspace = true
 hermes-model.workspace = true
+hermes-text.workspace = true
 hermes-gateway.workspace = true
 tracing = "0.1.44"
 

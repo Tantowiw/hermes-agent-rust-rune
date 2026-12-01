@@ -59,7 +59,7 @@ fn sequence(t: &Transcript) -> Vec<(char, String)> {
         .filter_map(|r| match &r.entry {
             Entry::User(u) => Some(('U', u.text.clone())),
             Entry::Assistant(a) if matches!(a.state, AssistantState::Failed { .. }) => Some(('F', a.text.clone())),
-            Entry::Notice { kind, text } if kind == "failed_turn" => Some(('F', text.clone())),
+            Entry::Notice { kind, text } if kind == "failed_turn" => Some(('F', text.english())),
             Entry::Assistant(a) if !a.text.is_empty() => Some(('A', a.text.clone())),
             Entry::Tool(tool) => Some(('T', format!("{} {}", tool.name, tool.result.is_some()))),
             _ => None,

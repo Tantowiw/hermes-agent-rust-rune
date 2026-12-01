@@ -17,6 +17,31 @@
 //!   and the send / queue / steer / stop buttons.
 //! - [`model_menu`]: the model picker and the confirmation a guarded model asks for.
 
+/// The message `name` in the app's language, as `&'static str`: `t!(s, "sidebar.new_session")`.
+/// The name is checked when the program is built.
+macro_rules! t {
+    ($s:expr, $name:literal) => {
+        $s.i18n.text(hermes_text::key!($name))
+    };
+}
+
+/// The message `name` with its `{{placeholders}}` filled: `tf!(s, "connection.connecting", label = x)`.
+macro_rules! tf {
+    ($s:expr, $name:literal, $($arg:ident = $value:expr),+ $(,)?) => {
+        $s.i18n.format(hermes_text::key!($name), &[$((stringify!($arg), &$value as &dyn std::fmt::Display)),+])
+    };
+}
+
+/// The counted message `name` (`name.one`, `name.other`, ...) for `count`: `{{count}}` is filled in,
+/// and so is `{{n}}` with the count in the language's digits and grouping.
+macro_rules! tn {
+    ($s:expr, $name:literal, $count:expr $(, $arg:ident = $value:expr)* $(,)?) => {{
+        let count: u64 = $count;
+        let n = $s.i18n.integer(i64::try_from(count).unwrap_or(i64::MAX));
+        $s.i18n.plural_format(hermes_text::plural!($name), count, &[("n", &n as &dyn std::fmt::Display) $(, (stringify!($arg), &$value as &dyn std::fmt::Display))*])
+    }};
+}
+
 pub mod chat;
 pub mod composer;
 pub mod connection;
@@ -29,6 +54,7 @@ pub mod widgets;
 
 use hermes_model::edits::Edit;
 use hermes_model::{Command, Event, State, step};
+use hermes_text::{Text, Translator};
 use rune::tok;
 use rune::{Cx, El, TextEdit, col, row, text};
 use rune_kit::MarkdownStyle;
@@ -40,7 +66,7 @@ pub trait Port {
     fn send(&self, commands: Vec<Command>);
     fn drain(&self) -> Vec<Event>;
     /// Bring up the Electron app, where connections are added and sign-ins happen for now.
-    fn open_electron(&self) -> Result<(), String>;
+    fn open_electron(&self) -> Result<(), Text>;
     /// An id no other request of any run has had. An edit's request id names it to the gateway,
     /// which treats a repeated id as a retry of the earlier request (never a new one).
     fn new_id(&self) -> String;
@@ -71,7 +97,9 @@ pub struct App {
     pub dark: bool,
     pub picker_open: bool,
     /// Why the last "open the Electron app" failed.
-    pub electron_error: Option<String>,
+    pub electron_error: Option<Text>,
+    /// The language every view speaks (see `hermes_text`); its locale is this window's own.
+    pub i18n: Translator,
     /// Rows the user opened (a tool's details, a reply's reasoning): `(session id, row id)`.
     pub opened: BTreeSet<(String, u64)>,
     pub rename: Option<RenameDraft>,
@@ -109,6 +137,7 @@ impl Default for App {
             dark: false,
             picker_open: false,
             electron_error: None,
+            i18n: hermes_text::translator(),
             opened: BTreeSet::new(),
             rename: None,
             menu: Menu::Closed,
@@ -178,8 +207,28 @@ impl App {
     pub fn open_electron(&mut self) {
         self.electron_error = match &self.port {
             Some(port) => port.open_electron().err(),
-            None => Some("no platform to open it with".into()),
+            None => Some(hermes_text::msg!("app.no_platform").into()),
         };
+    }
+
+    /// Speak `locale` (an id of the catalog, such as `en`); an unknown one changes nothing.
+    pub fn set_locale(&mut self, locale: &str) -> bool {
+        self.i18n.find_locale(locale).is_some_and(|index| {
+            self.i18n.set_locale(index);
+            true
+        })
+    }
+
+    /// Speak the language that best matches `preferred` (BCP 47 tags, the most wanted first: the
+    /// saved choice, then the system's), `en` when none does.
+    pub fn prefer_languages<'a>(&mut self, preferred: impl IntoIterator<Item = &'a str>) {
+        let index = self.i18n.negotiate(preferred);
+        self.i18n.set_locale(index);
+    }
+
+    /// A `Text` as the app's language says it.
+    pub fn say(&self, text: &Text) -> String {
+        text.render(&self.i18n)
     }
 
     fn new_id(&self) -> String {
@@ -300,12 +349,12 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
     let sidebar = col()
         .key("sidebar")
         .role("navigation")
-        .label("Sidebar")
+        .label(t!(s, "app.sidebar"))
         .h_full()
         .padding(12.0)
         .gap(8.0)
         .fill(t.card)
-        .child(text("Hermes").font(tok::type_::TITLE).color(t.text))
+        .child(text(t!(s, "app.name")).font(tok::type_::TITLE).color(t.text))
         .child(connection::picker(s, cx))
         .child(sidebar::session_list(s, cx))
         .child(sidebar::settings(s));

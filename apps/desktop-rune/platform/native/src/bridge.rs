@@ -33,10 +33,11 @@ use crate::store::Stores;
 use hermes_gateway::{
     CallFailure, CallId, Gateway, GatewayConfig, GatewayEvent, Output, RestId, Status, SubmissionEvent,
 };
-use hermes_model::{Command, Connection, Event, Failure, RestFailure, RestFailureKind, RestTag, Tag};
+use hermes_model::{Command, Connection, Event, Failure, RestFailure, RestFailureKind, RestTag, Tag, Text};
 use hermes_platform::Input;
 use hermes_proto::{RpcError, Timeout};
 use hermes_store::registry;
+use hermes_text::msg;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -188,7 +189,7 @@ impl Conn {
             }
             GatewayEvent::Failed { id, failure, .. } => {
                 let tag = self.tags.remove(&id)?;
-                Event::Answered { tag, result: Err(Failure::new(call_failure(failure))) }
+                Event::Answered { tag, result: Err(call_failure(failure)) }
             }
             GatewayEvent::Rest { id, result } => {
                 let tag = self.rest.remove(&id)?;
@@ -222,22 +223,23 @@ async fn settings_for(config: &BridgeConfig, connection_id: Option<String>) -> R
 
 /// A file the user attached, read whole unless it is over `max_bytes` (its size is checked first,
 /// and the read itself is capped, so a file that grows meanwhile cannot fill memory).
-fn read_capped(path: &str, max_bytes: usize) -> Result<hermes_model::composer::FileData, String> {
+fn read_capped(path: &str, max_bytes: usize) -> Result<hermes_model::composer::FileData, Text> {
     use std::io::Read as _;
     let name =
         std::path::Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
-    let too_big = || format!("{name} is over {} MB.", max_bytes / (1024 * 1024));
+    let too_big = || Text::from(msg!("file.too_big", name = name, mb = max_bytes / (1024 * 1024)));
+    let unreadable = |e: std::io::Error| Text::from(msg!("file.unreadable", name = name, error = e));
     // Looked at before it is opened: Windows refuses to open a directory at all, Unix opens it.
-    let meta = std::fs::metadata(path).map_err(|e| format!("{name} could not be read: {e}"))?;
+    let meta = std::fs::metadata(path).map_err(unreadable)?;
     if !meta.is_file() {
-        return Err(format!("{name} is not a file."));
+        return Err(msg!("file.not_a_file", name = name).into());
     }
     if usize::try_from(meta.len()).map_or(true, |len| len > max_bytes) {
         return Err(too_big());
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("{name} could not be read: {e}"))?;
+    let file = std::fs::File::open(path).map_err(unreadable)?;
     let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{name} could not be read: {e}"))?;
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes).map_err(unreadable)?;
     if bytes.len() > max_bytes {
         return Err(too_big());
     }
@@ -245,14 +247,19 @@ fn read_capped(path: &str, max_bytes: usize) -> Result<hermes_model::composer::F
 }
 
 fn failure_of(e: RpcError) -> Failure {
-    Failure { code: Some(e.code), message: e.message, data: e.data }
+    Failure { code: Some(e.code), message: e.message, data: e.data, local: None }
 }
 
-fn call_failure(failure: CallFailure) -> String {
+/// What the app itself found about a call: said in the user's language, with its English beside
+/// it for the text that quotes it.
+fn call_failure(failure: CallFailure) -> Failure {
     match failure {
-        CallFailure::NotReady => "not connected".into(),
-        CallFailure::Disconnected => "the connection dropped before the answer".into(),
-        CallFailure::TimedOut { after_ms } => format!("no answer after {} s", after_ms / 1000),
+        CallFailure::NotReady => Failure::said(msg!("call.not_connected"), "not connected"),
+        CallFailure::Disconnected => Failure::said(msg!("call.dropped"), "the connection dropped before the answer"),
+        CallFailure::TimedOut { after_ms } => Failure::said(
+            msg!("call.timed_out", seconds = after_ms / 1000),
+            format!("no answer after {} s", after_ms / 1000),
+        ),
     }
 }
 
@@ -375,7 +382,7 @@ impl Worker {
                 let (queue, version) = (self.queue.clone(), self.config.version.clone());
                 tokio::spawn(async move {
                     let result = crate::update_check::check_github(&version).await;
-                    queue.push_all([Event::UpdateChecked { result }]);
+                    queue.push_all([Event::UpdateChecked { result: result.map_err(Text::raw) }]);
                 });
                 return;
             }
@@ -388,7 +395,7 @@ impl Worker {
                     } else {
                         Err("that is not a page of the update feed".to_owned())
                     };
-                    queue.push_all([Event::DownloadOpened { result }]);
+                    queue.push_all([Event::DownloadOpened { result: result.map_err(Text::raw) }]);
                 });
                 return;
             }
@@ -470,7 +477,7 @@ impl Worker {
         let config = self.config.clone();
         tokio::spawn(async move {
             let result = settings_for(&config, connection_id).await;
-            queue.push_all([Event::SettingsOpened { result }]);
+            queue.push_all([Event::SettingsOpened { result: result.map_err(Text::raw) }]);
         });
     }
 
@@ -640,13 +647,13 @@ pub fn connections_of(registry: &Value) -> (Vec<Connection>, Option<String>) {
 
 /// Why a saved connection cannot be dialed by this app (its secret is sealed in Electron's
 /// keychain, or missing).
-fn unusable(entry: &Value) -> Option<String> {
+fn unusable(entry: &Value) -> Option<Text> {
     let remote = matches!(entry["kind"].as_str(), Some("remote" | "cloud"));
     if !remote || entry["authMode"] == "oauth" {
         return None;
     }
     let (token, _) = hermes_store::connection::secrets(entry);
-    token.is_none().then(|| "its token is kept in the Electron app's keychain: enter it again there".to_owned())
+    token.is_none().then(|| msg!("connection.sealed_token").into())
 }
 
 #[cfg(test)]

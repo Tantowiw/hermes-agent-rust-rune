@@ -18,25 +18,22 @@ use std::borrow::Cow;
 const ROW_HEIGHT: f32 = 54.0;
 
 /// What a row shows as its title: the title, else what the conversation opened with.
-pub fn row_title(row: &CanonicalSessionListRow) -> String {
+pub fn row_title(s: &App, row: &CanonicalSessionListRow) -> String {
     let title = row.title.trim();
     if !title.is_empty() {
         return title.to_owned();
     }
     match row.preview.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
         Some(preview) => preview.chars().take(60).collect(),
-        None => "New session".to_owned(),
+        None => t!(s, "sidebar.new_session").to_owned(),
     }
 }
 
 /// The line under the title.
-pub fn row_detail(row: &CanonicalSessionListRow) -> String {
-    let count = match row.message_count {
-        1 => "1 message".to_owned(),
-        n => format!("{n} messages"),
-    };
+pub fn row_detail(s: &App, row: &CanonicalSessionListRow) -> String {
+    let count = tn!(s, "sidebar.messages", row.message_count.max(0).unsigned_abs());
     match row.model.as_deref().filter(|m| !m.is_empty()) {
-        Some(model) => format!("{count} · {model}"),
+        Some(model) => tf!(s, "sidebar.detail", messages = count, model = model),
         None => count,
     }
 }
@@ -44,19 +41,19 @@ pub fn row_detail(row: &CanonicalSessionListRow) -> String {
 pub fn session_list(s: &App, _: &mut Cx<App>) -> El {
     let list = &s.model.sessions;
     let t = tok::theme(s.dark);
-    let retry = || link("sessions-retry", "Try again", s.dark, |s| s.dispatch(Event::RefreshSessions));
+    let retry = || link("sessions-retry", t!(s, "sidebar.retry"), s.dark, |s| s.dispatch(Event::RefreshSessions));
     if !list.loaded {
         // A read that failed says why; before the connection is ready there is nothing to read.
         let mut out = col().key("sessions").gap(6.0);
         out = match &list.error {
             Some(why) => out
-                .child(muted("Could not read your sessions.", s.dark))
-                .child(muted(why.as_str(), s.dark))
+                .child(muted(t!(s, "sidebar.could_not_read"), s.dark))
+                .child(muted(s.say(why), s.dark))
                 .child(retry()),
             None if s.model.status == Some(hermes_gateway::Status::Ready) => {
-                out.child(muted("Loading sessions…", s.dark))
+                out.child(muted(t!(s, "sidebar.loading_sessions"), s.dark))
             }
-            None => out.child(muted("Your sessions appear once the connection is ready.", s.dark)),
+            None => out.child(muted(t!(s, "sidebar.after_ready"), s.dark)),
         };
         return out;
     }
@@ -65,12 +62,13 @@ pub fn session_list(s: &App, _: &mut Cx<App>) -> El {
             Some(why) => col()
                 .key("sessions")
                 .gap(6.0)
-                .child(muted("Could not read your sessions.", s.dark))
-                .child(muted(why.as_str(), s.dark))
+                .child(muted(t!(s, "sidebar.could_not_read"), s.dark))
+                .child(muted(s.say(why), s.dark))
                 .child(retry()),
-            None => {
-                col().key("sessions").gap(6.0).child(text("No sessions yet").font(type_::LABEL).color(t.text_secondary))
-            }
+            None => col()
+                .key("sessions")
+                .gap(6.0)
+                .child(text(t!(s, "sidebar.empty")).font(type_::LABEL).color(t.text_secondary)),
         };
     }
     // A footer row while there is more to read or a read failed.
@@ -96,7 +94,7 @@ fn session_row(s: &App, session: &CanonicalSessionListRow) -> El {
     let t = tok::theme(s.dark);
     let active = s.model.active_session.as_deref() == Some(session.session_id.as_str());
     let id = session.session_id.clone();
-    let title = row_title(session);
+    let title = row_title(s, session);
     let needs_you = s.model.needs_you(&session.session_id);
     let mut heading = row().gap(8.0).items_center();
     if session.running {
@@ -111,13 +109,18 @@ fn session_row(s: &App, session: &CanonicalSessionListRow) -> El {
         .key(format!("session-{}", session.session_id))
         .role("button")
         .label({
-            let waiting = if needs_you { ", needs your answer" } else { "" };
-            match (session.running, active) {
-                (true, true) => format!("{title}, running, open{waiting}"),
-                (true, false) => format!("{title}, running{waiting}"),
-                (false, true) => format!("{title}, open{waiting}"),
-                (false, false) => format!("{title}{waiting}"),
+            // The title, then what is true of it, each piece a message of its own.
+            let mut label = title.clone();
+            if session.running {
+                label.push_str(t!(s, "sidebar.state.running"));
             }
+            if active {
+                label.push_str(t!(s, "sidebar.state.open"));
+            }
+            if needs_you {
+                label.push_str(t!(s, "sidebar.state.waiting"));
+            }
+            label
         })
         .focusable(true)
         .press_on_return()
@@ -129,7 +132,7 @@ fn session_row(s: &App, session: &CanonicalSessionListRow) -> El {
         .hover_fill(t.hover)
         .on_press(move |s: &mut App| s.open_session(&id))
         .child(heading)
-        .child(text(row_detail(session)).truncate().font(type_::LABEL).color(t.text_secondary));
+        .child(text(row_detail(s, session)).truncate().font(type_::LABEL).color(t.text_secondary));
     if active {
         item = item.fill(t.control_off);
     }
@@ -141,20 +144,20 @@ fn footer_row(s: &App) -> El {
     let list = &s.model.sessions;
     let mut out = col().w_full().px(10.0).py(8.0).gap(6.0);
     if let Some(why) = &list.error {
-        let what = if list.error_is_more { "Could not read more" } else { "Could not refresh the list" };
-        out = out.child(muted(format!("{what}: {why}"), s.dark));
+        let what = if list.error_is_more { t!(s, "sidebar.more_failed") } else { t!(s, "sidebar.refresh_failed") };
+        out = out.child(muted(tf!(s, "sidebar.error_line", what = what, why = s.say(why)), s.dark));
     }
     if list.loading_more {
-        return out.child(muted("Loading…", s.dark));
+        return out.child(muted(t!(s, "sidebar.loading"), s.dark));
     }
     // "Load more" while there are pages (also while a refresh runs: the page is read right after);
     // after a failed refresh with nothing more to read, try the refresh again.
     if list.more {
-        out.child(
-            row().child(widgets::button("sessions-more", "Load more", s.dark, |s| s.dispatch(Event::LoadMoreSessions))),
-        )
+        out.child(row().child(widgets::button("sessions-more", t!(s, "sidebar.load_more"), s.dark, |s| {
+            s.dispatch(Event::LoadMoreSessions)
+        })))
     } else {
-        out.child(link("sessions-retry", "Try again", s.dark, |s| s.dispatch(Event::RefreshSessions)))
+        out.child(link("sessions-retry", t!(s, "sidebar.retry"), s.dark, |s| s.dispatch(Event::RefreshSessions)))
     }
 }
 
@@ -171,11 +174,11 @@ pub fn settings(s: &App) -> El {
                 row()
                     .key("settings-opening")
                     .role("status")
-                    .label("Opening Settings")
+                    .label(t!(s, "settings.opening_label"))
                     .gap(6.0)
                     .items_center()
                     .child(dot(tok::accent(3, s.dark)))
-                    .child(muted("Opening Settings in your browser…", s.dark)),
+                    .child(muted(t!(s, "settings.opening"), s.dark)),
             );
         }
         SettingsState::Failed(why) => {
@@ -183,12 +186,14 @@ pub fn settings(s: &App) -> El {
                 row()
                     .key("settings-error")
                     .role("alert")
-                    .label(why.clone())
+                    .label(s.say(why))
                     .gap(6.0)
                     .items_center()
                     .child(dot(tok::accent(2, s.dark)))
-                    .child(text(why.clone()).wrap().font(type_::LABEL).color(t.text).grow(1.0))
-                    .child(link("settings-dismiss", "Dismiss", s.dark, |s| s.dispatch(Event::DismissSettings))),
+                    .child(text(s.say(why)).wrap().font(type_::LABEL).color(t.text).grow(1.0))
+                    .child(link("settings-dismiss", t!(s, "settings.dismiss"), s.dark, |s| {
+                        s.dispatch(Event::DismissSettings)
+                    })),
             );
         }
         SettingsState::Idle => {}
@@ -201,10 +206,10 @@ pub fn settings(s: &App) -> El {
         row()
             .gap(8.0)
             .items_center()
-            .child(crate::composer::action("open-settings", "Settings", s.dark, ready && !busy, |s| {
+            .child(crate::composer::action("open-settings", t!(s, "settings.button"), s.dark, ready && !busy, |s| {
                 s.dispatch(Event::OpenSettings);
             }))
-            .child(link("check-update", "Check for updates", s.dark, move |s| {
+            .child(link("check-update", t!(s, "update.check"), s.dark, move |s| {
                 if !checking {
                     s.dispatch(Event::CheckUpdate);
                 }
@@ -223,44 +228,50 @@ fn update_status(s: &App) -> El {
         UpdateState::Checking => row()
             .key("update-checking")
             .role("status")
-            .label("Checking for updates")
+            .label(t!(s, "update.checking"))
             .gap(6.0)
             .items_center()
             .child(dot(tok::accent(3, s.dark)))
-            .child(muted("Checking for updates…", s.dark)),
+            .child(muted(t!(s, "update.checking_text"), s.dark)),
         UpdateState::UpToDate { current } => row()
             .key("update-current")
             .role("status")
-            .label(format!("Up to date, version {current}"))
+            .label(tf!(s, "update.current_label", version = current))
             .gap(6.0)
             .items_center()
             .child(dot(tok::accent(4, s.dark)))
-            .child(muted(format!("Up to date (version {current})."), s.dark).grow(1.0))
-            .child(link("update-dismiss", "Dismiss", s.dark, |s| s.dispatch(Event::DismissUpdate))),
+            .child(muted(tf!(s, "update.current_text", version = current), s.dark).grow(1.0))
+            .child(link("update-dismiss", t!(s, "settings.dismiss"), s.dark, |s| s.dispatch(Event::DismissUpdate))),
         UpdateState::Available(u) => col()
             .key("update-available")
             .role("group")
-            .label(format!("Version {} is available", u.latest))
+            .label(tf!(s, "update.available_label", latest = u.latest))
             .gap(4.0)
             .child(
                 row().gap(6.0).items_center().child(dot(tok::accent(3, s.dark))).child(
-                    text(format!("Version {} is available (you have {}).", u.latest, u.current))
+                    text(tf!(s, "update.available_text", latest = u.latest, current = u.current))
                         .wrap()
                         .font(type_::LABEL)
                         .color(t.text),
                 ),
             )
-            .child(row().child(crate::composer::action("update-download", "Open download page", s.dark, true, |s| {
-                s.dispatch(Event::OpenDownload);
-            }))),
+            .child(row().child(crate::composer::action(
+                "update-download",
+                t!(s, "update.open_page"),
+                s.dark,
+                true,
+                |s| {
+                    s.dispatch(Event::OpenDownload);
+                },
+            ))),
         UpdateState::Failed(why) => row()
             .key("update-error")
             .role("alert")
-            .label(why.clone())
+            .label(s.say(why))
             .gap(6.0)
             .items_center()
             .child(dot(tok::accent(2, s.dark)))
-            .child(text(why.clone()).wrap().font(type_::LABEL).color(t.text).grow(1.0))
-            .child(link("update-dismiss", "Dismiss", s.dark, |s| s.dispatch(Event::DismissUpdate))),
+            .child(text(s.say(why)).wrap().font(type_::LABEL).color(t.text).grow(1.0))
+            .child(link("update-dismiss", t!(s, "settings.dismiss"), s.dark, |s| s.dispatch(Event::DismissUpdate))),
     }
 }

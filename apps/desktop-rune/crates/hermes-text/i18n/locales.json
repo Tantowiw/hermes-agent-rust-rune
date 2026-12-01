@@ -1,0 +1,4 @@
+{
+  "layers": ["connection", "sidebar", "chat", "composer", "prompts", "transcript", "model", "status", "notes"],
+  "locales": [{ "id": "en", "tag": "en", "label": "English" }]
+}

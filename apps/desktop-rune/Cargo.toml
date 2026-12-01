@@ -24,6 +24,8 @@ publish = false
 # app binary turns on the features its platform needs (`default-features = true` on desktop).
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458", default-features = false }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458", default-features = false }
+# Message catalogs (plan Fase 2b, Prompt 2). Portable: ICU4X data and no runtime.
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "fe4f29d48ec69a0f8fce0a6c58a22a0336616458" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -36,6 +38,7 @@ hermes-wire = { path = "crates/hermes-wire" }
 hermes-proto = { path = "crates/hermes-proto" }
 hermes-store = { path = "crates/hermes-store" }
 hermes-ui = { path = "crates/hermes-ui" }
+hermes-text = { path = "crates/hermes-text" }
 
 # Cargo does not inherit [patch.crates-io] from a dependency: these must match Rune's root
 # Cargo.toml at the pinned rev (same URL, same rev as `rune` above).

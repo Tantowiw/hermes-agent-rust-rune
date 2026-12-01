@@ -20,7 +20,7 @@ fn empty_pane(s: &App, cx: &mut Cx<App>) -> El {
     let t = tok::theme(s.dark);
     let mut out = col().w_full().h_full().padding(24.0).gap(12.0).child(connection::status_panel(s, cx));
     if s.model.status == Some(Status::Ready) {
-        out = out.child(text("Pick a session on the left to read it.").color(t.text_secondary));
+        out = out.child(text(t!(s, "chat.pick_session")).color(t.text_secondary));
     }
     out
 }
@@ -49,7 +49,7 @@ fn header(s: &App, open: &OpenSession) -> El {
     let t = tok::theme(s.dark);
     let mut bar = row().key("session-header").w_full().px(16.0).py(10.0).gap(8.0).items_center();
     if s.compact() {
-        bar = bar.child(link("back-to-sessions", "‹ Sessions", s.dark, |s| s.show_sessions = true));
+        bar = bar.child(link("back-to-sessions", t!(s, "chat.back"), s.dark, |s| s.show_sessions = true));
     }
     if open.running {
         bar = bar.child(dot(tok::accent(4, s.dark)));
@@ -60,26 +60,26 @@ fn header(s: &App, open: &OpenSession) -> El {
             .child(
                 text_input(&draft.edit, TextStyle::new(14.0, 600.0))
                     .key("rename-field")
-                    .label("Session title")
-                    .placeholder("Session title", t.text_secondary)
+                    .label(t!(s, "chat.title_label"))
+                    .placeholder(t!(s, "chat.title_label"), t.text_secondary)
                     .single_line()
                     .grow(1.0)
                     .on_edit(|s: &mut App| &mut s.rename.get_or_insert_with(Default::default).edit)
                     .on_submit(|s: &mut App, _| s.commit_rename()),
             )
-            .child(button("rename-save", "Save", s.dark, App::commit_rename))
-            .child(button("rename-cancel", "Cancel", s.dark, |s| s.rename = None)),
+            .child(button("rename-save", t!(s, "chat.save"), s.dark, App::commit_rename))
+            .child(button("rename-cancel", t!(s, "chat.cancel"), s.dark, |s| s.rename = None)),
         None => {
             // A session not read yet has no title to show: say so rather than "New session".
             let title = match open.title() {
                 Some(title) => title.to_owned(),
-                None if open.revision.is_none() && open.read_error.is_none() => "Loading…".to_owned(),
-                None => "New session".to_owned(),
+                None if open.revision.is_none() && open.read_error.is_none() => t!(s, "chat.loading").to_owned(),
+                None => t!(s, "chat.new_session").to_owned(),
             };
             bar.child(
                 el().key("session-title")
                     .role("button")
-                    .label(format!("{title}, rename"))
+                    .label(tf!(s, "chat.title_rename", title = title))
                     .focusable(true)
                     .press_on_return()
                     .px(8.0)
@@ -94,11 +94,11 @@ fn header(s: &App, open: &OpenSession) -> El {
             )
         }
     };
-    let model = s.current_model().map_or_else(|| "Model".to_owned(), |(m, _)| m);
+    let model = s.current_model().map_or_else(|| t!(s, "chat.model").to_owned(), |(m, _)| m);
     bar.child(
         el().key("model-pill")
             .role("button")
-            .label(format!("Model: {model}"))
+            .label(tf!(s, "chat.model_label", model = model))
             .focusable(true)
             .press_on_return()
             .px(10.0)
@@ -110,9 +110,9 @@ fn header(s: &App, open: &OpenSession) -> El {
             .fill(t.control_off)
             .hover_fill(t.hover)
             .on_press(App::toggle_model_menu)
-            .child(text(format!("{model} ▾")).truncate().font(type_::LABEL).color(t.text)),
+            .child(text(tf!(s, "chat.model_pill", model = model)).truncate().font(type_::LABEL).color(t.text)),
     )
-    .child(link("archive", "Archive", s.dark, App::archive_active))
+    .child(link("archive", t!(s, "chat.archive"), s.dark, App::archive_active))
     .align_y(Align::Center)
 }
 
@@ -124,7 +124,7 @@ fn connection_banner(s: &App) -> Option<El> {
     let status = connection::status_text(s);
     let mut text = status.title;
     if let Some(detail) = status.detail {
-        text = format!("{text} {detail}");
+        text = tf!(s, "chat.banner_join", title = text, detail = detail);
     }
     Some(banner("connection-banner", &text, s.dark, tok::accent(3, s.dark), None))
 }
@@ -132,20 +132,14 @@ fn connection_banner(s: &App) -> Option<El> {
 fn banners(s: &App, open: &OpenSession) -> Vec<El> {
     let mut out = Vec::new();
     if open.stale {
-        out.push(banner(
-            "stale-banner",
-            "Some updates were missed while the connection was down. Reading the session again…",
-            s.dark,
-            tok::accent(3, s.dark),
-            None,
-        ));
+        out.push(banner("stale-banner", t!(s, "chat.stale"), s.dark, tok::accent(3, s.dark), None));
     }
     if let Some(why) = &open.read_error {
         let id = open.session_id.clone();
-        let retry = button("read-retry", "Try again", s.dark, move |s| s.open_session(&id));
+        let retry = button("read-retry", t!(s, "chat.retry"), s.dark, move |s| s.open_session(&id));
         out.push(banner(
             "read-error",
-            &format!("Could not read this session: {why}"),
+            &tf!(s, "chat.read_failed", why = s.say(why)),
             s.dark,
             tok::accent(2, s.dark),
             Some(retry),
@@ -160,25 +154,25 @@ fn banners(s: &App, open: &OpenSession) -> Vec<El> {
         match &pending.state {
             EditState::Working => {
                 let what = match &pending.edit {
-                    Edit::Rename { .. } => "Saving the new title…",
-                    Edit::Archive { .. } => "Archiving…",
-                    Edit::Model { model, .. } => &format!("Switching to {model}…"),
+                    Edit::Rename { .. } => t!(s, "chat.saving_title").to_owned(),
+                    Edit::Archive { .. } => t!(s, "chat.archiving").to_owned(),
+                    Edit::Model { model, .. } => tf!(s, "chat.switching", model = model),
                 };
-                out.push(banner("edit-working", what, s.dark, tok::accent(3, s.dark), None));
+                out.push(banner("edit-working", &what, s.dark, tok::accent(3, s.dark), None));
             }
             EditState::Failed(why) => out.push(banner(
                 "edit-failed",
-                why,
+                &s.say(why),
                 s.dark,
                 tok::accent(2, s.dark),
-                Some(link("edit-dismiss", "Dismiss", s.dark, dismiss)),
+                Some(link("edit-dismiss", t!(s, "chat.dismiss"), s.dark, dismiss)),
             )),
             EditState::Deferred(note) => out.push(banner(
                 "edit-deferred",
-                note,
+                &s.say(note),
                 s.dark,
                 tok::accent(4, s.dark),
-                Some(link("edit-dismiss", "Dismiss", s.dark, dismiss)),
+                Some(link("edit-dismiss", t!(s, "chat.dismiss"), s.dark, dismiss)),
             )),
         }
     }
@@ -212,7 +206,7 @@ fn todos(s: &App, open: &OpenSession) -> Option<El> {
     let items = open.todos.as_array().filter(|a| !a.is_empty())?;
     let t = tok::theme(s.dark);
     let mut panel = col().key("todos").w_full().px(16.0).py(8.0).gap(4.0).fill(t.card);
-    panel = panel.child(text("Plan").font(type_::SECTION).color(t.text_secondary));
+    panel = panel.child(text(t!(s, "chat.plan")).font(type_::SECTION).color(t.text_secondary));
     for (i, item) in items.iter().enumerate() {
         let content = item.get("content").and_then(|v| v.as_str()).unwrap_or_default();
         let (mark, color) = match item.get("status").and_then(|v| v.as_str()) {

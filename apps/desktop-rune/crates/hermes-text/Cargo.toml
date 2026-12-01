@@ -1,0 +1,22 @@
+[package]
+name = "hermes-text"
+description = "Every sentence the Hermes client shows, as catalogs (en first): message keys checked at compile time, plurals and numbers by CLDR, and the typed messages the model hands the views."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# A test-only locale made from `en` (accents, 40% longer, marked) for layout tests.
+pseudo = []
+
+[dependencies]
+rune-i18n.workspace = true
+
+[build-dependencies]
+rune-i18n = { workspace = true, features = ["codegen"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -249,12 +249,12 @@ fn an_attached_file_is_read_whole_unless_it_is_too_big_missing_or_not_a_file() {
     // Exactly the cap is fine; one byte over is refused (by name, in words).
     assert!(read_capped(small.to_str().expect("path"), 4).is_ok());
     let why = read_capped(small.to_str().expect("path"), 3).expect_err("over the cap");
-    assert!(why.contains("catatan.txt is over"), "{why}");
+    assert!(why.english().contains("catatan.txt is over"), "{why:?}");
 
     let missing = read_capped(dir.join("nope.txt").to_str().expect("path"), 1024).expect_err("missing");
-    assert!(missing.contains("nope.txt could not be read"), "{missing}");
+    assert!(missing.english().contains("nope.txt could not be read"), "{missing:?}");
     let not_a_file = read_capped(dir.to_str().expect("path"), 1024).expect_err("a directory");
-    assert!(not_a_file.contains("is not a file"), "{not_a_file}");
+    assert!(not_a_file.english().contains("is not a file"), "{not_a_file:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

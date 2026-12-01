@@ -346,11 +346,11 @@ pub fn view(s: &App, open: &OpenSession) -> Option<El> {
             row()
                 .key("prompt-sent")
                 .role("status")
-                .label("Answer sent, waiting for Hermes")
+                .label(t!(s, "prompt.sent_label"))
                 .gap(8.0)
                 .items_center()
                 .child(dot(tok::accent(4, s.dark)))
-                .child(muted("Answer sent. Waiting for Hermes…", s.dark)),
+                .child(muted(t!(s, "prompt.sent"), s.dark)),
         ),
         None => None,
     }
@@ -365,7 +365,7 @@ fn card(s: &App, key: &str, label: &str, title: &str, more: usize) -> El {
         .child(dot(tok::accent(3, s.dark)))
         .child(text(title.to_owned()).font(type_::TITLE).color(t.text).grow(1.0));
     if more > 0 {
-        head = head.child(muted(format!("+{more} more waiting"), s.dark));
+        head = head.child(muted(tf!(s, "prompt.more_waiting", more = more), s.dark));
     }
     col()
         .key(key.to_owned())
@@ -385,7 +385,7 @@ fn command_block(s: &App, command: &str) -> El {
     col()
         .key("prompt-command")
         .role("group")
-        .label("Command")
+        .label(t!(s, "prompt.command"))
         .w_full()
         .max_h(COMMAND_MAX_HEIGHT)
         .scroll(ScrollSpec { stick_bottom: false })
@@ -398,14 +398,18 @@ fn command_block(s: &App, command: &str) -> El {
 
 fn timeout_note(s: &App, seconds: Option<u64>) -> Option<El> {
     let seconds = seconds?;
-    let wait = if seconds >= 120 { format!("{} min", seconds.div_ceil(60)) } else { format!("{seconds} s") };
-    Some(muted(format!("Hermes stops waiting for an answer after {wait}."), s.dark))
+    let wait = if seconds >= 120 {
+        tf!(s, "prompt.minutes", n = seconds.div_ceil(60))
+    } else {
+        tf!(s, "prompt.seconds", n = seconds)
+    };
+    Some(muted(tf!(s, "prompt.timeout", wait = wait), s.dark))
 }
 
 fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: usize) -> El {
     let t = tok::theme(s.dark);
     let live = s.card_settled();
-    let mut out = card(s, "approval", "Approval needed", "Approval needed", more);
+    let mut out = card(s, "approval", t!(s, "prompt.approval"), t!(s, "prompt.approval"), more);
     if !a.command.is_empty() {
         out = out.child(command_block(s, &a.command));
     }
@@ -417,31 +421,33 @@ fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: us
     if s.prompt_ui.confirm_always.as_deref() == Some(prompt.as_str()) {
         let (yes_session, yes_prompt) = (session.clone(), prompt.clone());
         return out
-            .child(text("Always allow this command?").font(type_::TITLE).color(t.text))
-            .child(muted("Hermes will run it without asking again.", s.dark))
+            .child(text(t!(s, "prompt.always_title")).font(type_::TITLE).color(t.text))
+            .child(muted(t!(s, "prompt.always_detail"), s.dark))
             .child(
                 row()
                     .gap(8.0)
-                    .child(action("approval-always-confirm", "Always allow", s.dark, live, move |s| {
+                    .child(action("approval-always-confirm", t!(s, "prompt.always_confirm"), s.dark, live, move |s| {
                         s.answer_approval(&yes_session, &yes_prompt, Choice::Always);
                     }))
-                    .child(action("approval-always-cancel", "Cancel", s.dark, live, |s| s.cancel_always())),
+                    .child(action("approval-always-cancel", t!(s, "prompt.cancel"), s.dark, live, |s| {
+                        s.cancel_always()
+                    })),
             );
     }
     let mut buttons = row().gap(8.0).flex_wrap();
     for choice in &a.choices {
         let (session, prompt) = (session.clone(), prompt.clone());
         buttons = buttons.child(match choice {
-            Choice::Once => action("approval-once", "Run", s.dark, live, move |s| {
+            Choice::Once => action("approval-once", t!(s, "prompt.run"), s.dark, live, move |s| {
                 s.answer_approval(&session, &prompt, Choice::Once);
             }),
-            Choice::Session => action("approval-session", "Allow this session", s.dark, live, move |s| {
+            Choice::Session => action("approval-session", t!(s, "prompt.allow_session"), s.dark, live, move |s| {
                 s.answer_approval(&session, &prompt, Choice::Session);
             }),
             Choice::Always => {
-                action("approval-always", "Always allow…", s.dark, live, move |s| s.ask_always(&prompt))
+                action("approval-always", t!(s, "prompt.always"), s.dark, live, move |s| s.ask_always(&prompt))
             }
-            Choice::Deny => action("approval-deny", "Reject", s.dark, live, move |s| {
+            Choice::Deny => action("approval-deny", t!(s, "prompt.reject"), s.dark, live, move |s| {
                 s.answer_approval(&session, &prompt, Choice::Deny);
             }),
         });
@@ -452,14 +458,14 @@ fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: us
 fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usize) -> El {
     let t = tok::theme(s.dark);
     let live = s.card_settled();
-    let mut out = card(s, "clarify", "Hermes has a question", "Hermes has a question", more);
+    let mut out = card(s, "clarify", t!(s, "prompt.question"), t!(s, "prompt.question"), more);
     out = out.child(text(c.question.clone()).wrap().color(t.text));
     let prompt = p.prompt_id.clone();
     let picked = s.prompt_ui.picks.get(&prompt).cloned().unwrap_or_default();
     if c.multi_select {
-        out = out.child(muted("Choose any that apply.", s.dark));
+        out = out.child(muted(t!(s, "prompt.multi"), s.dark));
     }
-    let mut list = col().key("clarify-choices").role("group").label("Choices").w_full().gap(4.0);
+    let mut list = col().key("clarify-choices").role("group").label(t!(s, "prompt.choices")).w_full().gap(4.0);
     for (i, choice) in c.choices.iter().enumerate() {
         let on = picked.contains(choice);
         let (prompt, name, multi) = (prompt.clone(), choice.clone(), c.multi_select);
@@ -487,7 +493,7 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
             line = line.fill(t.control_off);
         }
         if recommended(choice) {
-            line = line.child(muted("Recommended", s.dark));
+            line = line.child(muted(t!(s, "prompt.recommended"), s.dark));
         }
         list = list.child(line);
     }
@@ -496,7 +502,7 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
     }
     let empty = TextEdit::default();
     let other = s.prompt_ui.other.get(&prompt).unwrap_or(&empty);
-    let placeholder = if c.choices.is_empty() { "Type your answer…" } else { "Other (type your answer)" };
+    let placeholder = if c.choices.is_empty() { t!(s, "prompt.type_answer") } else { t!(s, "prompt.other_answer") };
     let lens_prompt = prompt.clone();
     let submit_prompt = prompt.clone();
     let submit_session = open.session_id.clone();
@@ -521,10 +527,10 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
     out = out.child(
         row()
             .gap(8.0)
-            .child(action("clarify-send", "Send answer", s.dark, can_send, move |s| {
+            .child(action("clarify-send", t!(s, "prompt.send_answer"), s.dark, can_send, move |s| {
                 s.answer_clarify(&send_session, &send_prompt, false);
             }))
-            .child(action("clarify-skip", "Skip", s.dark, live, move |s| {
+            .child(action("clarify-skip", t!(s, "prompt.skip"), s.dark, live, move |s| {
                 s.answer_clarify(&skip_session, &skip_prompt, true)
             })),
     );
@@ -552,15 +558,18 @@ fn choice_mark(s: &App, multi: bool, on: bool) -> El {
 fn secret_card(s: &App, r: &Request, kind: &RequestKind, more: usize) -> El {
     let t = tok::theme(s.dark);
     let (title, detail) = match kind {
-        RequestKind::Sudo { .. } => ("Hermes needs your sudo password".to_owned(), None),
+        RequestKind::Sudo { .. } => (t!(s, "prompt.sudo_title").to_owned(), None),
         RequestKind::Secret { env_var, prompt } => (env_var.clone(), Some(prompt.clone())),
-        RequestKind::InstallSudo => (
-            "Hermes needs your sudo password".to_owned(),
-            Some("To install the Bot Screen packages. It is sent only to that host.".to_owned()),
-        ),
+        RequestKind::InstallSudo => {
+            (t!(s, "prompt.sudo_title").to_owned(), Some(t!(s, "prompt.install_sudo").to_owned()))
+        }
     };
     let live = s.card_settled();
-    let label = if matches!(kind, RequestKind::Secret { .. }) { "Secret value" } else { "Sudo password" };
+    let label = if matches!(kind, RequestKind::Secret { .. }) {
+        t!(s, "prompt.secret_label")
+    } else {
+        t!(s, "prompt.sudo_label")
+    };
     let mut out = card(s, "secret", label, &title, more);
     if let RequestKind::Sudo { command } = kind {
         if command.is_empty() {
@@ -568,17 +577,11 @@ fn secret_card(s: &App, r: &Request, kind: &RequestKind, more: usize) -> El {
                 row()
                     .key("sudo-no-command")
                     .role("alert")
-                    .label("Hermes did not say which command")
+                    .label(t!(s, "prompt.no_command_label"))
                     .gap(8.0)
                     .items_center()
                     .child(dot(tok::accent(2, s.dark)))
-                    .child(
-                        text("This agent did not provide the command. Cancel if you cannot verify it in the conversation.")
-                            .wrap()
-                            .font(type_::LABEL)
-                            .color(t.text)
-                            .grow(1.0),
-                    ),
+                    .child(text(t!(s, "prompt.no_command")).wrap().font(type_::LABEL).color(t.text).grow(1.0)),
             );
         } else {
             out = out.child(command_block(s, command));
@@ -617,9 +620,11 @@ fn secret_card(s: &App, r: &Request, kind: &RequestKind, more: usize) -> El {
     out.child(
         row()
             .gap(8.0)
-            .child(action("secret-send", "Send", s.dark, live && !edit.text.is_empty(), move |s| {
+            .child(action("secret-send", t!(s, "prompt.send"), s.dark, live && !edit.text.is_empty(), move |s| {
                 s.submit_secret(&send, false);
             }))
-            .child(action("secret-cancel", "Cancel", s.dark, live, move |s| s.submit_secret(&cancel, true))),
+            .child(action("secret-cancel", t!(s, "prompt.cancel"), s.dark, live, move |s| {
+                s.submit_secret(&cancel, true)
+            })),
     )
 }

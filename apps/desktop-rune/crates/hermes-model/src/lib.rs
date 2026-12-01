@@ -41,6 +41,7 @@ pub mod update;
 use composer::{AttachItem, BusyLoad, CompletionKind, Composer, Control, FileData, SendHow};
 use edits::{Edit, ModelCatalog, ModelConfirm, PendingEdit, Retained};
 use hermes_gateway::{GatewayEvent, RestRequest, Status, SubmissionEvent};
+pub use hermes_text::{Msg, Text};
 use hermes_wire::EventFrame;
 pub use rest::{RestFailure, RestFailureKind, RestOutcome, RestSlot, RestState, RestTag};
 use serde_json::{Map, Value, json};
@@ -59,7 +60,7 @@ pub struct Connection {
     pub kind: String,
     pub label: String,
     /// Why it cannot be dialed now (a sealed `safeStorage` secret: sign in again in Electron).
-    pub unusable: Option<String>,
+    pub unusable: Option<Text>,
 }
 
 /// A prompt a running turn waits on (`approval.request`, `clarify.request`).
@@ -92,11 +93,25 @@ pub struct Failure {
     pub code: Option<i64>,
     pub message: String,
     pub data: Option<Value>,
+    /// A sentence of ours that says it (the app, not the gateway, found it failed): what a view
+    /// shows instead of `message`, in its language.
+    pub local: Option<Box<Msg>>,
 }
 
 impl Failure {
     pub fn new(message: impl Into<String>) -> Failure {
-        Failure { code: None, message: message.into(), data: None }
+        Failure { code: None, message: message.into(), data: None, local: None }
+    }
+
+    /// A failure the app itself found, said as `msg` (`english` is for logs and for text that
+    /// quotes the failure).
+    pub fn said(msg: Msg, english: impl Into<String>) -> Failure {
+        Failure { code: None, message: english.into(), data: None, local: Some(Box::new(msg)) }
+    }
+
+    /// What a view shows for it.
+    pub fn text(&self) -> Text {
+        self.local.as_deref().cloned().map_or_else(|| Text::raw(self.message.clone()), Text::Msg)
     }
 }
 
@@ -118,7 +133,7 @@ pub struct OpenSession {
     /// Events were lost: the transcript is re-read.
     pub stale: bool,
     /// Why the last read failed (cleared by the next good one).
-    pub read_error: Option<String>,
+    pub read_error: Option<Text>,
     /// Moves on every change to this session: the view redraws what moved.
     pub version: u64,
     /// The edit (rename, archive, model) the view shows the state of.
@@ -126,7 +141,7 @@ pub struct OpenSession {
     /// A guarded model waiting for the user's confirmation.
     pub model_confirm: Option<ModelConfirm>,
     /// Why the last stop, cancel or steer failed (cleared by the next one that starts).
-    pub control_error: Option<String>,
+    pub control_error: Option<Text>,
     /// Edits sent and not settled, for an exact retry.
     retained: Vec<Retained>,
     /// The generation of the latest read; older answers are stale.
@@ -438,7 +453,7 @@ pub enum Event {
     FileRead {
         session_id: String,
         id: String,
-        result: Result<FileData, String>,
+        result: Result<FileData, Text>,
     },
     RemoveAttachment {
         session_id: String,
@@ -448,13 +463,13 @@ pub enum Event {
     CheckUpdate,
     /// What the feed said.
     UpdateChecked {
-        result: Result<Update, String>,
+        result: Result<Update, Text>,
     },
     /// The user opens the download page of the update on offer.
     OpenDownload,
     /// Whether the download page opened.
     DownloadOpened {
-        result: Result<(), String>,
+        result: Result<(), Text>,
     },
     /// The view showed the outcome: it stops showing it.
     DismissUpdate,
@@ -462,7 +477,7 @@ pub enum Event {
     OpenSettings,
     /// What opening it came to.
     SettingsOpened {
-        result: Result<(), String>,
+        result: Result<(), Text>,
     },
     /// The view saw why it failed: it stops showing it.
     DismissSettings,
@@ -550,7 +565,7 @@ pub enum SettingsState {
     /// Asked; the browser has not been opened yet (a first run builds the Webapp).
     Opening,
     /// It did not open, and why.
-    Failed(String),
+    Failed(Text),
 }
 
 /// The whole app state.
@@ -755,22 +770,17 @@ impl fmt::Debug for Event {
                 .debug_struct("FileRead")
                 .field("session_id", session_id)
                 .field("id", id)
-                .field("result", &result.as_ref().map(|d| d.bytes.len()).map_err(|e| Len(e)))
+                .field("result", &result.as_ref().map(|d| d.bytes.len()))
                 .finish(),
             Event::CheckUpdate => f.write_str("CheckUpdate"),
-            Event::UpdateChecked { result } => f
-                .debug_struct("UpdateChecked")
-                .field("result", &result.as_ref().map(|u| &u.latest).map_err(|e| Len(e)))
-                .finish(),
-            Event::OpenDownload => f.write_str("OpenDownload"),
-            Event::DownloadOpened { result } => {
-                f.debug_struct("DownloadOpened").field("result", &result.as_ref().map_err(|e| Len(e))).finish()
+            Event::UpdateChecked { result } => {
+                f.debug_struct("UpdateChecked").field("result", &result.as_ref().map(|u| &u.latest)).finish()
             }
+            Event::OpenDownload => f.write_str("OpenDownload"),
+            Event::DownloadOpened { result } => f.debug_struct("DownloadOpened").field("result", result).finish(),
             Event::DismissUpdate => f.write_str("DismissUpdate"),
             Event::OpenSettings => f.write_str("OpenSettings"),
-            Event::SettingsOpened { result } => {
-                f.debug_struct("SettingsOpened").field("result", &result.as_ref().map_err(|e| Len(e))).finish()
-            }
+            Event::SettingsOpened { result } => f.debug_struct("SettingsOpened").field("result", result).finish(),
             Event::DismissSettings => f.write_str("DismissSettings"),
             Event::RemoveAttachment { session_id, id } => {
                 f.debug_struct("RemoveAttachment").field("session_id", session_id).field("id", id).finish()
@@ -1335,7 +1345,7 @@ fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &m
                     composer::load_busy_mode(state, &session_id, out);
                     out.push(Command::Watch { session_id, cursor });
                 }
-                Err(e) => open.read_error = Some(e.message),
+                Err(e) => open.read_error = Some(e.text()),
             }
         }
         Tag::BusyMode { session_id, .. } => composer::busy_mode_answered(state, &session_id, result),

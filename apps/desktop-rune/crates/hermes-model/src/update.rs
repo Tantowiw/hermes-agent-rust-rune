@@ -25,5 +25,5 @@ pub enum UpdateState {
     },
     Available(Update),
     /// The check, or opening the page, did not work, and why.
-    Failed(String),
+    Failed(hermes_text::Text),
 }

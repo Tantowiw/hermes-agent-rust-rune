@@ -30,6 +30,7 @@
 
 use crate::{Command, Failure, State, Tag, Words};
 use base64::Engine as _;
+use hermes_text::{Text, msg};
 use serde_json::{Value, json};
 
 /// What a prompt sent while a turn runs does (`display.busy_input_mode`).
@@ -88,7 +89,7 @@ pub enum AttachState {
     /// Being staged on the gateway.
     Staging,
     Ready,
-    Failed(String),
+    Failed(Text),
 }
 
 /// One attachment of the composer.
@@ -412,7 +413,7 @@ pub(crate) fn steer_answered(
         let sent = Outgoing { text: text.clone(), params: queued_params(), has_attachments: false };
         out.extend(enqueue(state, session_id, input_id.clone(), sent, false));
     };
-    let note = |state: &mut State, line: String| {
+    let note = |state: &mut State, line: Text| {
         if let Some(open) = state.open.get_mut(session_id) {
             open.transcript.notice("steer", line);
             open.version += 1;
@@ -421,13 +422,16 @@ pub(crate) fn steer_answered(
     match result {
         Ok(v) => match v.get("status").and_then(Value::as_str) {
             Some("queued") | Some("redirected") => {
-                let verb = if mode == BusyMode::Steer { "Steering" } else { "Redirected" };
-                note(state, format!("{verb}: {text}"));
+                let line = match mode {
+                    BusyMode::Steer => msg!("note.steering", text = text),
+                    _ => msg!("note.redirected", text = text),
+                };
+                note(state, line.into());
             }
             // No agent was live: nothing took it, so it is a new prompt.
             Some("rejected") if v.get("delivered").and_then(Value::as_bool) == Some(false) => queue_instead(state, out),
             // May follow delivery: never resent.
-            _ => note(state, format!("The turn did not take this: {text}")),
+            _ => note(state, msg!("note.not_taken", text = text).into()),
         },
         Err(e) => {
             let undelivered = e
@@ -446,7 +450,7 @@ pub(crate) fn steer_answered(
                 let _ = enqueue(state, session_id, input_id.clone(), sent, false);
                 crate::not_sent(state, &input_id, e.message.clone());
                 if let Some(open) = state.open.get_mut(session_id) {
-                    open.control_error = Some(e.message);
+                    open.control_error = Some(e.text());
                     open.version += 1;
                 }
             }
@@ -505,7 +509,7 @@ pub(crate) fn control_answered(state: &mut State, session_id: &str, what: Contro
                 crate::prune_inputs(state, session_id);
             }
         }
-        Err(e) => open.control_error = Some(e.message),
+        Err(e) => open.control_error = Some(e.text()),
     }
 }
 
@@ -710,11 +714,10 @@ fn stage_image(state: &mut State, session_id: &str, id: String, name: String, by
         push(state, session_id, id.clone(), name.clone(), AttachKind::Image, AttachState::Staging);
     }
     if bytes.len() > IMAGE_MAX_BYTES {
-        return set_state(state, session_id, &id, AttachState::Failed("This image is over 25 MB.".into()));
+        return set_state(state, session_id, &id, AttachState::Failed(msg!("attach.image_too_big").into()));
     }
     if image_mime(&bytes).is_none() {
-        let why = "Only PNG, JPEG, GIF and WebP images can be attached.";
-        return set_state(state, session_id, &id, AttachState::Failed(why.into()));
+        return set_state(state, session_id, &id, AttachState::Failed(msg!("attach.image_kind").into()));
     }
     set_state(state, session_id, &id, AttachState::Staging);
     let content = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -727,7 +730,7 @@ pub(crate) fn file_read(
     state: &mut State,
     session_id: &str,
     id: String,
-    result: Result<FileData, String>,
+    result: Result<FileData, Text>,
     out: &mut Vec<Command>,
 ) {
     let Some(kind) = state
@@ -777,14 +780,10 @@ pub(crate) fn attach_answered(state: &mut State, session_id: &str, id: &str, res
                         AttachKind::File => a.ref_text.is_some(),
                     },
                 );
-            let st = if usable {
-                AttachState::Ready
-            } else {
-                AttachState::Failed("The gateway did not say how to refer to it.".into())
-            };
+            let st = if usable { AttachState::Ready } else { AttachState::Failed(msg!("attach.no_reference").into()) };
             set_state(state, session_id, id, st);
         }
-        Err(e) => set_state(state, session_id, id, AttachState::Failed(e.message)),
+        Err(e) => set_state(state, session_id, id, AttachState::Failed(e.text())),
     }
 }
 

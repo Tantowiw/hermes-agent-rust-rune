@@ -112,9 +112,9 @@ fn seen(state: &State) -> Vec<(String, String)> {
         .iter()
         .map(|r| match &r.entry {
             Entry::User(u) => ("user".into(), u.text.clone()),
-            Entry::Assistant(a) => (format!("{:?}", a.state), a.text.clone()),
+            Entry::Assistant(a) => (state_name(&a.state), a.text.clone()),
             Entry::Tool(tool) => ("tool".into(), tool.name.clone()),
-            Entry::Notice { kind, text } => (kind.clone(), text.clone()),
+            Entry::Notice { kind, text } => (kind.clone(), text.english()),
         })
         .collect();
     out.extend(t.queued.iter().map(|u| ("queued".to_owned(), u.text.clone())));
@@ -252,7 +252,7 @@ fn a_refresh_that_fails_keeps_the_rows_and_says_why_and_a_late_page_of_an_old_re
     let (first, _) = list_call(&out, ListPage::First);
     step(&mut state, Event::Answered { tag: live, result: Err(Failure::new("busy")) });
     step(&mut state, Event::Answered { tag: first, result: Ok(json!({"sessions": [listed("a", "A", 1.0)]})) });
-    assert_eq!(state.sessions.error.as_deref(), Some("busy"));
+    assert_eq!(state.sessions.error.as_ref().map(hermes_text::Text::english).as_deref(), Some("busy"));
     assert_eq!(state.sessions.rows.len(), 1, "a failed half is not an empty list");
     assert!(!state.sessions.loading);
 
@@ -282,7 +282,10 @@ fn opening_a_session_reads_it_then_watches_it_and_a_failed_read_says_why() {
     ready(&mut state);
     let tag = call_tag(&step(&mut state, Event::OpenSession { session_id: "s1".into() }), "session.resume");
     step(&mut state, Event::Answered { tag, result: Err(Failure::new("busy")) });
-    assert_eq!(state.session("s1").expect("open").read_error.as_deref(), Some("busy"));
+    assert_eq!(
+        state.session("s1").expect("open").read_error.as_ref().map(hermes_text::Text::english).as_deref(),
+        Some("busy")
+    );
 
     let mut state = State::default();
     ready(&mut state);
@@ -721,6 +724,7 @@ fn mutate_call(commands: &[Command]) -> (Tag, Value) {
 
 fn refusal(reason: &str, revision: i64, generation: i64) -> Failure {
     Failure {
+        local: None,
         code: Some(4001),
         message: reason.into(),
         data: Some(json!({"reason": reason, "revision": revision, "execution_generation": generation})),
@@ -812,7 +816,7 @@ fn a_refused_rename_adopts_the_fences_the_owner_names_and_is_not_applied_again_b
     let open = state.session("s1").expect("open");
     assert_eq!((open.revision, open.execution_generation), (Some(7), Some(9)));
     let Some(EditState::Failed(why)) = edit_state(&state) else { panic!("{:?}", open.edit) };
-    assert!(why.contains("changed somewhere else"), "{why}");
+    assert!(why.english().contains("changed somewhere else"), "{why:?}");
     // The next attempt is a new request at the revision the owner named.
     let (_, next) = mutate_call(&rename(&mut state, "Judul", "req-2"));
     assert_eq!((next["request_id"].as_str(), next["expected_revision"].as_i64()), (Some("req-2"), Some(7)));
@@ -843,7 +847,7 @@ fn an_edit_needs_a_session_that_has_been_read() {
     step(&mut state, Event::OpenSession { session_id: "s1".into() });
     let out = rename(&mut state, "Judul", "req-1");
     assert!(out.is_empty(), "no revision to fence yet: {out:?}");
-    assert!(matches!(edit_state(&state), Some(EditState::Failed(why)) if why.contains("still loading")));
+    assert!(matches!(edit_state(&state), Some(EditState::Failed(why)) if why.english().contains("still loading")));
     // The model also needs the execution generation.
     let mut state = open_for_edits();
     state.open.get_mut("s1").expect("open").execution_generation = None;
@@ -931,7 +935,9 @@ fn a_guarded_model_asks_first_and_only_the_users_confirmation_applies_it() {
     step(&mut state, Event::Answered { tag, result: Ok(ask) });
     let open = state.session("s1").expect("open");
     assert!(open.model_confirm.is_none(), "never a loop");
-    assert!(matches!(&open.edit, Some(e) if matches!(&e.state, EditState::Failed(why) if why.contains("again"))));
+    assert!(
+        matches!(&open.edit, Some(e) if matches!(&e.state, EditState::Failed(why) if why.english().contains("again")))
+    );
 }
 
 #[test]
@@ -942,7 +948,7 @@ fn a_pick_made_during_a_turn_is_said_to_wait_for_the_next_one() {
     step(&mut state, Event::Answered { tag, result: Ok(answer) });
     let open = state.session("s1").expect("open");
     assert!(
-        matches!(&open.edit, Some(e) if matches!(&e.state, EditState::Deferred(note) if note.contains("next turn")))
+        matches!(&open.edit, Some(e) if matches!(&e.state, EditState::Deferred(note) if note.english().contains("next turn")))
     );
     assert!(open.info.get("model").is_none(), "the model in use has not changed");
     step(&mut state, Event::DismissEdit { session_id: "s1".into() });
@@ -968,7 +974,10 @@ fn the_model_catalog_is_typed_and_a_failed_read_keeps_what_was_read() {
     let out = step(&mut state, Event::LoadModelOptions { session_id: None });
     let Command::Call { tag, .. } = &out[0] else { panic!("{out:?}") };
     step(&mut state, Event::Answered { tag: tag.clone(), result: Err(Failure::new("busy")) });
-    assert_eq!((state.models.error.as_deref(), state.models.options.is_some()), (Some("busy"), true));
+    assert_eq!(
+        (state.models.error.as_ref().map(hermes_text::Text::english).as_deref(), state.models.options.is_some()),
+        (Some("busy"), true)
+    );
 }
 
 #[test]
@@ -1011,7 +1020,7 @@ fn a_pick_made_during_a_turn_is_decided_at_the_boundary_and_the_outcome_reaches_
         "target_model": "claude-x", "model": "claude-sonnet"});
     step(&mut state, event("session.updated", "s1", None, refused));
     assert!(
-        matches!(edit_state(&state), Some(EditState::Failed(why)) if why.contains("claude-x") && why.contains("no_credentials"))
+        matches!(edit_state(&state), Some(EditState::Failed(why)) if why.english().contains("claude-x") && why.english().contains("no_credentials"))
     );
 }
 
@@ -1085,7 +1094,10 @@ fn the_list_counts_as_read_only_when_both_listings_answered_and_says_what_failed
     assert!(!state.sessions.loaded, "the stored page is still to come: not 'no sessions yet'");
     step(&mut state, Event::Answered { tag: first, result: Err(Failure::new("busy")) });
     assert!(state.sessions.loaded && state.sessions.rows.is_empty());
-    assert_eq!((state.sessions.error.as_deref(), state.sessions.error_is_more), (Some("busy"), false));
+    assert_eq!(
+        (state.sessions.error.as_ref().map(hermes_text::Text::english).as_deref(), state.sessions.error_is_more),
+        (Some("busy"), false)
+    );
 
     // A failed next page is said as that, and the next good one clears it.
     let out = step(&mut state, Event::RefreshSessions);
@@ -1093,7 +1105,10 @@ fn the_list_counts_as_read_only_when_both_listings_answered_and_says_what_failed
     let out = step(&mut state, Event::LoadMoreSessions);
     let (tag, _) = list_call(&out, ListPage::More);
     step(&mut state, Event::Answered { tag, result: Err(Failure::new("timed out")) });
-    assert_eq!((state.sessions.error.as_deref(), state.sessions.error_is_more), (Some("timed out"), true));
+    assert_eq!(
+        (state.sessions.error.as_ref().map(hermes_text::Text::english).as_deref(), state.sessions.error_is_more),
+        (Some("timed out"), true)
+    );
     let out = step(&mut state, Event::LoadMoreSessions);
     let (tag, _) = list_call(&out, ListPage::More);
     step(&mut state, Event::Answered { tag, result: Ok(json!({"sessions": [listed("b", "B", 0.5)]})) });
@@ -1255,7 +1270,10 @@ fn an_unknown_busy_mode_never_becomes_an_interrupt() {
     let tag = Tag::BusyMode { epoch, session_id: "s1".into() };
     step(
         &mut state,
-        Event::Answered { tag, result: Err(Failure { code: Some(-32601), message: "no".into(), data: None }) },
+        Event::Answered {
+            tag,
+            result: Err(Failure { code: Some(-32601), message: "no".into(), data: None, local: None }),
+        },
     );
     assert_eq!(state.busy_modes.get("s1"), Some(&BusyLoad::Loaded(crate::composer::BusyMode::Queue)));
     assert_eq!(submits(&send(&mut state, "in-1")).len(), 1);
@@ -1304,8 +1322,12 @@ fn a_steer_that_was_not_delivered_is_queued_and_one_that_may_have_been_is_never_
 
     // Refused as not delivered (the generation moved): queued too.
     let mut state = running_with("steer");
-    let stale =
-        Failure { code: Some(4001), message: "stale".into(), data: Some(json!({"reason": "stale_generation"})) };
+    let stale = Failure {
+        code: Some(4001),
+        message: "stale".into(),
+        data: Some(json!({"reason": "stale_generation"})),
+        local: None,
+    };
     assert_eq!(submits(&answer(&mut state, Err(stale))).len(), 1);
 
     // `rejected` without `delivered: false` may follow delivery: noted, never resent.
@@ -1319,7 +1341,10 @@ fn a_steer_that_was_not_delivered_is_queued_and_one_that_may_have_been_is_never_
     let out = answer(&mut state, Err(Failure::new("not connected")));
     assert!(out.is_empty());
     assert_eq!(state.drafts.get("s1").map(String::as_str), Some("lebih singkat"));
-    assert_eq!(state.session("s1").and_then(|o| o.control_error.as_deref()), Some("not connected"));
+    assert_eq!(
+        state.session("s1").and_then(|o| o.control_error.as_ref()).map(hermes_text::Text::english).as_deref(),
+        Some("not connected")
+    );
 }
 
 #[test]
@@ -1329,7 +1354,10 @@ fn stopping_cancelling_and_discarding_fence_on_the_generation_the_model_tracked(
     assert_eq!(call(&out, "session.interrupt"), json!({"session_id": "s1", "execution_generation": 3}));
     let tag = call_tag(&out, "session.interrupt");
     step(&mut state, Event::Answered { tag, result: Err(Failure::new("not connected")) });
-    assert_eq!(state.session("s1").and_then(|o| o.control_error.as_deref()), Some("not connected"));
+    assert_eq!(
+        state.session("s1").and_then(|o| o.control_error.as_ref()).map(hermes_text::Text::english).as_deref(),
+        Some("not connected")
+    );
 
     // Nothing runs: nothing to stop. And the generation is never invented.
     let mut idle = with_open_session();
@@ -1488,7 +1516,7 @@ fn attachments_that_cannot_be_staged_say_why_and_a_removed_one_ignores_late_answ
     let mut state = with_open_session();
     // Not an image the gateway takes.
     attach(&mut state, "bad", Source::Bytes { name: "paste".into(), bytes: b"%PDF-1.4".to_vec() });
-    assert!(matches!(attachment(&state, "bad").state, AttachState::Failed(why) if why.contains("PNG")));
+    assert!(matches!(attachment(&state, "bad").state, AttachState::Failed(why) if why.english().contains("PNG")));
     // The disk read failed.
     attach(&mut state, "gone", Source::Path("/nope/x.png".into()));
     step(
@@ -1923,5 +1951,13 @@ fn the_words_of_a_steer_never_print() {
     let command = Command::Call { tag, method: "session.steer", params: json!({"text": "rahasia kantor"}) };
     for printed in [format!("{event:?}"), format!("{command:?}")] {
         assert!(!printed.contains("rahasia"), "{printed}");
+    }
+}
+
+/// An assistant row's state as the tests name it (a failure with its words in English).
+fn state_name(state: &AssistantState) -> String {
+    match state {
+        AssistantState::Failed { error } => format!("Failed {{ error: {:?} }}", error.english()),
+        other => format!("{other:?}"),
     }
 }

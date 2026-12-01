@@ -46,19 +46,20 @@ pub fn usable(provider: &ModelOptionProvider) -> bool {
 pub fn panel(s: &App, _: &mut Cx<App>) -> El {
     let t = tok::theme(s.dark);
     let catalog = &s.model.models;
-    let shell = || col().key("model-menu").role("menu").label("Models").w_full().px(16.0).py(8.0).gap(6.0);
+    let shell =
+        || col().key("model-menu").role("menu").label(t!(s, "model.menu_label")).w_full().px(16.0).py(8.0).gap(6.0);
     let Some(options) = &catalog.options else {
         return match &catalog.error {
-            Some(why) => shell().child(muted(format!("Could not read the models: {why}"), s.dark)).child(button(
+            Some(why) => shell().child(muted(tf!(s, "model.read_failed", why = s.say(why)), s.dark)).child(button(
                 "model-menu-retry",
-                "Try again",
+                t!(s, "model.retry"),
                 s.dark,
                 |s| {
                     let session_id = s.model.active_session.clone();
                     s.dispatch(hermes_model::Event::LoadModelOptions { session_id });
                 },
             )),
-            None => shell().child(muted("Loading models…", s.dark)),
+            None => shell().child(muted(t!(s, "model.loading"), s.dark)),
         };
     };
     let rows = items(&options.providers).len();
@@ -103,7 +104,7 @@ fn menu_row(s: &App, i: usize) -> El {
     match menu_item(s, i) {
         Some(MenuItem::Provider(p)) => {
             let provider = &options.providers[p];
-            let note = if usable(provider) { "" } else { " · sign in to use it" };
+            let note = if usable(provider) { "" } else { t!(s, "model.sign_in_note") };
             col()
                 .w_full()
                 .py(4.0)
@@ -148,24 +149,24 @@ pub fn confirm_panel(s: &App) -> Option<El> {
     let mut body = col()
         .key("model-confirm")
         .role("alertdialog")
-        .label(format!("Switch to {}?", ask.model))
+        .label(tf!(s, "model.confirm_title", model = ask.model))
         .w_full()
         .px(16.0)
         .py(12.0)
         .gap(8.0)
         .fill(t.card)
         .border(1.0, tok::accent(3, s.dark))
-        .child(text(format!("Switch to {}?", ask.model)).font(type_::TITLE).color(t.text));
+        .child(text(tf!(s, "model.confirm_title", model = ask.model)).font(type_::TITLE).color(t.text));
     if !ask.message.is_empty() {
         body = body.child(text(ask.message.clone()).wrap().color(t.text));
     }
     for (_, title) in &ask.warnings {
         if !title.is_empty() {
-            body = body.child(muted(format!("• {title}"), s.dark));
+            body = body.child(muted(tf!(s, "model.warning", title = title), s.dark));
         }
     }
     // Declining is free (nothing was applied), so it takes focus first.
-    let yes = button("model-confirm-yes", "Switch model", s.dark, App::confirm_model);
-    let no = button("model-confirm-no", "Keep current model", s.dark, App::decline_model).autofocus();
+    let yes = button("model-confirm-yes", t!(s, "model.switch"), s.dark, App::confirm_model);
+    let no = button("model-confirm-no", t!(s, "model.keep"), s.dark, App::decline_model).autofocus();
     Some(body.child(row().gap(8.0).flex_wrap().child(yes).child(no)))
 }

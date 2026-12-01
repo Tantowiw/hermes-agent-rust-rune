@@ -60,6 +60,17 @@ Check the portable core (add `--install` to fetch the iOS and Android std):
 cargo xtask check-portable
 ```
 
+## Text and languages
+
+Every sentence a view shows is in a catalog, `crates/hermes-text/i18n/<area>/<locale>.json` (flat key to
+message, `en` the source; `{{name}}` placeholders; `base.one` / `base.other` for counts). A view asks for
+it with `t!(s, "area.key")`, `tf!(s, "area.key", name = value)` or `tn!(s, "area.count", n)`, and a typo is
+a build error. What the model has to say is a `Msg` (a key and its values), which the view renders in
+the app's language. A language is added by a folder file per area and a line in `locales.json`; the
+`pseudo` feature adds a test locale (longer, accented) that the layout tests render. `cargo xtask
+check-strings` fails when a view holds a sentence of its own (`// i18n-ok: why` marks the rare one that
+must stay).
+
 ## The parity ledger and the recordings
 
 `PARITY.md` lists what the Electron app, the bundled plugins and the gateway offer and where each

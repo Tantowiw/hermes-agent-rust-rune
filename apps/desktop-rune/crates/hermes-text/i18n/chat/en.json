@@ -1,0 +1,23 @@
+{
+  "chat.pick_session": "Pick a session on the left to read it.",
+  "chat.back": "‹ Sessions",
+  "chat.title_label": "Session title",
+  "chat.save": "Save",
+  "chat.cancel": "Cancel",
+  "chat.loading": "Loading…",
+  "chat.new_session": "New session",
+  "chat.title_rename": "{{title}}, rename",
+  "chat.model": "Model",
+  "chat.model_label": "Model: {{model}}",
+  "chat.model_pill": "{{model}} ▾",
+  "chat.archive": "Archive",
+  "chat.banner_join": "{{title}} {{detail}}",
+  "chat.stale": "Some updates were missed while the connection was down. Reading the session again…",
+  "chat.retry": "Try again",
+  "chat.read_failed": "Could not read this session: {{why}}",
+  "chat.saving_title": "Saving the new title…",
+  "chat.archiving": "Archiving…",
+  "chat.switching": "Switching to {{model}}…",
+  "chat.dismiss": "Dismiss",
+  "chat.plan": "Plan"
+}

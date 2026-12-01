@@ -318,13 +318,13 @@ pub enum Primary {
 }
 
 impl Primary {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, s: &App) -> &'static str {
         match self {
-            Primary::Send => "Send",
-            Primary::Queue => "Queue",
-            Primary::Redirect => "Redirect",
-            Primary::Steer => "Steer",
-            Primary::Stop => "Stop",
+            Primary::Send => t!(s, "composer.send"),
+            Primary::Queue => t!(s, "composer.queue"),
+            Primary::Redirect => t!(s, "composer.redirect"),
+            Primary::Steer => t!(s, "composer.steer"),
+            Primary::Stop => t!(s, "composer.stop"),
         }
     }
 }
@@ -374,17 +374,19 @@ pub(crate) fn action(key: &str, label: &str, dark: bool, enabled: bool, press: i
 fn chips(s: &App, open: &OpenSession) -> Option<El> {
     let t = tok::theme(s.dark);
     let composer = s.model.composers.get(&open.session_id).filter(|c| !c.attachments.is_empty())?;
-    let mut bar = row().key("attachments").role("group").label("Attachments").w_full().gap(8.0).flex_wrap();
+    let mut bar =
+        row().key("attachments").role("group").label(t!(s, "composer.attachments")).w_full().gap(8.0).flex_wrap();
     for a in &composer.attachments {
         let (state, color) = match &a.state {
-            AttachState::Reading => ("reading…".to_owned(), t.text_secondary),
-            AttachState::Staging => ("uploading…".to_owned(), t.text_secondary),
+            AttachState::Reading => (t!(s, "attach.reading").to_owned(), t.text_secondary),
+            AttachState::Staging => (t!(s, "attach.uploading").to_owned(), t.text_secondary),
             AttachState::Ready => (String::new(), t.text_secondary),
-            AttachState::Failed(why) => (why.clone(), tok::accent(2, s.dark)),
+            AttachState::Failed(why) => (s.say(why), tok::accent(2, s.dark)),
         };
         let icon = if a.kind == AttachKind::Image { "🖼" } else { "📄" };
         let (id, name) = (a.id.clone(), a.name.clone());
-        let label = if state.is_empty() { a.name.clone() } else { format!("{} ({state})", a.name) };
+        let label =
+            if state.is_empty() { a.name.clone() } else { tf!(s, "attach.label", name = a.name, state = state) };
         let session = open.session_id.clone();
         bar = bar.child(
             row()
@@ -397,12 +399,12 @@ fn chips(s: &App, open: &OpenSession) -> Option<El> {
                 .gap(6.0)
                 .items_center()
                 .fill(t.control_off)
-                .child(text(format!("{icon} {}", a.name)).truncate().font(type_::LABEL).color(t.text))
+                .child(text(format!("{icon} {}", a.name)).truncate().font(type_::LABEL).color(t.text)) // i18n-ok: an icon and a file name
                 .child(text(state).font(type_::LABEL).color(color))
                 .child(link(format!("remove-attachment-{id}"), "✕", s.dark, move |s| {
                     s.dispatch(Event::RemoveAttachment { session_id: session.clone(), id: id.clone() });
                 }))
-                .help(format!("Remove {name}")),
+                .help(tf!(s, "attach.remove", name = name)),
         );
     }
     Some(bar)
@@ -418,7 +420,11 @@ fn queue_panel(s: &App, open: &OpenSession) -> Option<El> {
         return None;
     }
     let lost = rows.iter().any(|q| q.status == "unknown");
-    let title = format!("{} queued{}", rows.len(), if lost { " · paused" } else { "" });
+    let title = if lost {
+        tn!(s, "composer.queued_paused", rows.len() as u64)
+    } else {
+        tn!(s, "composer.queued", rows.len() as u64)
+    };
     let mut panel = col().key("queue").role("group").label(title.clone()).w_full().gap(4.0).child(muted(title, s.dark));
     for q in rows {
         let (session, admission) = (open.session_id.clone(), q.admission_id.clone());
@@ -437,18 +443,23 @@ fn queue_panel(s: &App, open: &OpenSession) -> Option<El> {
             .child(text(shown).truncate().font(type_::LABEL).color(t.text).grow(1.0));
         if q.status == "unknown" {
             line = line
-                .child(text("Turn lost during a restart").font(type_::LABEL).color(tok::accent(2, s.dark)))
-                .child(link(format!("discard-lost-{admission}"), "Discard", s.dark, move |s| {
+                .child(text(t!(s, "composer.turn_lost")).font(type_::LABEL).color(tok::accent(2, s.dark)))
+                .child(link(format!("discard-lost-{admission}"), t!(s, "composer.discard"), s.dark, move |s| {
                     s.dispatch(Event::ResolveUnknown { session_id: session.clone(), admission_id: admission.clone() });
                 }));
         } else {
             if q.controls.iter().any(|c| c == "steer") {
                 let (session, admission) = (open.session_id.clone(), q.admission_id.clone());
-                line = line.child(link(format!("steer-queued-{admission}"), "Steer now", s.dark, move |s| {
-                    s.dispatch(Event::SteerQueued { session_id: session.clone(), admission_id: admission.clone() });
-                }));
+                line = line.child(link(
+                    format!("steer-queued-{admission}"),
+                    t!(s, "composer.steer_now"),
+                    s.dark,
+                    move |s| {
+                        s.dispatch(Event::SteerQueued { session_id: session.clone(), admission_id: admission.clone() });
+                    },
+                ));
             }
-            line = line.child(link(format!("cancel-queued-{admission}"), "Cancel", s.dark, move |s| {
+            line = line.child(link(format!("cancel-queued-{admission}"), t!(s, "composer.cancel"), s.dark, move |s| {
                 s.dispatch(Event::CancelQueued { session_id: session.clone(), admission_id: admission.clone() });
             }));
         }
@@ -459,8 +470,8 @@ fn queue_panel(s: &App, open: &OpenSession) -> Option<El> {
 
 fn placeholder(s: &App) -> &'static str {
     match s.model.status {
-        Some(Status::Ready) => "Message Hermes",
-        _ => "Message Hermes (it sends when the connection is back)",
+        Some(Status::Ready) => t!(s, "composer.placeholder.ready"),
+        _ => t!(s, "composer.placeholder.waiting"),
     }
 }
 
@@ -478,7 +489,7 @@ pub(crate) fn popover(s: &App, cx: &mut Cx<App>) -> Option<El> {
     let caret = cx.caret("composer")?;
     let shown = items.len().min(POPOVER_ROWS);
     let height = 8.0 + 30.0 * shown as f32;
-    let mut list = col().key("completions").role("listbox").label("Suggestions").gap(0.0).padding(4.0);
+    let mut list = col().key("completions").role("listbox").label(t!(s, "composer.suggestions")).gap(0.0).padding(4.0);
     let first = s.pick.min(items.len() - 1).saturating_sub(POPOVER_ROWS - 1).min(items.len() - shown);
     for (i, item) in items.iter().enumerate().skip(first).take(shown) {
         let on = i == s.pick.min(items.len() - 1);
@@ -531,7 +542,7 @@ pub fn view(s: &App, open: &OpenSession) -> El {
 
     let field = text_input(edit, type_::BODY)
         .key("composer")
-        .label("Message")
+        .label(t!(s, "composer.label"))
         .placeholder(placeholder(s), t.text_secondary)
         .w_full()
         .min_h(44.0)
@@ -563,11 +574,11 @@ pub fn view(s: &App, open: &OpenSession) -> El {
             row()
                 .key("control-error")
                 .role("alert")
-                .label(why.clone())
+                .label(s.say(why))
                 .gap(8.0)
                 .items_center()
                 .child(dot(tok::accent(2, s.dark)))
-                .child(text(why.clone()).wrap().font(type_::LABEL).color(t.text).grow(1.0)),
+                .child(text(s.say(why)).wrap().font(type_::LABEL).color(t.text).grow(1.0)),
         );
     }
     if let Some(queue) = queue_panel(s, open) {
@@ -579,13 +590,11 @@ pub fn view(s: &App, open: &OpenSession) -> El {
     out = out.child(field);
 
     let hint = match hold {
-        Some(Held::Attachments) => "Waiting for the attachments to finish.".to_owned(),
-        Some(Held::BusyMode) => "Checking how Hermes takes messages while it works…".to_owned(),
-        None if s.model.needs_you(&open.session_id) => {
-            "Hermes is waiting for your answer above (Tab goes to it). A message sent now is queued.".to_owned()
-        }
-        None if open.running => "Enter sends · ⌘Enter queues · Esc stops".to_owned(),
-        None => "Enter sends · Shift+Enter for a new line · @ for files · / for commands".to_owned(),
+        Some(Held::Attachments) => t!(s, "composer.hint.attachments"),
+        Some(Held::BusyMode) => t!(s, "composer.hint.busy_mode"),
+        None if s.model.needs_you(&open.session_id) => t!(s, "composer.hint.needs_you"),
+        None if open.running => t!(s, "composer.hint.running"),
+        None => t!(s, "composer.hint.idle"),
     };
     let mut buttons = row().gap(8.0).items_center();
     // Steer is a button of its own while another mode is the default, for a text-only message.
@@ -597,13 +606,13 @@ pub fn view(s: &App, open: &OpenSession) -> El {
         && s.busy_mode(open) != Some(BusyMode::Steer)
         && hold.is_none()
     {
-        buttons = buttons.child(action("steer", "Steer", s.dark, true, |s| s.send(SendHow::Steer)));
+        buttons = buttons.child(action("steer", t!(s, "composer.steer"), s.dark, true, |s| s.send(SendHow::Steer)));
     }
     let press = move |s: &mut App| match primary {
         Primary::Stop => s.stop(),
         _ => s.send(SendHow::Default),
     };
-    buttons = buttons.child(action("send", primary.label(), s.dark, can_send, press));
+    buttons = buttons.child(action("send", primary.label(s), s.dark, can_send, press));
     out = out.child(row().w_full().gap(12.0).items_center().child(muted(hint, s.dark).grow(1.0)).child(buttons));
     out
 }

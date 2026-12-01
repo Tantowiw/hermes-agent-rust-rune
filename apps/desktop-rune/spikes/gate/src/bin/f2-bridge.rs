@@ -142,7 +142,7 @@ impl Port for BridgePort {
     fn drain(&self) -> Vec<Event> {
         self.0.drain()
     }
-    fn open_electron(&self) -> Result<(), String> {
+    fn open_electron(&self) -> Result<(), hermes_model::Text> {
         Err("not in a test".into())
     }
     fn new_id(&self) -> String {
@@ -278,7 +278,7 @@ where
             && let Some(hermes_model::edits::PendingEdit { state: hermes_model::edits::EditState::Failed(why), .. }) =
                 &open.edit
         {
-            return Err(format!("{what}: the gateway refused it: {why}"));
+            return Err(format!("{what}: the gateway refused it: {}", why.english()));
         }
         frame(rt, seen);
     }
@@ -396,7 +396,7 @@ fn operate(
         s.model.models.options.is_some() || s.model.models.error.is_some()
     })?;
     if let Some(why) = &rt.state.model.models.error {
-        return Err(format!("model.options: {why}"));
+        return Err(format!("model.options: {}", why.english()));
     }
     let catalog = rt.state.model.models.options.clone().unwrap_or_else(|| unreachable!());
     ok(
@@ -460,7 +460,7 @@ fn type_into(rt: &mut Runtime<App>, text: &str) {
 }
 
 fn control_error(s: &App) -> Option<String> {
-    s.active().and_then(|o| o.control_error.clone())
+    s.active().and_then(|o| o.control_error.as_ref()).map(hermes_model::Text::english)
 }
 
 fn queue_texts(s: &App) -> Vec<String> {
@@ -505,7 +505,7 @@ fn compose(
         control_error(s).is_some()
             || s.active().is_some_and(|o| {
                 o.transcript.rows.iter().any(|r| {
-                    matches!(&r.entry, hermes_model::transcript::Entry::Notice { text, .. } if text.contains("lebih singkat"))
+                    matches!(&r.entry, hermes_model::transcript::Entry::Notice { text, .. } if text.english().contains("lebih singkat"))
                 }) || o.transcript.queued.iter().any(|u| u.text == "lebih singkat")
             })
     })?;

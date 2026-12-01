@@ -6,10 +6,11 @@
 //! scene headless, without connecting to anything.
 
 use hermes_gateway::{GatewayEvent, Status};
-use hermes_model::Event;
+use hermes_model::{Event, Text};
 use hermes_native::bridge::{Bridge, BridgeConfig};
 use hermes_native::store::Stores;
 use hermes_native::{HermesCommand, LocalFacts, kv, logging, ssh};
+use hermes_text::msg;
 use hermes_ui::{App, Port, app_view, scenes};
 use rune::{AppSpec, Tx, Waker};
 use tracing::level_filters::LevelFilter;
@@ -28,13 +29,13 @@ fn start_logging() {
         return;
     }
     let Some(home) = hermes_native::resolve_hermes_home() else {
-        eprintln!("hermes-desktop: no Hermes home found, so no desktop.log");
+        eprintln!("hermes-desktop: no Hermes home found, so no desktop.log"); // i18n-ok: stderr, for whoever ran it
         return;
     };
     let path = logging::desktop_log_path(Stores::for_hermes_home(&home).root());
     match logging::init(path, LevelFilter::INFO) {
         Ok(_) => tracing::info!(version = env!("CARGO_PKG_VERSION"), "hermes-desktop-rune started"),
-        Err(e) => eprintln!("hermes-desktop: no desktop.log: {e}"),
+        Err(e) => eprintln!("hermes-desktop: no desktop.log: {e}"), // i18n-ok: stderr, for whoever ran it
     }
 }
 
@@ -50,7 +51,7 @@ impl Port for BridgePort {
         self.0.drain()
     }
 
-    fn open_electron(&self) -> Result<(), String> {
+    fn open_electron(&self) -> Result<(), Text> {
         open_electron()
     }
 
@@ -69,7 +70,7 @@ impl Port for NoBridge {
         Vec::new()
     }
 
-    fn open_electron(&self) -> Result<(), String> {
+    fn open_electron(&self) -> Result<(), Text> {
         open_electron()
     }
 
@@ -84,9 +85,9 @@ const ELECTRON_BUNDLES: [&str; 3] =
     ["com.nousresearch.hermes", "com.nousresearch.hermes-light", "com.nousresearch.hermes-bundled"];
 
 /// Bring up the Electron app (macOS: the first of its variants installed; `open` returns at once).
-fn open_electron() -> Result<(), String> {
+fn open_electron() -> Result<(), Text> {
     if !cfg!(target_os = "macos") {
-        return Err("open it from your applications menu".into());
+        return Err(msg!("electron.open_from_menu").into());
     }
     for bundle in ELECTRON_BUNDLES {
         let opened = std::process::Command::new("/usr/bin/open")
@@ -98,16 +99,26 @@ fn open_electron() -> Result<(), String> {
             return Ok(());
         }
     }
-    Err("it is not installed".into())
+    Err(msg!("electron.not_installed").into())
 }
 
 /// Start the bridge for the machine's Hermes home; without one, say why.
+/// Speak the saved language (`ui-preferences.json`, the Rune-only key), else the system's, else `en`.
+fn choose_language(app: &mut App) {
+    let saved = hermes_native::resolve_hermes_home()
+        .and_then(|home| Stores::for_hermes_home(&home).read_prefs().ok())
+        .and_then(|prefs| prefs.values.get(hermes_text::LOCALE_PREFERENCE).and_then(|v| v.as_str().map(str::to_owned)));
+    let system = hermes_text::system_languages();
+    app.prefer_languages(saved.iter().chain(&system).map(String::as_str));
+}
+
 fn setup(app: &mut App, waker: Waker) {
     if offline() {
         return;
     }
+    choose_language(app);
     let Some(home) = hermes_native::resolve_hermes_home() else {
-        let reason = "No Hermes home was found on this computer. Install Hermes first.".to_owned();
+        let reason = msg!("startup.no_home").render(&app.i18n);
         app.set_port(Box::new(NoBridge));
         app.dispatch(Event::Gateway { epoch: 0, event: GatewayEvent::Status(Status::Failed { reason }) });
         return;
@@ -130,7 +141,7 @@ fn setup(app: &mut App, waker: Waker) {
             app.set_port(Box::new(BridgePort(bridge)));
         }
         Err(e) => {
-            let reason = format!("The app could not start its connection thread: {e}");
+            let reason = msg!("startup.no_thread", error = e).render(&app.i18n);
             app.set_port(Box::new(NoBridge));
             app.dispatch(Event::Gateway { epoch: 0, event: GatewayEvent::Status(Status::Failed { reason }) });
         }
@@ -147,6 +158,6 @@ fn main() {
         scenes: scenes::SCENES,
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("Hermes", (960.0, 640.0), App::default, app_view)
+        ..AppSpec::new("Hermes", (960.0, 640.0), App::default, app_view) // i18n-ok: the product's name
     });
 }
