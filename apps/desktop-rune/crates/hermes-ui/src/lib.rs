@@ -110,6 +110,13 @@ pub struct RenameDraft {
     pub edit: TextEdit,
 }
 
+/// The compress dialog's optional focus topic.
+#[derive(Clone, Debug, Default)]
+pub struct CompressDraft {
+    pub session_id: String,
+    pub edit: TextEdit,
+}
+
 /// What the connection editor's fields hold in the view. Public fields mirror the model on every
 /// change; secure values live only here (Rune zeroizes secure `TextEdit`s on drop) until Save
 /// packs them into the save event.
@@ -138,6 +145,7 @@ pub struct App {
     /// Rows the user opened (a tool's details, a reply's reasoning): `(session id, row id)`.
     pub opened: BTreeSet<(String, u64)>,
     pub rename: Option<RenameDraft>,
+    pub compress: Option<CompressDraft>,
     pub menu: Menu,
     /// The window's width in points, as layout last reported it.
     pub width: f32,
@@ -203,6 +211,7 @@ impl Default for App {
             i18n: hermes_text::translator(),
             opened: BTreeSet::new(),
             rename: None,
+            compress: None,
             menu: Menu::Closed,
             width: 960.0,
             show_sessions: true,
@@ -300,6 +309,9 @@ impl App {
     /// The question on screen whose yes the user must not give by accident, by what it is about: a
     /// destructive one, or the consent to a guarded (costly) model.
     fn confirming(&self) -> Option<String> {
+        if self.compress.is_some() {
+            return Some("compress".into());
+        }
         if let Some(id) = &self.model.connection_center.confirm_remove {
             return Some(format!("connection:{id}"));
         }
@@ -493,6 +505,7 @@ impl App {
         self.drafts.values().any(|d| composing(&d.edit))
             || composing(&self.scratch)
             || self.rename.as_ref().is_some_and(|r| composing(&r.edit))
+            || self.compress.as_ref().is_some_and(|c| composing(&c.edit))
             || composing(&self.model_filter)
             || composing(&self.resume_filter)
             || self.prompt_ui.other.values().any(composing)
@@ -551,6 +564,7 @@ impl App {
         self.close_popover();
         self.attach_error = None;
         self.rename = None;
+        self.compress = None;
         self.menu = Menu::Closed;
         self.show_sessions = false;
         self.dispatch(Event::OpenSession { session_id: session_id.to_owned() });
@@ -594,6 +608,28 @@ impl App {
         let Some(session_id) = self.model.active_session.clone() else { return };
         let request_id = self.new_id();
         self.dispatch(Event::ArchiveSession { session_id, archived: true, request_id });
+    }
+
+    /// Open the compress dialog for the session on screen. Not while a turn runs or before the
+    /// session is read: the button says so instead of opening this.
+    pub fn start_compress(&mut self) {
+        let Some(open) = self.active() else { return };
+        if open.running || open.revision.is_none() {
+            return;
+        }
+        self.compress = Some(CompressDraft { session_id: open.session_id.clone(), edit: TextEdit::default() });
+    }
+
+    /// Send the compression; the focus is the raw argument string the owner parses itself.
+    pub fn commit_compress(&mut self) {
+        let Some(draft) = self.compress.take() else { return };
+        let focus = draft.edit.text.trim().to_owned();
+        let request_id = self.new_id();
+        self.dispatch(Event::CompressSession {
+            session_id: draft.session_id,
+            focus: (!focus.is_empty()).then_some(focus),
+            request_id,
+        });
     }
 
     /// Open or close the chat's model picker (reading the catalog the first time).
@@ -746,6 +782,7 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
         profiles_page::dialog_overlay(s),
         model_menu::overlay(s, cx),
         resume::overlay(s),
+        crate::chat::compress_overlay(s),
     ]
     .into_iter()
     .flatten()

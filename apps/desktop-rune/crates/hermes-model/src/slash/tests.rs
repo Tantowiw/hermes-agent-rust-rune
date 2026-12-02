@@ -90,7 +90,8 @@ fn only_a_slash_that_starts_a_name_is_a_command() {
     assert_eq!(resolved("/NEW baru"), Resolved::Action(Action::New, "baru".into()));
     assert_eq!(resolved("/reset"), Resolved::Action(Action::New, String::new()));
     // The catalog's alias reaches the table's row.
-    assert!(matches!(resolved("/compact"), Resolved::Said(t) if t.name() == Some("slash.later")));
+    assert_eq!(resolved("/compact"), Resolved::Action(Action::Compress, String::new()));
+    assert_eq!(resolved("/compress fokusku"), Resolved::Action(Action::Compress, "fokusku".into()));
 }
 
 #[test]
@@ -536,4 +537,52 @@ fn a_command_outside_the_table_waits_for_the_catalog_and_is_never_guessed() {
     let out = send(&mut state, "/update", "i3");
     assert!(calls(&out, "slash.exec").is_empty());
     assert!(notices(&state).last().is_some_and(|n| n.contains("terminal")), "{:?}", notices(&state));
+}
+
+#[test]
+fn a_typed_compress_is_a_fenced_mutation_never_a_prompt() {
+    let mut state = session(Some(catalog_json()));
+    let out = send(&mut state, "/compress fokus ringkasan", "i1");
+    assert!(submits(&out).is_empty(), "a command is never a prompt: {out:?}");
+    let (_, params) = call(&out, "session.mutate");
+    assert_eq!(
+        params,
+        json!({"session_id": "s1", "request_id": "i1", "expected_revision": 4, "expected_generation": 8,
+            "operation": "compress", "payload": {"focus": "fokus ringkasan"}}),
+        "fenced by revision AND generation, the focus is the raw argument string"
+    );
+    assert_eq!(state.drafts.get("s1"), None, "the draft is cleared once the command runs");
+}
+
+#[test]
+fn a_compress_without_a_focus_and_its_alias_send_an_empty_payload() {
+    let mut state = session(Some(catalog_json()));
+    for line in ["/compress", "/compact"] {
+        let out = send(&mut state, line, "i1");
+        let (_, params) = call(&out, "session.mutate");
+        assert_eq!((params["operation"].as_str(), &params["payload"]), (Some("compress"), &json!({})));
+        // The one in flight is retried exactly rather than compressing twice.
+        let edit = crate::edits::Edit::Compress { focus: None };
+        assert!(state.session("s1").expect("open").edit.as_ref().is_some_and(|p| p.edit == edit));
+    }
+}
+
+#[test]
+fn a_compress_is_not_run_with_attachments() {
+    let mut state = session(Some(catalog_json()));
+    // An attachment in the composer: the line stays, nothing is sent (Prompt 9's rule).
+    state.composers.entry("s1".into()).or_default().attachments.push(crate::composer::Attachment {
+        id: "a1".into(),
+        name: "tempel".into(),
+        kind: crate::composer::AttachKind::File,
+        state: crate::composer::AttachState::Ready,
+        path: None,
+        mime: None,
+        ref_text: Some("@file:tempel".into()),
+        pasted: None,
+        preview: None,
+    });
+    let out = send(&mut state, "/compress", "i1");
+    assert!(calls(&out, "session.mutate").is_empty(), "attachments stay with the draft: {out:?}");
+    assert_eq!(state.drafts.get("s1").map(String::as_str), Some("/compress"));
 }

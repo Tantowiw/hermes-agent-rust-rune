@@ -825,6 +825,75 @@ fn operate(
     })?;
     ok("the list reads the new title", format!("{} rows", rt.state.model.sessions.rows.len()));
 
+    // Compress the context, several turns in (`session.mutate` `compress`). The mock model may
+    // not summarize — the owner's own receipt decides: a compression, or a "nothing to compress"
+    // report. Either way the answer is its own, the report is a transcript notice, and the
+    // session reads and continues after it.
+    let notice_count = |s: &App| {
+        s.active()
+            .map(|o| {
+                o.transcript
+                    .rows
+                    .iter()
+                    .filter(|r| matches!(&r.entry, hermes_model::transcript::Entry::Notice { kind, .. } if kind == "compress"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let before = notice_count(&rt.state);
+    let id = sid.to_owned();
+    rt.update(move |s, _| {
+        let request_id = hermes_native::bridge::new_id();
+        s.dispatch(hermes_model::Event::CompressSession { session_id: id, focus: None, request_id });
+    });
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(120)
+        && rt
+            .state
+            .active()
+            .is_some_and(|o| matches!(&o.edit, Some(e) if e.state == hermes_model::edits::EditState::Working))
+    {
+        frame(rt, seen);
+    }
+    match rt.state.active().and_then(|o| o.edit.as_ref().map(|e| e.state.clone())) {
+        None => {}
+        Some(hermes_model::edits::EditState::Failed(why)) => {
+            return Err(format!("the compression was refused: {}", why.english()));
+        }
+        other => return Err(format!("the compression came to {other:?}")),
+    }
+    until(rt, seen, frame, "the compress report is a transcript notice", |s| notice_count(s) > before)?;
+    let report = rt
+        .state
+        .active()
+        .and_then(|o| {
+            o.transcript.rows.iter().find_map(|r| match &r.entry {
+                hermes_model::transcript::Entry::Notice { kind, text } if kind == "compress" => Some(text.english()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default();
+    ok("compress (session.mutate)", format!("the owner's report: {:?}", report.chars().take(80).collect::<String>()));
+    rt.update(|s, _| {
+        if let Some(id) = s.model.active_session.clone() {
+            s.dispatch(hermes_model::Event::DismissEdit { session_id: id });
+        }
+    });
+
+    // The session continues after it: a message goes out and the turn starts.
+    type_into(rt, "sesudah kompres");
+    rt.update(|s, _| s.send(hermes_model::composer::SendHow::Default));
+    until(rt, seen, frame, "a turn runs after the compression", |s| {
+        s.active().is_some_and(|o| {
+            o.running
+                || o.transcript.rows.iter().any(
+                    |r| matches!(&r.entry, hermes_model::transcript::Entry::User(u) if u.text == "sesudah kompres"),
+                )
+        })
+    })?;
+    until(rt, seen, frame, "the turn after the compression ends", |s| s.active().is_some_and(|o| !o.running))?;
+    ok("the session continues after the compression", "a message sent, its turn ended");
+
     rt.update(|s, _| s.toggle_model_menu());
     until(rt, seen, frame, "the model catalog", |s| {
         s.model.models.options.is_some() || s.model.models.error.is_some()

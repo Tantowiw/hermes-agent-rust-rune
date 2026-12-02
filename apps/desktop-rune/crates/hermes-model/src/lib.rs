@@ -173,6 +173,9 @@ pub struct OpenSession {
     pub profile: Option<String>,
     /// The request id of the newest speed pick (its answer is the only one that counts).
     pub(crate) speed_request: Option<String>,
+    /// A committed compression's report, until the re-read it asked for lands it as a notice (a
+    /// re-read rebuilds the transcript's rows; a notice pushed before it would not survive).
+    pub(crate) compress_report: Option<String>,
     /// Edits sent and not settled, for an exact retry.
     retained: Vec<Retained>,
     /// The generation of the latest read; older answers are stale.
@@ -671,6 +674,13 @@ pub enum Event {
         archived: bool,
         request_id: String,
     },
+    /// Compress the session's context. `focus`: the raw argument string the owner parses itself
+    /// (`None`: no focus). `request_id`: a fresh id the app made for this edit.
+    CompressSession {
+        session_id: String,
+        focus: Option<String>,
+        request_id: String,
+    },
     /// Read the model catalog (`session_id`: for that session's own selection).
     LoadModelOptions {
         session_id: Option<String>,
@@ -1101,6 +1111,12 @@ impl fmt::Debug for Event {
                 .field("archived", archived)
                 .field("request_id", request_id)
                 .finish(),
+            Event::CompressSession { session_id, focus, request_id } => f
+                .debug_struct("CompressSession")
+                .field("session_id", session_id)
+                .field("focus", &focus.as_ref().map(|f| Len(f)))
+                .field("request_id", request_id)
+                .finish(),
             Event::LoadModelOptions { session_id } => {
                 f.debug_struct("LoadModelOptions").field("session_id", session_id).finish()
             }
@@ -1331,6 +1347,9 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         }
         Event::ArchiveSession { session_id, archived, request_id } => {
             edits::start(state, &session_id, Edit::Archive { archived }, request_id, &mut out);
+        }
+        Event::CompressSession { session_id, focus, request_id } => {
+            edits::compress(state, &session_id, focus, request_id, &mut out);
         }
         Event::LoadModelOptions { session_id } => edits::load_options(state, session_id, &mut out),
         Event::SelectModel { session_id, model, provider, request_id } => {
@@ -1631,6 +1650,12 @@ fn live(state: &mut State, frame: EventFrame, out: &mut Vec<Command>) {
                 }
                 // A model picked during a turn is decided at its boundary.
                 edits::deferred_outcome(open, payload);
+                // A compression committed anywhere rewrites the stored history: re-read. The
+                // mutation's own answer asks for the same read; a second one is cheap and the
+                // ordering (event before answer, answer lost) stays correct either way.
+                if payload.get("operation").and_then(Value::as_str) == Some("compress") && revision.is_some() {
+                    reread = true;
+                }
             }
         }
         "session.usage" => open.usage = payload.clone(),
@@ -1838,6 +1863,10 @@ fn adopt_snapshot(open: &mut OpenSession, snapshot: &Value) {
                 })
             })
             .collect();
+    }
+    if let Some(report) = open.compress_report.take() {
+        open.version += 1;
+        open.transcript.notice("compress", Text::raw(report));
     }
 }
 

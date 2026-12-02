@@ -55,6 +55,12 @@ pub enum Edit {
     Speed {
         tier: String,
     },
+    /// Compress the session's context (`/compress`; `focus` is the raw argument string, which the
+    /// owner parses the way every native surface does: `--preview` stays read-only, `here [N]` is
+    /// a boundary). The one sanctioned exception to the cached-prefix rule.
+    Compress {
+        focus: Option<String>,
+    },
 }
 
 impl Edit {
@@ -66,6 +72,7 @@ impl Edit {
             Edit::Reasoning { .. } => "reasoning",
             // Never sent as a mutation (`start` answers it as `config.set`).
             Edit::Speed { .. } => "speed",
+            Edit::Compress { .. } => "compress",
         }
     }
 
@@ -75,9 +82,9 @@ impl Edit {
     }
 
     /// Whether the owner fences it on the execution generation too (a pick that changes what the
-    /// next turn runs with).
+    /// next turn runs with; a compression, which the owner refuses while a turn runs).
     fn fences_generation(&self) -> bool {
-        self.is_value_pick()
+        self.is_value_pick() || matches!(self, Edit::Compress { .. })
     }
 
     fn payload(&self) -> Value {
@@ -87,6 +94,12 @@ impl Edit {
             Edit::Model { model, provider } => json!({"model": model, "provider": provider}),
             Edit::Reasoning { effort } => json!({"effort": effort}),
             Edit::Speed { tier } => json!({"tier": tier}),
+            // The raw `/compress` argument string under `focus` (`compress_request` parses it
+            // the way Ink and Electron send it); no focus is an empty payload.
+            Edit::Compress { focus } => match focus {
+                Some(focus) if !focus.is_empty() => json!({"focus": focus}),
+                _ => json!({}),
+            },
         }
     }
 }
@@ -325,7 +338,7 @@ pub(crate) fn answered(
     match result {
         Ok(answer) => {
             let retained = open.retained.remove(index);
-            applied(state, session_id, retained, &answer);
+            applied(state, session_id, retained, &answer, out);
         }
         // The owner answered with a typed refusal: the request is over, and it names the fences.
         Err(Failure { code: Some(_), data, message, .. }) => {
@@ -442,7 +455,59 @@ fn refusal_text(reason: &str, message: &str) -> Text {
     }
 }
 
-fn applied(state: &mut State, session_id: &str, retained: Retained, answer: &Value) {
+/// The report a compress receipt carries (`summary.headline` / `token_line` / `note`, or a
+/// preview's `lines`): the owner's own words, shown as a transcript notice. Empty when the
+/// receipt says nothing displayable.
+fn compress_lines(answer: &Value) -> Vec<String> {
+    if let Some(lines) = answer.get("lines").and_then(Value::as_array) {
+        return lines.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect();
+    }
+    let summary = answer.get("summary");
+    let line =
+        |key| summary.and_then(|s| s.get(key)).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    [line("headline"), line("token_line"), line("note")].into_iter().flatten().collect()
+}
+
+/// What a compress answer means for the transcript. A committed compression replaces the stored
+/// history, so the session is re-read and the report rides `open.compress_report` until the read
+/// lands it as a notice (a re-read rebuilds the rows; a notice pushed now would not survive it).
+/// `preview` and `noop` write nothing: their report is a notice at once. `aborted` is the owner's
+/// own word in the summary (Electron renders it as a failure; the words say what happened).
+fn compress_applied(state: &mut State, session_id: &str, answer: &Value, out: &mut Vec<Command>) {
+    let status = answer.get("status").and_then(Value::as_str).unwrap_or_default();
+    let committed =
+        answer.get("revision").and_then(Value::as_i64).is_some() && !matches!(status, "preview" | "noop" | "aborted");
+    let report = compress_lines(answer).join("\n");
+    let Some(open) = state.open.get_mut(session_id) else { return };
+    if report.is_empty() && !committed {
+        return;
+    }
+    open.version += 1;
+    if committed {
+        if !report.is_empty() {
+            open.compress_report = Some(report);
+        }
+        crate::read_session(state, session_id, out);
+    } else {
+        open.transcript.notice("compress", Text::raw(report));
+    }
+}
+
+/// Compress `session_id`'s context, optionally focused on `focus` (the raw `/compress` argument
+/// string). THE single entry point: the slash runner, the header dialog and Fase 3's Bot Chat all
+/// start here, so there is exactly one compress path (the one allowed exception to the rule that
+/// nothing rewrites past context mid-conversation).
+pub(crate) fn compress(
+    state: &mut State,
+    session_id: &str,
+    focus: Option<String>,
+    request_id: String,
+    out: &mut Vec<Command>,
+) {
+    start(state, session_id, Edit::Compress { focus }, request_id, out);
+}
+
+fn applied(state: &mut State, session_id: &str, retained: Retained, answer: &Value, out: &mut Vec<Command>) {
     let Some(open) = state.open.get_mut(session_id) else { return };
     if let Some(revision) = answer.get("revision").and_then(Value::as_i64) {
         open.revision = open.revision.max(Some(revision));
@@ -484,6 +549,7 @@ fn applied(state: &mut State, session_id: &str, retained: Retained, answer: &Val
         },
         // Answered by `speed_answered`, never as a mutation.
         Edit::Speed { .. } => {}
+        Edit::Compress { .. } => compress_applied(state, session_id, answer, out),
         Edit::Model { model, provider } => match answer.get("status").and_then(Value::as_str) {
             // The answer to a pick a newer one replaced: confirming or waiting on it would undo
             // the newer pick.

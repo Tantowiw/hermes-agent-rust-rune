@@ -133,6 +133,12 @@ fn act(
             let command = format!("reasoning {arg}").trim_end().to_owned();
             exec(state, session_id, input_id, command, "reasoning".to_owned(), arg, depth, out);
         }
+        // Compress the context; the argument is the raw focus string the owner parses itself
+        // (`--preview`, `here [N]`). One entry point with the header dialog and Fase 3's Bot Chat:
+        // `edits::compress`.
+        Action::Compress => {
+            edits::compress(state, session_id, (!arg.is_empty()).then_some(arg), input_id.to_owned(), out);
+        }
         // The view's, never reached from here (see `try_run`).
         Action::Skin => {}
     }

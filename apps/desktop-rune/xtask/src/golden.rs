@@ -29,6 +29,8 @@ const NARROW: &[&str] = &[
     "composer",
     "composer-busy",
     "composer-slash",
+    "compress-dialog",
+    "compress-result",
     "composer-attachments",
     "queue",
     "approval",

@@ -26,6 +26,9 @@ pub enum Action {
     Steer,
     /// The reasoning effort of the session on screen.
     Reasoning,
+    /// Compress the session's context (`session.mutate` `compress`, the one sanctioned rewrite of
+    /// past context).
+    Compress,
 }
 
 /// An overlay the view opens for a command.
@@ -76,7 +79,7 @@ const fn options(name: &'static str, surface: Surface) -> Spec {
     Spec { args: Some(ArgMode::Options), ..spec(name, surface) }
 }
 
-use Action::{Help, New, Queue, Reasoning, Skin, Steer, Stop, Title};
+use Action::{Compress, Help, New, Queue, Reasoning, Skin, Steer, Stop, Title};
 use Surface::{Action as Do, Exec, Later, Picker as Open};
 
 /// Every command the desktop treats on its own. The rest of the registry is the gateway's: it
@@ -100,7 +103,7 @@ pub static SPECS: &[Spec] = &[
     },
     // Electron's own actions: not here yet.
     with_aliases("/branch", &["/fork"], Later),
-    Spec { args: Some(ArgMode::Text), ..with_aliases("/compress", &["/compact"], Later) },
+    Spec { args: Some(ArgMode::Text), ..with_aliases("/compress", &["/compact"], Do(Compress)) },
     spec("/retry", Later),
     spec("/undo", Later),
     text("/rollback", Later),

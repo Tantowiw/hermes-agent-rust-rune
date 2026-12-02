@@ -636,7 +636,13 @@ impl Worker {
             | Command::After { .. }
             | Command::OpenDownload { .. } => return,
             Command::Call { tag, method, params } => {
-                let (id, out) = conn.gateway.call(now, method, params, Timeout::Default);
+                // A compression is one LLM round-trip per chunk of history: it can outlive the
+                // default two minutes on a long session. The request stays retained either way,
+                // so a timeout is a lost answer, never a second compression.
+                let compressing =
+                    method == "session.mutate" && params.get("operation").and_then(|o| o.as_str()) == Some("compress");
+                let timeout = if compressing { Timeout::After(10 * 60_000) } else { Timeout::Default };
+                let (id, out) = conn.gateway.call(now, method, params, timeout);
                 // Before `apply`: an answer can already be in `out` (not connected).
                 conn.tags.insert(id, tag);
                 out

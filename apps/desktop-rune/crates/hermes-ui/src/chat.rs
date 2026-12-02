@@ -1,5 +1,6 @@
 //! The main pane: the open session, or what to do when none is.
 
+use crate::forms::{input_control, modal_overlay};
 use crate::widgets::{button, dot, link};
 use crate::{App, composer, connection, model_menu, transcript};
 use hermes_gateway::Status;
@@ -112,7 +113,100 @@ fn header(s: &App, open: &OpenSession) -> El {
             .child(text(tf!(s, "chat.model_pill", model = model)).truncate().font(type_::LABEL).color(t.text)),
     )
     .child(link("archive", t!(s, "chat.archive"), s.dark, App::archive_active))
+    .child(compress_control(s, open))
     .align_y(Align::Center)
+}
+
+/// The header's compress action. Compression rewrites the session's stored history, so it is
+/// only offered when the session stands still: while a turn runs (the owner refuses it then
+/// anyway) or before the session is read, the action is a muted label that says why, never a
+/// button that would fail.
+fn compress_control(s: &App, open: &OpenSession) -> El {
+    let t = tok::theme(s.dark);
+    let unavailable = if open.running {
+        Some(t!(s, "chat.compress_disabled_busy"))
+    } else if open.revision.is_none() {
+        Some(t!(s, "chat.compress_disabled_loading"))
+    } else {
+        None
+    };
+    // Narrow headers are crowded: the control gives way (its text truncates) rather than pushing
+    // the archive action out; the accessible label always carries the whole reason.
+    match unavailable {
+        Some(why) => el()
+            .key("compress")
+            .role("button")
+            .label(why)
+            .px(8.0)
+            .h(24.0)
+            .radius(6.0)
+            .center()
+            .min_w(0.0)
+            .shrink()
+            .child(text(why).truncate().font(type_::LABEL).color(t.text_secondary)),
+        None => el()
+            .key("compress")
+            .role("button")
+            .label(t!(s, "chat.compress"))
+            .focusable(true)
+            .press_on_return()
+            .px(8.0)
+            .h(24.0)
+            .radius(6.0)
+            .center()
+            .min_w(0.0)
+            .shrink()
+            .hover_fill(t.hover)
+            .on_press(App::start_compress)
+            .child(text(t!(s, "chat.compress")).truncate().font(type_::LABEL).color(t.text_secondary)),
+    }
+}
+
+/// The compress dialog: an optional focus topic, then the explicit yes. Compression is the one
+/// action that rewrites past context, so it is asked for; the yes ignores presses until the
+/// dialog has been up long enough to read ([`App::dialog_settled`]), opening as it does under
+/// the pointer that asked for it.
+pub fn compress_overlay(s: &App) -> Option<El> {
+    let draft = s.compress.as_ref()?;
+    let t = tok::theme(s.dark);
+    let session = draft.session_id.clone();
+    let title = s.model.session(&session).and_then(|o| o.title().map(str::to_owned)).unwrap_or_else(|| session.clone());
+    let input = input_control(&draft.edit, "compress-focus", t!(s, "chat.compress_focus_label"), s.dark)
+        .autofocus()
+        .on_edit(|s: &mut App| &mut s.compress.get_or_insert_with(Default::default).edit)
+        .on_submit(|s: &mut App, _| {
+            if s.dialog_settled() {
+                s.commit_compress();
+            }
+        });
+    let dialog = col()
+        .key("compress-dialog")
+        .role("alertdialog")
+        .label(t!(s, "chat.compress_dialog_title"))
+        .modal(true, |s: &mut App| s.compress = None)
+        .w_full()
+        .max_w(360.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .child(text(t!(s, "chat.compress_dialog_title")).font(type_::TITLE).color(t.text).wrap().w_full())
+        .child(text(title).wrap().w_full().color(t.text_secondary))
+        .child(text(t!(s, "chat.compress_dialog_body")).wrap().w_full().max_w(320.0).color(t.text_secondary))
+        .child(input)
+        .child(
+            row()
+                .gap(8.0)
+                .flex_wrap()
+                .justify_end()
+                .child(button("compress-cancel", t!(s, "chat.cancel"), s.dark, |s: &mut App| s.compress = None))
+                .child(button("compress-confirm", t!(s, "chat.compress_confirm"), s.dark, |s: &mut App| {
+                    if s.dialog_settled() {
+                        s.commit_compress();
+                    }
+                })),
+        );
+    Some(modal_overlay(dialog))
 }
 
 /// A slim notice while the connection is not ready (the session stays readable).
@@ -162,6 +256,7 @@ fn banners(s: &App, open: &OpenSession) -> Vec<El> {
                     Edit::Speed { tier } => {
                         tf!(s, "chat.setting_speed", tier = s.say(&hermes_model::models::tier_text(tier)))
                     }
+                    Edit::Compress { .. } => t!(s, "chat.compress_running").to_owned(),
                 };
                 out.push(banner("edit-working", &what, s.dark, tok::accent(3, s.dark), None));
             }

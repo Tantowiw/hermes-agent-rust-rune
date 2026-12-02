@@ -21,5 +21,13 @@
   "chat.dismiss": "Dismiss",
   "chat.plan": "Plan",
   "chat.setting_effort": "Setting the reasoning level to {{effort}}…",
-  "chat.setting_speed": "Setting the speed to {{tier}}…"
+  "chat.setting_speed": "Setting the speed to {{tier}}…",
+  "chat.compress": "Compress",
+  "chat.compress_running": "Compressing the context…",
+  "chat.compress_disabled_busy": "Compress · busy",
+  "chat.compress_disabled_loading": "Compress · loading",
+  "chat.compress_dialog_title": "Compress this session?",
+  "chat.compress_dialog_body": "The conversation so far is rewritten as a summary.\nThe session goes on from it; this cannot be undone.",
+  "chat.compress_focus_label": "Focus topic for the summary (optional)",
+  "chat.compress_confirm": "Compress"
 }

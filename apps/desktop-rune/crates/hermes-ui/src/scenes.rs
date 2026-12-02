@@ -931,6 +931,54 @@ pub fn profile_switcher(app: &mut App) {
     app.profile_menu_open = true;
 }
 
+/// The compress dialog over a session, a focus topic typed.
+pub fn compress_dialog(app: &mut App) {
+    connected(app, 12, false);
+    open(app, messages(4), json!({}));
+    app.start_compress();
+    if let Some(draft) = app.compress.as_mut() {
+        draft.edit.replace_text("bagian reconnect");
+    }
+    take(app);
+}
+
+/// A compression committed: the re-read landed and its report is a transcript notice.
+pub fn compress_result(app: &mut App) {
+    connected(app, 12, false);
+    open(app, messages(4), json!({}));
+    app.dispatch(Event::CompressSession { session_id: SESSION.into(), focus: None, request_id: "c-1".into() });
+    let mut read_tag = None;
+    for command in take(app) {
+        if let Command::Call { tag: tag @ Tag::Mutate { .. }, method: "session.mutate", .. } = command {
+            let answer = json!({"operation": "compress", "session_id": SESSION, "revision": 5, "execution_generation": 8,
+                "summary": {"noop": false, "aborted": false, "refused_would_grow": false, "fallback_used": false,
+                    "headline": "Compressed: 12 → 4 messages", "token_line": "Approx request size: ~11,028 → ~2,140 tokens",
+                    "note": null}});
+            for command in app.outbox().to_vec() {
+                if let Command::Call { tag: t @ Tag::ReadSession { .. }, .. } = command {
+                    read_tag = Some(t);
+                    let _ = command;
+                }
+            }
+            app.dispatch(Event::Answered { tag, result: Ok(answer) });
+        }
+    }
+    for command in take(app) {
+        if let Command::Call { tag: t @ Tag::ReadSession { .. }, .. } = command {
+            read_tag = Some(t);
+        }
+    }
+    if let Some(tag) = read_tag {
+        let snapshot = json!({"session_id": SESSION, "messages": [
+                {"role": "assistant", "content": "Ringkasan percakapan sejauh ini.", "row_id": 1,
+                    "display_metadata": {"compressed_summary": true}}],
+            "revision": 5, "execution_generation": 8, "running": false, "last_sequence": 101, "replay_epoch": "e1",
+            "prompts": [], "pending": [], "info": {"title": "Notes on the gateway"}});
+        app.dispatch(Event::Answered { tag, result: Ok(snapshot) });
+    }
+    take(app);
+}
+
 pub const SCENES: &[Scene] = &[
     ("light", |s| s.dark = false),
     ("dark", |s| s.dark = true),
@@ -979,6 +1027,8 @@ pub const SCENES: &[Scene] = &[
     ("queue-edit", queue_edit),
     ("queue-edit-failed", queue_edit_failed),
     ("slash-output", slash_output),
+    ("compress-dialog", compress_dialog),
+    ("compress-result", compress_result),
     ("resume-menu", resume_menu),
     ("resume-menu-filtered", resume_menu_filtered),
     ("update-available", update_available),

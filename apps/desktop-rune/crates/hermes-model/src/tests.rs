@@ -2516,3 +2516,160 @@ fn an_edit_that_changes_how_the_connection_in_use_is_dialed_dials_it_again() {
     step(&mut state, Event::Gateway { epoch, event: GatewayEvent::Status(Status::Ready) });
     assert_eq!(state.status, None);
 }
+
+// ── compress ────────────────────────────────────────────────────────────────
+
+fn compress(state: &mut State, focus: Option<&str>, request_id: &str) -> Vec<Command> {
+    step(
+        state,
+        Event::CompressSession {
+            session_id: "s1".into(),
+            focus: focus.map(str::to_owned),
+            request_id: request_id.into(),
+        },
+    )
+}
+
+fn committed_compress() -> Value {
+    json!({"operation": "compress", "session_id": "s1", "revision": 5, "execution_generation": 8,
+        "summary": {"noop": false, "aborted": false, "refused_would_grow": false, "fallback_used": false,
+            "headline": "Compressed: 12 → 4 messages", "token_line": "Approx request size: ~11,028 → ~2,140 tokens",
+            "note": null}})
+}
+
+fn compress_notices(state: &State) -> Vec<String> {
+    state
+        .session("s1")
+        .expect("open")
+        .transcript
+        .rows
+        .iter()
+        .filter_map(|r| match &r.entry {
+            Entry::Notice { kind, text } if kind == "compress" => Some(text.english()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn compress_is_fenced_by_revision_and_generation_and_a_commit_re_reads_then_reports() {
+    let mut state = open_for_edits();
+    let out = compress(&mut state, Some("bagian awal"), "req-c1");
+    let (tag, params) = mutate_call(&out);
+    assert_eq!(
+        params,
+        json!({"session_id": "s1", "request_id": "req-c1", "expected_revision": 4, "expected_generation": 8,
+            "operation": "compress", "payload": {"focus": "bagian awal"}}),
+        "compress fences the generation too: the owner refuses it while a turn runs"
+    );
+    assert_eq!(edit_state(&state), Some(EditState::Working));
+
+    // The commit rewrites the stored history: the transcript is re-read, and the report rides
+    // along until the read lands it (a notice pushed before the read would not survive it).
+    let out = step(&mut state, Event::Answered { tag, result: Ok(committed_compress()) });
+    assert_eq!(edit_state(&state), None, "answered: the banner is done");
+    assert!(compress_notices(&state).is_empty(), "nothing shown before the re-read lands");
+    let (read_tag, _) = call_tag_pair(&out, "session.resume");
+    let snapshot = json!({"session_id": "s1", "messages": [
+            {"role": "assistant", "content": "Ringkasan percakapan.", "row_id": 1}],
+        "revision": 5, "execution_generation": 8, "running": false, "last_sequence": 11,
+        "replay_epoch": "e1", "info": {"title": "Awal"}, "prompts": [], "pending": []});
+    step(&mut state, Event::Answered { tag: read_tag, result: Ok(snapshot) });
+    let notices = compress_notices(&state);
+    assert_eq!(notices.len(), 1, "the report is a transcript notice after the re-read");
+    assert!(notices[0].contains("Compressed: 12 → 4 messages"), "{:?}", notices[0]);
+    assert!(notices[0].contains("~2,140 tokens"), "the token line rides along: {:?}", notices[0]);
+    assert_eq!(state.session("s1").map(|o| o.revision), Some(Some(5)));
+}
+
+/// The `session.resume` of a read the compress commit asked for: tag and params.
+fn call_tag_pair(commands: &[Command], method: &str) -> (Tag, Value) {
+    commands
+        .iter()
+        .find_map(|c| match c {
+            Command::Call { tag, method: m, params } if *m == method => Some((tag.clone(), params.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {method} in {commands:?}"))
+}
+
+#[test]
+fn compress_noop_and_preview_report_without_a_re_read_and_write_nothing() {
+    for (answer, want) in [
+        (
+            json!({"operation": "compress", "session_id": "s1", "status": "noop",
+            "summary": {"noop": true, "aborted": false, "refused_would_grow": false, "fallback_used": false,
+                "headline": "No changes from compression: 4 messages",
+                "token_line": "Approx request size: ~11,028 tokens (unchanged)", "note": null}}),
+            "No changes from compression",
+        ),
+        (
+            json!({"operation": "compress", "session_id": "s1", "status": "preview",
+            "lines": ["4 messages would be compressed", "head 2, tail 2"], "head_count": 2, "tail_count": 2,
+            "message_count": 4}),
+            "would be compressed",
+        ),
+    ] {
+        let mut state = open_for_edits();
+        let (tag, _) = mutate_call(&compress(&mut state, None, "req-c"));
+        let out = step(&mut state, Event::Answered { tag, result: Ok(answer) });
+        assert!(
+            out.iter().all(|c| !matches!(c, Command::Call { method: "session.resume", .. })),
+            "nothing was written, so nothing is re-read: {out:?}"
+        );
+        let notices = compress_notices(&state);
+        assert!(notices.iter().any(|n| n.contains(want)), "{want}: {notices:?}");
+        assert_eq!(state.session("s1").map(|o| o.revision), Some(Some(4)), "the revision did not move");
+    }
+}
+
+#[test]
+fn compress_whose_answer_is_unknown_retries_as_the_same_request_never_twice() {
+    let mut state = open_for_edits();
+    let (tag, first) = mutate_call(&compress(&mut state, None, "req-c1"));
+    step(&mut state, Event::Answered { tag, result: Err(Failure::new("the connection dropped")) });
+    // Asked again while unknown: an exact retry — compressing twice would cost a second summary.
+    let (_, again) = mutate_call(&compress(&mut state, None, "req-c2"));
+    assert_eq!(again["request_id"], first["request_id"], "same request id, same fences");
+    assert_eq!(again["expected_revision"], first["expected_revision"]);
+}
+
+#[test]
+fn compress_refused_is_not_retried_for_the_user_and_explains_in_words() {
+    for (reason, name) in [("session_busy", "edit.busy"), ("revision_conflict", "edit.revision_conflict")] {
+        let mut state = open_for_edits();
+        let (tag, _) = mutate_call(&compress(&mut state, None, "req-c"));
+        let out = step(&mut state, Event::Answered { tag, result: Err(refusal(reason, 7, 9)) });
+        assert!(out.is_empty(), "re-running a compression is a second summary: never automatic. {out:?}");
+        let Some(EditState::Failed(why)) = edit_state(&state) else { panic!("{reason}: no failure shown") };
+        assert_eq!(why.name(), Some(name), "{reason}");
+    }
+    // The fences the refusal named are adopted: the user's next attempt presents them.
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&compress(&mut state, None, "req-c"));
+    step(&mut state, Event::Answered { tag, result: Err(refusal("revision_conflict", 7, 9)) });
+    let (_, next) = mutate_call(&compress(&mut state, None, "req-c2"));
+    assert_eq!((next["expected_revision"].as_i64(), next["expected_generation"].as_i64()), (Some(7), Some(9)));
+}
+
+#[test]
+fn a_compress_committed_elsewhere_re_reads_the_open_session() {
+    let mut state = open_for_edits();
+    let out = step(&mut state, event("session.updated", "s1", None, json!({"revision": 5, "operation": "compress"})));
+    call_tag_pair(&out, "session.resume");
+    // Any other operation does not.
+    let out = step(&mut state, event("session.updated", "s1", None, json!({"revision": 6, "operation": "rename"})));
+    assert!(out.iter().all(|c| !matches!(c, Command::Call { method: "session.resume", .. })), "{out:?}");
+}
+
+#[test]
+fn an_aborted_compress_reports_without_a_re_read() {
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&compress(&mut state, None, "req-c"));
+    let answer = json!({"operation": "compress", "session_id": "s1", "status": "aborted",
+        "summary": {"noop": false, "aborted": true, "refused_would_grow": false, "fallback_used": false,
+            "headline": "Compression aborted", "token_line": null, "note": "the summary could not be written"}});
+    let out = step(&mut state, Event::Answered { tag, result: Ok(answer) });
+    assert!(out.iter().all(|c| !matches!(c, Command::Call { method: "session.resume", .. })), "{out:?}");
+    assert!(compress_notices(&state).iter().any(|n| n.contains("aborted")), "{:?}", compress_notices(&state));
+}
