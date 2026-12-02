@@ -26,6 +26,7 @@
   "chat.compress_running": "Compressing the context…",
   "chat.compress_disabled_busy": "Compress · busy",
   "chat.compress_disabled_loading": "Compress · loading",
+  "chat.compress_disabled_working": "Compressing…",
   "chat.compress_dialog_title": "Compress this session?",
   "chat.compress_dialog_body": "The conversation so far is rewritten as a summary.\nThe session goes on from it; this cannot be undone.",
   "chat.compress_focus_label": "Focus topic for the summary (optional)",

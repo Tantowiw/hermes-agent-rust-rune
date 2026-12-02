@@ -636,12 +636,7 @@ impl Worker {
             | Command::After { .. }
             | Command::OpenDownload { .. } => return,
             Command::Call { tag, method, params } => {
-                // A compression is one LLM round-trip per chunk of history: it can outlive the
-                // default two minutes on a long session. The request stays retained either way,
-                // so a timeout is a lost answer, never a second compression.
-                let compressing =
-                    method == "session.mutate" && params.get("operation").and_then(|o| o.as_str()) == Some("compress");
-                let timeout = if compressing { Timeout::After(10 * 60_000) } else { Timeout::Default };
+                let timeout = call_timeout(method, &params);
                 let (id, out) = conn.gateway.call(now, method, params, timeout);
                 // Before `apply`: an answer can already be in `out` (not connected).
                 conn.tags.insert(id, tag);
@@ -923,3 +918,16 @@ fn unusable(entry: &Value) -> Option<Text> {
 
 #[cfg(test)]
 mod tests;
+
+/// How long a call may wait for its answer. A compression is one LLM round-trip per chunk of
+/// history: it can outlive the default two minutes on a long session, and the owner's own summary
+/// ceiling is ten minutes, so the client gives up a minute after that, the same point as Electron
+/// (`SESSION_COMPRESS_TIMEOUT_MS`) and the CLI. The request stays retained either way, so a
+/// timeout is a lost answer, never a second compression.
+fn call_timeout(method: &str, params: &Value) -> Timeout {
+    let compressing =
+        method == "session.mutate" && params.get("operation").and_then(|o| o.as_str()) == Some("compress");
+    if compressing { Timeout::After(COMPRESS_TIMEOUT_MS) } else { Timeout::Default }
+}
+
+const COMPRESS_TIMEOUT_MS: u64 = 11 * 60_000;

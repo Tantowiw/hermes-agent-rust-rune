@@ -844,7 +844,7 @@ fn operate(
     let id = sid.to_owned();
     rt.update(move |s, _| {
         let request_id = hermes_native::bridge::new_id();
-        s.dispatch(hermes_model::Event::CompressSession { session_id: id, focus: None, request_id });
+        s.dispatch(hermes_model::Event::CompressSession { session_id: id, focus: None, literal: false, request_id });
     });
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(120)

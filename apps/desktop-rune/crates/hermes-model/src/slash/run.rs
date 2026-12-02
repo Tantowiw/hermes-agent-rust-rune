@@ -137,7 +137,17 @@ fn act(
         // (`--preview`, `here [N]`). One entry point with the header dialog and Fase 3's Bot Chat:
         // `edits::compress`.
         Action::Compress => {
-            edits::compress(state, session_id, (!arg.is_empty()).then_some(arg), input_id.to_owned(), out);
+            let line = format!("/compress {arg}").trim_end().to_owned();
+            edits::compress(state, session_id, (!arg.is_empty()).then_some(arg), false, input_id.to_owned(), out);
+            // Not sent (a turn runs, the session is not read): the line stays for another try,
+            // what was typed after the command is not lost with it.
+            let refused =
+                state.open.get(session_id).and_then(|o| o.edit.as_ref()).is_some_and(|p| {
+                    matches!((&p.edit, &p.state), (Edit::Compress { .. }, edits::EditState::Failed(_)))
+                });
+            if refused && depth == 0 && state.drafts.get(session_id).is_none_or(|d| d.trim().is_empty()) {
+                state.drafts.insert(session_id.to_owned(), line);
+            }
         }
         // The view's, never reached from here (see `try_run`).
         Action::Skin => {}

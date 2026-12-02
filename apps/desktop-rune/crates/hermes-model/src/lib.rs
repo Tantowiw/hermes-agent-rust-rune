@@ -675,10 +675,12 @@ pub enum Event {
         request_id: String,
     },
     /// Compress the session's context. `focus`: the raw argument string the owner parses itself
-    /// (`None`: no focus). `request_id`: a fresh id the app made for this edit.
+    /// (`None`: no focus), or, with `literal`, a topic typed into a field that must never be read
+    /// as a flag. `request_id`: a fresh id the app made for this edit.
     CompressSession {
         session_id: String,
         focus: Option<String>,
+        literal: bool,
         request_id: String,
     },
     /// Read the model catalog (`session_id`: for that session's own selection).
@@ -1111,10 +1113,11 @@ impl fmt::Debug for Event {
                 .field("archived", archived)
                 .field("request_id", request_id)
                 .finish(),
-            Event::CompressSession { session_id, focus, request_id } => f
+            Event::CompressSession { session_id, focus, literal, request_id } => f
                 .debug_struct("CompressSession")
                 .field("session_id", session_id)
                 .field("focus", &focus.as_ref().map(|f| Len(f)))
+                .field("literal", literal)
                 .field("request_id", request_id)
                 .finish(),
             Event::LoadModelOptions { session_id } => {
@@ -1348,8 +1351,8 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         Event::ArchiveSession { session_id, archived, request_id } => {
             edits::start(state, &session_id, Edit::Archive { archived }, request_id, &mut out);
         }
-        Event::CompressSession { session_id, focus, request_id } => {
-            edits::compress(state, &session_id, focus, request_id, &mut out);
+        Event::CompressSession { session_id, focus, literal, request_id } => {
+            edits::compress(state, &session_id, focus, literal, request_id, &mut out);
         }
         Event::LoadModelOptions { session_id } => edits::load_options(state, session_id, &mut out),
         Event::SelectModel { session_id, model, provider, request_id } => {
@@ -1636,6 +1639,10 @@ fn live(state: &mut State, frame: EventFrame, out: &mut Vec<Command>) {
             let revision = payload.get("revision").and_then(Value::as_i64);
             // An update older than what this client already has changes nothing.
             if revision.is_none() || revision >= open.revision {
+                // A compression's own commit is announced before its answer and again on a replay:
+                // only a revision this client has not seen yet is news (a read for one it has
+                // already read would rebuild the rows and drop the report's notice).
+                let newer = revision.is_some_and(|r| open.revision.is_none_or(|have| r > have));
                 open.revision = revision.or(open.revision);
                 if let Some(revision) = revision {
                     // Another client's (or the boundary's) edit at a newer revision settles every
@@ -1653,8 +1660,11 @@ fn live(state: &mut State, frame: EventFrame, out: &mut Vec<Command>) {
                 // A compression committed anywhere rewrites the stored history: re-read. The
                 // mutation's own answer asks for the same read; a second one is cheap and the
                 // ordering (event before answer, answer lost) stays correct either way.
-                if payload.get("operation").and_then(Value::as_str) == Some("compress") && revision.is_some() {
-                    reread = true;
+                if payload.get("operation").and_then(Value::as_str) == Some("compress") {
+                    if let Some(revision) = revision {
+                        edits::compress_committed(open, revision);
+                    }
+                    reread = newer;
                 }
             }
         }
@@ -1827,6 +1837,12 @@ fn adopt_snapshot(open: &mut OpenSession, snapshot: &Value) {
             .and_then(|p| p.get("admission_id")?.as_str());
         open.transcript.adopt(messages, running == Some(true), started);
         open.stale = false;
+        // A committed compression's report lands with the read that rebuilt the rows: a snapshot
+        // without messages (a resume while a turn runs) leaves it for the next one.
+        if let Some(report) = open.compress_report.take() {
+            open.version += 1;
+            open.transcript.notice("compress", Text::raw(report));
+        }
     }
     if let Some(info) = snapshot.get("info") {
         merge(&mut open.info, info);
@@ -1863,10 +1879,6 @@ fn adopt_snapshot(open: &mut OpenSession, snapshot: &Value) {
                 })
             })
             .collect();
-    }
-    if let Some(report) = open.compress_report.take() {
-        open.version += 1;
-        open.transcript.notice("compress", Text::raw(report));
     }
 }
 

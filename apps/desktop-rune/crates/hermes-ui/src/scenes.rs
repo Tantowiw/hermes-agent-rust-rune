@@ -946,7 +946,12 @@ pub fn compress_dialog(app: &mut App) {
 pub fn compress_result(app: &mut App) {
     connected(app, 12, false);
     open(app, messages(4), json!({}));
-    app.dispatch(Event::CompressSession { session_id: SESSION.into(), focus: None, request_id: "c-1".into() });
+    app.dispatch(Event::CompressSession {
+        session_id: SESSION.into(),
+        focus: None,
+        literal: false,
+        request_id: "c-1".into(),
+    });
     let mut read_tag = None;
     for command in take(app) {
         if let Command::Call { tag: tag @ Tag::Mutate { .. }, method: "session.mutate", .. } = command {
@@ -957,7 +962,6 @@ pub fn compress_result(app: &mut App) {
             for command in app.outbox().to_vec() {
                 if let Command::Call { tag: t @ Tag::ReadSession { .. }, .. } = command {
                     read_tag = Some(t);
-                    let _ = command;
                 }
             }
             app.dispatch(Event::Answered { tag, result: Ok(answer) });

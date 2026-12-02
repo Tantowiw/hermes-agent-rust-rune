@@ -557,14 +557,24 @@ fn a_typed_compress_is_a_fenced_mutation_never_a_prompt() {
 #[test]
 fn a_compress_without_a_focus_and_its_alias_send_an_empty_payload() {
     let mut state = session(Some(catalog_json()));
-    for line in ["/compress", "/compact"] {
-        let out = send(&mut state, line, "i1");
-        let (_, params) = call(&out, "session.mutate");
-        assert_eq!((params["operation"].as_str(), &params["payload"]), (Some("compress"), &json!({})));
-        // The one in flight is retried exactly rather than compressing twice.
-        let edit = crate::edits::Edit::Compress { focus: None };
-        assert!(state.session("s1").expect("open").edit.as_ref().is_some_and(|p| p.edit == edit));
-    }
+    let out = send(&mut state, "/compress", "i1");
+    let (_, params) = call(&out, "session.mutate");
+    assert_eq!((params["operation"].as_str(), &params["payload"]), (Some("compress"), &json!({})));
+    let edit = crate::edits::Edit::Compress { focus: None, literal: false };
+    assert!(state.session("s1").expect("open").edit.as_ref().is_some_and(|p| p.edit == edit));
+    // The alias is the same command: while the first is unanswered a second one sends nothing
+    // (it would summarise the summary), whichever name it comes by.
+    let out = send(&mut state, "/compact", "i2");
+    assert!(out.iter().all(|c| !matches!(c, Command::Call { method: "session.mutate", .. })), "{out:?}");
+}
+
+#[test]
+fn a_compress_that_cannot_be_sent_keeps_the_line_the_user_typed() {
+    let mut state = session(Some(catalog_json()));
+    state.open.get_mut("s1").expect("open").running = true;
+    let out = send(&mut state, "/compress fokus ringkasan", "i1");
+    assert!(out.iter().all(|c| !matches!(c, Command::Call { method: "session.mutate", .. })), "{out:?}");
+    assert_eq!(state.drafts.get("s1").map(String::as_str), Some("/compress fokus ringkasan"));
 }
 
 #[test]

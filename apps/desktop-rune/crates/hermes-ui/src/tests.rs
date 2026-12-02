@@ -1578,6 +1578,7 @@ fn every_button_says_what_it_is_by_role_and_name() {
 }
 
 mod compose;
+mod compress;
 mod languages;
 mod models;
 mod profiles;

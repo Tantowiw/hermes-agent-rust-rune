@@ -298,7 +298,24 @@ impl App {
         self.sync_connection_form();
         self.models_ui.sync(&self.model);
         self.profiles_ui.sync(&self.model);
-        // A destructive question: the one up now, or none.
+        self.prune_compress();
+        self.note_dialog();
+    }
+
+    /// The compress dialog goes when what it asks can no longer be done: its session is gone (a
+    /// connection change), a turn started (the owner refuses it then) or it is not read.
+    fn prune_compress(&mut self) {
+        let Some(draft) = &self.compress else { return };
+        if self.model.session(&draft.session_id).is_none_or(|o| o.running || o.revision.is_none()) {
+            self.compress = None;
+        }
+    }
+
+    /// Notice which question is on screen (a destructive one, or none), starting its wait when a
+    /// different one comes up. Everything that opens or closes one calls this, not only
+    /// [`App::dispatch`]: a dialog opened by a press has no event to be noticed by, and one closed
+    /// and opened again must wait again.
+    fn note_dialog(&mut self) {
         let dialog = self.confirming();
         if dialog != self.dialog_id {
             self.dialog_since = dialog.is_some().then_some(self.clock);
@@ -564,7 +581,7 @@ impl App {
         self.close_popover();
         self.attach_error = None;
         self.rename = None;
-        self.compress = None;
+        self.close_compress();
         self.menu = Menu::Closed;
         self.show_sessions = false;
         self.dispatch(Event::OpenSession { session_id: session_id.to_owned() });
@@ -618,9 +635,17 @@ impl App {
             return;
         }
         self.compress = Some(CompressDraft { session_id: open.session_id.clone(), edit: TextEdit::default() });
+        self.note_dialog();
     }
 
-    /// Send the compression; the focus is the raw argument string the owner parses itself.
+    /// Close the compress dialog without sending anything.
+    pub fn close_compress(&mut self) {
+        self.compress = None;
+        self.note_dialog();
+    }
+
+    /// Send the compression; the focus is a topic typed into the field, so it goes as the literal
+    /// topic: text like "--preview" or "here" must not be read as the slash command's options.
     pub fn commit_compress(&mut self) {
         let Some(draft) = self.compress.take() else { return };
         let focus = draft.edit.text.trim().to_owned();
@@ -628,6 +653,7 @@ impl App {
         self.dispatch(Event::CompressSession {
             session_id: draft.session_id,
             focus: (!focus.is_empty()).then_some(focus),
+            literal: true,
             request_id,
         });
     }

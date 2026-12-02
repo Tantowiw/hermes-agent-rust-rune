@@ -55,11 +55,13 @@ pub enum Edit {
     Speed {
         tier: String,
     },
-    /// Compress the session's context (`/compress`; `focus` is the raw argument string, which the
-    /// owner parses the way every native surface does: `--preview` stays read-only, `here [N]` is
-    /// a boundary). The one sanctioned exception to the cached-prefix rule.
+    /// Compress the session's context. `focus` is the raw `/compress` argument string, which the
+    /// owner parses the way every native surface does (`--preview` stays read-only, `here [N]` is
+    /// a boundary), unless `literal`: then it is a topic typed into a field, which must never be
+    /// read as a flag or a boundary. The one sanctioned exception to the cached-prefix rule.
     Compress {
         focus: Option<String>,
+        literal: bool,
     },
 }
 
@@ -76,6 +78,10 @@ impl Edit {
         }
     }
 
+    fn is_compress(&self) -> bool {
+        matches!(self, Edit::Compress { .. })
+    }
+
     /// Re-applying it is harmless, so the owner's fence refusal is retried once at fresh fences.
     fn is_value_pick(&self) -> bool {
         matches!(self, Edit::Model { .. } | Edit::Reasoning { .. })
@@ -84,7 +90,7 @@ impl Edit {
     /// Whether the owner fences it on the execution generation too (a pick that changes what the
     /// next turn runs with; a compression, which the owner refuses while a turn runs).
     fn fences_generation(&self) -> bool {
-        self.is_value_pick() || matches!(self, Edit::Compress { .. })
+        self.is_value_pick() || self.is_compress()
     }
 
     fn payload(&self) -> Value {
@@ -94,9 +100,13 @@ impl Edit {
             Edit::Model { model, provider } => json!({"model": model, "provider": provider}),
             Edit::Reasoning { effort } => json!({"effort": effort}),
             Edit::Speed { tier } => json!({"tier": tier}),
-            // The raw `/compress` argument string under `focus` (`compress_request` parses it
-            // the way Ink and Electron send it); no focus is an empty payload.
-            Edit::Compress { focus } => match focus {
+            // A `focus`-only payload is the raw `/compress` argument string (`compress_request`
+            // parses it the way Ink and Electron send it). A topic from a field names the other
+            // options too, which makes the owner take `focus` as the literal topic.
+            Edit::Compress { focus, literal } => match focus {
+                Some(focus) if !focus.is_empty() && *literal => {
+                    json!({"focus": focus, "preview": false, "partial": false, "keep_last": 2})
+                }
                 Some(focus) if !focus.is_empty() => json!({"focus": focus}),
                 _ => json!({}),
             },
@@ -159,6 +169,8 @@ pub(crate) struct Retained {
     /// An exact retry may re-present it (retired by another edit or a newer revision; its answer
     /// is still read when it comes).
     replayable: bool,
+    /// Sent and not answered yet.
+    in_flight: bool,
 }
 
 impl std::fmt::Debug for Retained {
@@ -252,13 +264,25 @@ pub(crate) fn start(state: &mut State, session_id: &str, edit: Edit, request_id:
     let Some(revision) = open.revision else {
         return fail(open, msg!("edit.loading"));
     };
+    if edit.is_compress() {
+        // One compression at a time: a second request while one is unanswered would summarise the
+        // summary (or be refused, the owner being busy with the first).
+        if open.retained.iter().any(|r| r.edit.is_compress() && r.in_flight) {
+            return;
+        }
+        // The owner refuses it while a turn runs: say so rather than send what cannot work.
+        if open.running {
+            return fail(open, msg!("edit.busy"));
+        }
+    }
     let generation = edit.fences_generation().then_some(open.execution_generation);
     if generation == Some(None) {
         return fail(open, msg!("edit.not_connected"));
     }
     // Only the very next control may retry an ambiguous one: every other request of the session
     // can no longer be replayed. The same edit still unanswered keeps its request id and fences.
-    for r in open.retained.iter_mut().filter(|r| !(r.edit == edit && r.confirm.is_none())) {
+    // A compression waiting for an exact retry stays: another edit does not say it did not apply.
+    for r in open.retained.iter_mut().filter(|r| !(r.edit == edit && r.confirm.is_none()) && !r.edit.is_compress()) {
         r.replayable = false;
     }
     let retained = match open.retained.iter().find(|r| r.replayable && r.edit == edit && r.confirm.is_none()) {
@@ -272,6 +296,7 @@ pub(crate) fn start(state: &mut State, session_id: &str, edit: Edit, request_id:
                 confirm: None,
                 retried: false,
                 replayable: true,
+                in_flight: false,
             };
             open.retained.push(r.clone());
             r
@@ -301,6 +326,7 @@ pub(crate) fn confirm(state: &mut State, session_id: &str, request_id: String, o
         confirm: Some(ask.token),
         retried: false,
         replayable: true,
+        in_flight: false,
     };
     open.retained.push(retained.clone());
     send(open, epoch, session_id, retained, out);
@@ -315,6 +341,9 @@ pub(crate) fn decline(state: &mut State, session_id: &str) {
 }
 
 fn send(open: &mut OpenSession, epoch: u64, session_id: &str, retained: Retained, out: &mut Vec<Command>) {
+    if let Some(r) = open.retained.iter_mut().find(|r| r.request_id == retained.request_id) {
+        r.in_flight = true;
+    }
     open.edit = Some(PendingEdit { edit: retained.edit.clone(), state: EditState::Working });
     open.version += 1;
     let tag = Tag::Mutate { epoch, session_id: session_id.to_owned(), request_id: retained.request_id.clone() };
@@ -358,6 +387,7 @@ pub(crate) fn answered(
                     expected_generation: generation,
                     retried: true,
                     replayable: true,
+                    in_flight: false,
                     ..retained
                 };
                 open.retained.push(again.clone());
@@ -372,6 +402,7 @@ pub(crate) fn answered(
         }
         // No answer: whether it applied is unknown, so the request stays for an exact retry.
         Err(failure @ Failure { code: None, .. }) => {
+            open.retained[index].in_flight = false;
             let edit = open.retained[index].edit.clone();
             let current = open.edit.as_ref().is_some_and(|p| p.edit == edit);
             if !open.retained[index].replayable {
@@ -450,6 +481,7 @@ fn refusal_text(reason: &str, message: &str) -> Text {
         "revision_conflict" => msg!("edit.revision_conflict").into(),
         "stale_generation" => msg!("edit.stale_generation").into(),
         "session_busy" => msg!("edit.busy").into(),
+        "unsupported_compress_options" => msg!("edit.compress_unsupported").into(),
         _ if !message.is_empty() => Text::raw(message),
         _ => msg!("edit.refused").into(),
     }
@@ -471,14 +503,26 @@ fn compress_lines(answer: &Value) -> Vec<String> {
 /// What a compress answer means for the transcript. A committed compression replaces the stored
 /// history, so the session is re-read and the report rides `open.compress_report` until the read
 /// lands it as a notice (a re-read rebuilds the rows; a notice pushed now would not survive it).
-/// `preview` and `noop` write nothing: their report is a notice at once. `aborted` is the owner's
-/// own word in the summary (Electron renders it as a failure; the words say what happened).
-fn compress_applied(state: &mut State, session_id: &str, answer: &Value, out: &mut Vec<Command>) {
+/// `preview` and `noop` write nothing: their report is a notice at once. An aborted compression
+/// (the owner answers `noop` with `summary.aborted`) changed nothing and is a failure, with the
+/// owner's own reason (Electron renders it as an error too).
+fn compress_applied(state: &mut State, session_id: &str, answer: &Value, shown: Option<Edit>, out: &mut Vec<Command>) {
     let status = answer.get("status").and_then(Value::as_str).unwrap_or_default();
+    let aborted = answer.get("summary").and_then(|s| s.get("aborted")).and_then(Value::as_bool) == Some(true)
+        || status == "aborted";
     let committed =
         answer.get("revision").and_then(Value::as_i64).is_some() && !matches!(status, "preview" | "noop" | "aborted");
     let report = compress_lines(answer).join("\n");
     let Some(open) = state.open.get_mut(session_id) else { return };
+    if aborted {
+        // Only the compression the view still shows is failed by it; the owner's words say why.
+        if let Some(edit) = shown {
+            let why = if report.is_empty() { msg!("edit.refused").into() } else { Text::raw(report) };
+            open.edit = Some(PendingEdit { edit, state: EditState::Failed(why) });
+        }
+        open.version += 1;
+        return;
+    }
     if report.is_empty() && !committed {
         return;
     }
@@ -501,10 +545,11 @@ pub(crate) fn compress(
     state: &mut State,
     session_id: &str,
     focus: Option<String>,
+    literal: bool,
     request_id: String,
     out: &mut Vec<Command>,
 ) {
-    start(state, session_id, Edit::Compress { focus }, request_id, out);
+    start(state, session_id, Edit::Compress { focus, literal }, request_id, out);
 }
 
 fn applied(state: &mut State, session_id: &str, retained: Retained, answer: &Value, out: &mut Vec<Command>) {
@@ -549,7 +594,9 @@ fn applied(state: &mut State, session_id: &str, retained: Retained, answer: &Val
         },
         // Answered by `speed_answered`, never as a mutation.
         Edit::Speed { .. } => {}
-        Edit::Compress { .. } => compress_applied(state, session_id, answer, out),
+        Edit::Compress { focus, literal } => {
+            compress_applied(state, session_id, answer, shown.then_some(Edit::Compress { focus, literal }), out);
+        }
         Edit::Model { model, provider } => match answer.get("status").and_then(Value::as_str) {
             // The answer to a pick a newer one replaced: confirming or waiting on it would undo
             // the newer pick.
@@ -608,10 +655,26 @@ fn model_asked(open: &mut OpenSession, was_confirmed: bool, answer: &Value, pick
 }
 
 /// A newer revision settles every older request: it applied before, or can only be refused, and
-/// replaying its id would return a stale receipt for a later, equal edit.
+/// replaying its id would return a stale receipt for a later, equal edit. A compression is the
+/// exception: it is not idempotent (a second one summarises the summary), and the owner publishes
+/// its own commit's `session.updated` before it answers, so a newer revision may be that very
+/// commit. Only the same id makes the owner answer from its receipt instead of compressing again;
+/// Electron keeps a compression for an exact retry the same way.
 pub(crate) fn supersede(open: &mut OpenSession, revision: i64) {
-    for r in open.retained.iter_mut().filter(|r| r.expected_revision < revision) {
+    for r in open.retained.iter_mut().filter(|r| r.expected_revision < revision && !r.edit.is_compress()) {
         r.replayable = false;
+    }
+}
+
+/// A compression was committed at `revision` (its `session.updated`). A compression this client
+/// is still asking about as failed (no answer came) is over: the commit either is that one or
+/// moved the session past it, so "try again" would only summarise the summary.
+pub(crate) fn compress_committed(open: &mut OpenSession, revision: i64) {
+    let failed = matches!(&open.edit, Some(PendingEdit { edit, state: EditState::Failed(_) }) if edit.is_compress());
+    if failed && open.retained.iter().any(|r| r.edit.is_compress() && r.expected_revision < revision) {
+        open.edit = None;
+        open.retained.retain(|r| !r.edit.is_compress());
+        open.version += 1;
     }
 }
 

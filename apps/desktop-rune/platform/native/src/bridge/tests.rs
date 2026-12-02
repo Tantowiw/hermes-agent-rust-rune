@@ -850,3 +850,11 @@ fn the_browser_is_asked_only_for_web_pages_and_a_timer_wakes_the_model_once() {
     assert_eq!(results.len(), 2);
     assert!(results.contains(&(1, false)) && results.contains(&(2, true)), "{results:?}");
 }
+
+#[test]
+fn only_a_compression_waits_the_long_timeout_and_it_waits_as_long_as_electron_and_the_cli() {
+    let compress = json!({"operation": "compress", "payload": {}});
+    assert_eq!(call_timeout("session.mutate", &compress), Timeout::After(660_000));
+    assert_eq!(call_timeout("session.mutate", &json!({"operation": "rename"})), Timeout::Default);
+    assert_eq!(call_timeout("session.resume", &compress), Timeout::Default);
+}

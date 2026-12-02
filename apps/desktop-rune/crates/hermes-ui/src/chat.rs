@@ -28,6 +28,11 @@ fn empty_pane(s: &App, cx: &mut Cx<App>) -> El {
 
 fn session_pane(s: &App, open: &OpenSession, cx: &mut Cx<App>) -> El {
     let mut out = col().w_full().h_full().child(header(s, open));
+    if s.compact() {
+        out = out.child(
+            row().key("session-actions").w_full().px(16.0).pb(6.0).justify_end().child(compress_control(s, open)),
+        );
+    }
     if let Some(banner) = connection_banner(s) {
         out = out.child(banner);
     }
@@ -93,28 +98,31 @@ fn header(s: &App, open: &OpenSession) -> El {
         }
     };
     let model = s.current_model().map_or_else(|| t!(s, "chat.model").to_owned(), |(m, _)| m);
-    bar.child(
-        el().key("model-pill")
-            .role("button")
-            .label(tf!(s, "chat.model_label", model = model))
-            .focusable(true)
-            .press_on_return()
-            .px(10.0)
-            .h(28.0)
-            .max_w(if s.compact() { 100.0 } else { 180.0 })
-            // It gives way before the title's room is gone (its name truncates).
-            .min_w(0.0)
-            .shrink()
-            .radius(14.0)
-            .center_y()
-            .fill(t.control_off)
-            .hover_fill(t.hover)
-            .on_press(App::toggle_model_menu)
-            .child(text(tf!(s, "chat.model_pill", model = model)).truncate().font(type_::LABEL).color(t.text)),
-    )
-    .child(link("archive", t!(s, "chat.archive"), s.dark, App::archive_active))
-    .child(compress_control(s, open))
-    .align_y(Align::Center)
+    let bar = bar
+        .child(
+            el().key("model-pill")
+                .role("button")
+                .label(tf!(s, "chat.model_label", model = model))
+                .focusable(true)
+                .press_on_return()
+                .px(10.0)
+                .h(28.0)
+                .max_w(if s.compact() { 100.0 } else { 180.0 })
+                // It gives way before the title's room is gone (its name truncates).
+                .min_w(0.0)
+                .shrink()
+                .radius(14.0)
+                .center_y()
+                .fill(t.control_off)
+                .hover_fill(t.hover)
+                .on_press(App::toggle_model_menu)
+                .child(text(tf!(s, "chat.model_pill", model = model)).truncate().font(type_::LABEL).color(t.text)),
+        )
+        .child(link("archive", t!(s, "chat.archive"), s.dark, App::archive_active))
+        .align_y(Align::Center);
+    // Narrow, the header has no room left for another action (the title is what gives way, down
+    // to nothing): the compress action gets a row of its own below it, see `session_pane`.
+    if s.compact() { bar } else { bar.child(compress_control(s, open)) }
 }
 
 /// The header's compress action. Compression rewrites the session's stored history, so it is
@@ -123,7 +131,11 @@ fn header(s: &App, open: &OpenSession) -> El {
 /// button that would fail.
 fn compress_control(s: &App, open: &OpenSession) -> El {
     let t = tok::theme(s.dark);
-    let unavailable = if open.running {
+    let compressing =
+        matches!(&open.edit, Some(p) if matches!(p.edit, Edit::Compress { .. }) && p.state == EditState::Working);
+    let unavailable = if compressing {
+        Some(t!(s, "chat.compress_disabled_working"))
+    } else if open.running {
         Some(t!(s, "chat.compress_disabled_busy"))
     } else if open.revision.is_none() {
         Some(t!(s, "chat.compress_disabled_loading"))
@@ -137,6 +149,7 @@ fn compress_control(s: &App, open: &OpenSession) -> El {
             .key("compress")
             .role("button")
             .label(why)
+            .disabled(true)
             .px(8.0)
             .h(24.0)
             .radius(6.0)
@@ -172,6 +185,7 @@ pub fn compress_overlay(s: &App) -> Option<El> {
     let session = draft.session_id.clone();
     let title = s.model.session(&session).and_then(|o| o.title().map(str::to_owned)).unwrap_or_else(|| session.clone());
     let input = input_control(&draft.edit, "compress-focus", t!(s, "chat.compress_focus_label"), s.dark)
+        .placeholder(t!(s, "chat.compress_focus_label"), t.text_secondary)
         .autofocus()
         .on_edit(|s: &mut App| &mut s.compress.get_or_insert_with(Default::default).edit)
         .on_submit(|s: &mut App, _| {
@@ -183,7 +197,7 @@ pub fn compress_overlay(s: &App) -> Option<El> {
         .key("compress-dialog")
         .role("alertdialog")
         .label(t!(s, "chat.compress_dialog_title"))
-        .modal(true, |s: &mut App| s.compress = None)
+        .modal(true, App::close_compress)
         .w_full()
         .max_w(360.0)
         .padding(18.0)
@@ -199,7 +213,7 @@ pub fn compress_overlay(s: &App) -> Option<El> {
                 .gap(8.0)
                 .flex_wrap()
                 .justify_end()
-                .child(button("compress-cancel", t!(s, "chat.cancel"), s.dark, |s: &mut App| s.compress = None))
+                .child(button("compress-cancel", t!(s, "chat.cancel"), s.dark, App::close_compress))
                 .child(button("compress-confirm", t!(s, "chat.compress_confirm"), s.dark, |s: &mut App| {
                     if s.dialog_settled() {
                         s.commit_compress();

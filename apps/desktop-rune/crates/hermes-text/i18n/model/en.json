@@ -5,6 +5,7 @@
   "edit.stale_generation": "The session moved on while you were choosing. Try again.",
   "edit.busy": "The session is busy right now. Try again when it is idle.",
   "edit.refused": "The gateway refused the change.",
+  "edit.compress_unsupported": "The gateway does not support that compress option.",
   "edit.no_answer": "No answer from the gateway ({{message}}). Try again; nothing is applied twice.",
   "edit.confirm_again": "The gateway asked for confirmation again, so the model was not changed.",
   "edit.confirm_unsupported": "The gateway wants a confirmation this app cannot give.",

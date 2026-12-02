@@ -2525,13 +2525,14 @@ fn compress(state: &mut State, focus: Option<&str>, request_id: &str) -> Vec<Com
         Event::CompressSession {
             session_id: "s1".into(),
             focus: focus.map(str::to_owned),
+            literal: false,
             request_id: request_id.into(),
         },
     )
 }
 
 fn committed_compress() -> Value {
-    json!({"operation": "compress", "session_id": "s1", "revision": 5, "execution_generation": 8,
+    json!({"operation": "compress", "session_id": "s1", "revision": 5, "execution_generation": 9,
         "summary": {"noop": false, "aborted": false, "refused_would_grow": false, "fallback_used": false,
             "headline": "Compressed: 12 → 4 messages", "token_line": "Approx request size: ~11,028 → ~2,140 tokens",
             "note": null}})
@@ -2663,13 +2664,132 @@ fn a_compress_committed_elsewhere_re_reads_the_open_session() {
 }
 
 #[test]
-fn an_aborted_compress_reports_without_a_re_read() {
+fn an_aborted_compress_is_a_failure_with_the_owners_reason_and_no_re_read() {
+    // The shape the owner really sends: a `noop` whose summary says it was aborted.
     let mut state = open_for_edits();
     let (tag, _) = mutate_call(&compress(&mut state, None, "req-c"));
-    let answer = json!({"operation": "compress", "session_id": "s1", "status": "aborted",
-        "summary": {"noop": false, "aborted": true, "refused_would_grow": false, "fallback_used": false,
-            "headline": "Compression aborted", "token_line": null, "note": "the summary could not be written"}});
+    let answer = json!({"operation": "compress", "session_id": "s1", "status": "noop",
+        "summary": {"noop": true, "aborted": true, "refused_would_grow": false, "fallback_used": false,
+            "headline": "Compression aborted: 12 messages preserved", "token_line": null,
+            "note": "the summary could not be written"}});
     let out = step(&mut state, Event::Answered { tag, result: Ok(answer) });
     assert!(out.iter().all(|c| !matches!(c, Command::Call { method: "session.resume", .. })), "{out:?}");
-    assert!(compress_notices(&state).iter().any(|n| n.contains("aborted")), "{:?}", compress_notices(&state));
+    let Some(EditState::Failed(why)) = edit_state(&state) else { panic!("an aborted compression is a failure") };
+    let said = why.english();
+    assert!(said.contains("aborted") && said.contains("could not be written"), "the owner's reason: {said}");
+    assert!(compress_notices(&state).is_empty(), "it is not a result to report");
+}
+
+/// A `session.updated` frame of a compression committed at `revision`.
+fn compress_commit_event(revision: i64) -> Event {
+    event("session.updated", "s1", None, json!({"revision": revision, "operation": "compress"}))
+}
+
+#[test]
+fn a_lost_answer_after_the_owners_own_commit_event_still_retries_as_the_same_request() {
+    // The owner publishes its commit's `session.updated` before it answers: when the answer is
+    // lost, the event has already moved the revision. Electron keeps a compression for an exact
+    // retry; a new request id here would compress the summary a second time.
+    let mut state = open_for_edits();
+    let (tag, first) = mutate_call(&compress(&mut state, None, "req-c1"));
+    step(&mut state, compress_commit_event(5));
+    step(&mut state, Event::Answered { tag, result: Err(Failure::new("the connection dropped")) });
+    let (_, again) = mutate_call(&compress(&mut state, None, "req-c2"));
+    assert_eq!(again["request_id"], first["request_id"], "the same request: the owner answers from its receipt");
+    assert_eq!(again["expected_revision"], first["expected_revision"]);
+}
+
+#[test]
+fn a_lost_answer_replayed_commit_event_settles_the_failed_banner() {
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&compress(&mut state, None, "req-c1"));
+    step(&mut state, Event::Answered { tag, result: Err(Failure::new("the connection dropped")) });
+    assert!(matches!(edit_state(&state), Some(EditState::Failed(_))));
+    // The commit arrives afterwards (a replay after the reconnect): "try again" would only
+    // summarise the summary, so the banner goes.
+    step(&mut state, compress_commit_event(5));
+    assert_eq!(edit_state(&state), None);
+    let (_, next) = mutate_call(&compress(&mut state, None, "req-c3"));
+    assert_eq!(next["request_id"], "req-c3", "a deliberate new compression is a new request");
+}
+
+#[test]
+fn a_second_compress_while_one_is_unanswered_sends_nothing() {
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&compress(&mut state, None, "req-c1"));
+    for (focus, id) in [(None, "req-c2"), (Some("otro"), "req-c3")] {
+        let out = compress(&mut state, focus, id);
+        assert!(out.iter().all(|c| !matches!(c, Command::Call { method: "session.mutate", .. })), "{out:?}");
+    }
+    step(&mut state, Event::Answered { tag, result: Ok(committed_compress()) });
+    mutate_call(&compress(&mut state, None, "req-c4"));
+}
+
+#[test]
+fn a_compress_is_not_sent_while_a_turn_runs() {
+    let mut state = open_for_edits();
+    state.open.get_mut("s1").expect("open").running = true;
+    let out = compress(&mut state, None, "req-c");
+    assert!(out.iter().all(|c| !matches!(c, Command::Call { method: "session.mutate", .. })), "{out:?}");
+    let Some(EditState::Failed(why)) = edit_state(&state) else { panic!("the user is told why") };
+    assert_eq!(why.name(), Some("edit.busy"));
+}
+
+#[test]
+fn a_topic_from_a_field_is_sent_as_the_literal_topic_and_a_slash_argument_as_the_raw_string() {
+    let literal = |focus: &str| {
+        let mut state = open_for_edits();
+        let out = step(
+            &mut state,
+            Event::CompressSession {
+                session_id: "s1".into(),
+                focus: Some(focus.into()),
+                literal: true,
+                request_id: "req-c".into(),
+            },
+        );
+        mutate_call(&out).1["payload"].clone()
+    };
+    // Text the owner's parser would take as options stays a topic.
+    for topic in ["here is what we decided", "the --preview flag bug", "why --aggressive failed"] {
+        assert_eq!(
+            literal(topic),
+            json!({"focus": topic, "preview": false, "partial": false, "keep_last": 2}),
+            "{topic}"
+        );
+    }
+    let mut state = open_for_edits();
+    let (_, params) = mutate_call(&compress(&mut state, Some("--preview"), "req-c"));
+    assert_eq!(params["payload"], json!({"focus": "--preview"}), "the slash command's argument stays raw");
+}
+
+#[test]
+fn the_commits_own_event_after_its_read_does_not_re_read_and_lose_the_report() {
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&compress(&mut state, None, "req-c"));
+    let out = step(&mut state, Event::Answered { tag, result: Ok(committed_compress()) });
+    let (read_tag, _) = call_tag_pair(&out, "session.resume");
+    let snapshot = json!({"session_id": "s1", "messages": [
+            {"role": "assistant", "content": "Ringkasan.", "row_id": 1}],
+        "revision": 5, "execution_generation": 8, "running": false, "last_sequence": 11,
+        "replay_epoch": "e1", "info": {}, "prompts": [], "pending": []});
+    step(&mut state, Event::Answered { tag: read_tag, result: Ok(snapshot) });
+    assert_eq!(compress_notices(&state).len(), 1);
+    // The owner's announcement of that same commit arrives after all (or again on a replay).
+    let out = step(&mut state, compress_commit_event(5));
+    assert!(out.iter().all(|c| !matches!(c, Command::Call { method: "session.resume", .. })), "{out:?}");
+    assert_eq!(compress_notices(&state).len(), 1, "the report survives");
+}
+
+#[test]
+fn a_snapshot_without_messages_leaves_the_report_for_the_read_that_carries_them() {
+    let mut state = open_for_edits();
+    let (tag, _) = mutate_call(&compress(&mut state, None, "req-c"));
+    let out = step(&mut state, Event::Answered { tag, result: Ok(committed_compress()) });
+    let (read_tag, _) = call_tag_pair(&out, "session.resume");
+    let bare = json!({"session_id": "s1", "revision": 5, "execution_generation": 8, "running": false,
+        "last_sequence": 11, "replay_epoch": "e1", "info": {}, "prompts": [], "pending": []});
+    step(&mut state, Event::Answered { tag: read_tag, result: Ok(bare) });
+    assert!(compress_notices(&state).is_empty(), "no rows were rebuilt, so nothing to land on yet");
+    assert!(state.session("s1").expect("open").compress_report.is_some(), "kept for the next read");
 }

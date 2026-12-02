@@ -220,15 +220,22 @@ impl App {
     pub fn tick(&mut self, now: f64) -> (bool, Option<f64>) {
         self.clock = now;
         let mut changed = false;
+        // A dialog that has just come up settles at a known time too: wake then, so its yes does
+        // not wait for the pointer to move.
+        let dialog_due = self.dialog_since.map(|since| since + SETTLE_S).filter(|due| now < *due);
+        let sooner = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let front = self.front_id();
         if self.front_card.as_ref().map(|c| &c.id) != front.as_ref() {
             self.front_card = front.clone().map(|id| FrontCard { id, since: now, focused: false });
             changed = true;
         }
-        let Some(card) = self.front_card.clone() else { return (changed, None) };
+        let Some(card) = self.front_card.clone() else { return (changed, dialog_due) };
         let due = card.since + SETTLE_S;
         if now < due {
-            return (changed, Some(due));
+            return (changed, sooner(Some(due), dialog_due));
         }
         if !card.focused {
             if let Some(edit) = self.prompt_ui.secrets.get(&card.id)
@@ -247,7 +254,7 @@ impl App {
             // The card's buttons come alive when it settles.
             changed = true;
         }
-        (changed, None)
+        (changed, dialog_due)
     }
 
     fn message_field_focused(&self) -> bool {
