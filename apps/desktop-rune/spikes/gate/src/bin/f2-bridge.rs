@@ -10,7 +10,7 @@
 //! environment); nothing of the user's is touched.
 //!
 //! ```text
-//! cargo run -p spike-gate --bin f2-bridge             # sessions, composer, edits
+//! cargo run -p spike-gate --bin f2-bridge             # sessions, composer, edits, slash commands, queue
 //! cargo run -p spike-gate --bin f2-bridge -- --prompts  # approvals and questions (scripted mock LLM)
 //! ```
 
@@ -396,7 +396,7 @@ fn app(
         answer_prompts(&mut rt, &mut seen, &frame, &sid)?;
     } else {
         providers_and_profiles(&mut rt, &mut seen, &frame, &home, &sid)?;
-        operate(&mut rt, &mut seen, &frame, &sid)?;
+        operate(&mut rt, &mut seen, &frame, &sid, &root)?;
     }
     // One wake per batch: far fewer than the frames drawn, never one per event.
     let (wakes, frames) = (woken.load(std::sync::atomic::Ordering::Relaxed), frames.get());
@@ -794,6 +794,7 @@ fn operate(
     seen: &mut Vec<String>,
     frame: &dyn Fn(&mut Runtime<App>, &mut Vec<String>),
     sid: &str,
+    root: &std::path::Path,
 ) -> R<()> {
     let id = sid.to_owned();
     rt.update(move |s, _| s.open_session(&id));
@@ -863,6 +864,15 @@ fn operate(
         ok("model pick (the current model)", outcome.unwrap_or_else(|| "applied".into()));
     }
 
+    // Commands, a large paste and the queue run in a session of their own (`/new`); this one is
+    // opened again for the archive.
+    commands_and_queue(rt, seen, frame, root)?;
+    let id = sid.to_owned();
+    rt.update(move |s, _| s.open_session(&id));
+    until(rt, seen, frame, "the first session is back", |s| {
+        s.active()
+            .is_some_and(|o| o.revision.is_some() && o.read_error.is_none() && o.title() == Some("Judul dari Rune"))
+    })?;
     rt.update(|s, _| s.archive_active());
     until(rt, seen, frame, "the archive lands", |s| {
         s.model.sessions.rows.iter().all(|r| r.title != "Judul dari Rune")
@@ -894,6 +904,13 @@ fn type_into(rt: &mut Runtime<App>, text: &str) {
 
 fn control_error(s: &App) -> Option<String> {
     s.active().and_then(|o| o.control_error.as_ref()).map(hermes_model::Text::english)
+}
+
+/// The queued prompts that wait (the one running now is not one of them).
+fn waiting_texts(s: &App) -> Vec<String> {
+    s.active()
+        .map(|o| o.queue().into_iter().filter(|q| q.status != "started").map(|q| q.text).collect())
+        .unwrap_or_default()
 }
 
 fn queue_texts(s: &App) -> Vec<String> {
@@ -1063,6 +1080,247 @@ fn compose(
     Ok(())
 }
 
+/// The lines the open session's transcript holds that a command wrote.
+fn command_notices(s: &App) -> Vec<String> {
+    s.active()
+        .map(|o| {
+            o.transcript
+                .rows
+                .iter()
+                .filter_map(|r| match &r.entry {
+                    hermes_model::transcript::Entry::Notice { kind, text } if kind == "slash" => Some(text.english()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The first file named `name_prefix*` under `dir`, with its content.
+fn find_file(dir: &std::path::Path, name_prefix: &str) -> Option<(std::path::PathBuf, String)> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file(&path, name_prefix) {
+                return Some(found);
+            }
+        } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(name_prefix)) {
+            return Some((path.clone(), std::fs::read_to_string(&path).unwrap_or_default()));
+        }
+    }
+    None
+}
+
+/// Slash commands, a large paste and the queue's edits against the real gateway: `/new` makes a
+/// session (so the one the earlier steps archived is left alone), a command's output and a command
+/// that is not one come back as lines of the transcript, a skill runs as a message that shows as its
+/// invocation, a large paste is staged by the gateway and its text is in the file it names, a queued
+/// prompt is edited, moved to the back and handed to the running turn, and Up walks what was sent.
+fn commands_and_queue(
+    rt: &mut Runtime<App>,
+    seen: &mut Vec<String>,
+    frame: &dyn Fn(&mut Runtime<App>, &mut Vec<String>),
+    root: &std::path::Path,
+) -> R<()> {
+    use hermes_model::composer::{AttachState, ComposeEvent, SendHow};
+    let old = rt.state.model.active_session.clone().ok_or("no session on screen")?;
+    let running = |s: &App| s.active().is_some_and(|o| o.running);
+    let idle = |s: &App| s.active().is_some_and(|o| !o.running && o.prompts.is_empty());
+
+    // /new
+    say(rt, "/new");
+    until(rt, seen, frame, "/new opens a session", |s| s.model.active_session.as_deref().is_some_and(|a| a != old))?;
+    let sid = rt.state.model.active_session.clone().unwrap_or_default();
+    if !rt.state.model.open.contains_key(&old) {
+        return Err("/new closed the session it was typed in".into());
+    }
+    ok("/new (session.create)", format!("{sid} opened, {old} left alone"));
+
+    // The session's command catalog, read when it opened.
+    until(rt, seen, frame, "the command catalog", |s| s.model.slash.catalog(&sid).is_some())?;
+    let skill = rt
+        .state
+        .active()
+        .and_then(|o| {
+            o.info.get("skills").and_then(|s| s.as_object()).and_then(|m| {
+                m.values().filter_map(|names| names.as_array()).flatten().find_map(|n| n.as_str().map(str::to_owned))
+            })
+        })
+        .ok_or("the session names no skill to run")?;
+    ok("commands.catalog", format!("read for the new session; a skill to run: /{skill}"));
+
+    // A command the gateway runs: its output is a line of the transcript, not a prompt.
+    say(rt, "/status");
+    until(rt, seen, frame, "/status answers", |s| !command_notices(s).is_empty())?;
+    if rt.state.active().is_some_and(|o| o.running || !o.transcript.queued.is_empty()) {
+        return Err("a command was sent as a prompt".into());
+    }
+    let first = command_notices(&rt.state).remove(0);
+    ok("/status (slash.exec)", format!("{:?}", first.lines().take(2).collect::<Vec<_>>().join(" | ")));
+
+    // A command with no desktop surface says so and asks the gateway nothing.
+    say(rt, "/logs");
+    until(rt, seen, frame, "/logs is refused locally", |s| command_notices(s).len() >= 2)?;
+    ok("/logs (no desktop surface)", format!("{:?}", command_notices(&rt.state).last().cloned().unwrap_or_default()));
+
+    // Not a command the gateway knows: the dispatcher's answer, said as it is.
+    say(rt, "/nonexistent-zzz hallo");
+    until(rt, seen, frame, "an unknown command is answered", |s| command_notices(s).len() >= 3)?;
+    ok("an unknown command", format!("{:?}", command_notices(&rt.state).last().cloned().unwrap_or_default()));
+
+    // A skill is a directive: sent as a message, shown as the invocation.
+    say(rt, &format!("/{skill} halo"));
+    until(rt, seen, frame, "the skill's turn starts", |s| running(s))?;
+    let shown = rt.state.active().and_then(|o| {
+        o.transcript
+            .queued
+            .iter()
+            .map(|u| u.text.clone())
+            .chain(o.transcript.rows.iter().filter_map(|r| match &r.entry {
+                hermes_model::transcript::Entry::User(u) => Some(u.text.clone()),
+                _ => None,
+            }))
+            .find(|t| t.contains(&skill))
+    });
+    if shown.is_none() {
+        return Err(format!("the skill's invocation is not in the transcript: {:?}", command_notices(&rt.state)));
+    }
+    rt.update(|s, _| s.stop());
+    until(rt, seen, frame, "the skill's turn stops", |s| !running(s))?;
+    ok("a skill command (command.dispatch)", format!("ran as a message shown as {:?}", shown.unwrap_or_default()));
+
+    // A large paste: staged by the gateway, its words in the file the message names.
+    let marker = format!("marker-{}", hermes_native::bridge::new_id());
+    let body = format!("{marker}\n{}", "baris log yang panjang. ".repeat(200));
+    let (id, text) = (sid.clone(), body.clone());
+    rt.update(move |s, _| {
+        s.dispatch(hermes_model::Event::Compose(ComposeEvent::PasteText { session_id: id, id: "paste1".into(), text }));
+    });
+    until(rt, seen, frame, "the paste is staged", |s| {
+        s.model.composers.get(&sid).is_some_and(|c| {
+            c.attachments.len() == 1 && matches!(c.attachments[0].state, AttachState::Ready | AttachState::Failed(_))
+        })
+    })?;
+    if rt.state.model.composers[&sid].attachments[0].state != AttachState::Ready {
+        return Err(format!("the paste was not staged: {:?}", rt.state.model.composers[&sid].attachments[0].state));
+    }
+    type_into(rt, "ringkas lampiran ini");
+    rt.update(|s, _| s.send(SendHow::Default));
+    until(rt, seen, frame, "the pasted message is answered", |s| {
+        idle(s) && !s.active().is_some_and(|o| !o.transcript.queued.is_empty())
+    })?;
+    let (path, content) = find_file(root, "pasted_content_").ok_or("the gateway kept no pasted_content file")?;
+    if !content.contains(&marker) {
+        return Err(format!("the staged file {} does not hold the pasted text", path.display()));
+    }
+    ok(
+        "a large paste (file.attach)",
+        format!(
+            "{} chars staged as {}",
+            body.chars().count(),
+            path.file_name().and_then(|n| n.to_str()).unwrap_or_default()
+        ),
+    );
+
+    // Up walks what was sent.
+    let last = rt
+        .state
+        .active()
+        .and_then(|o| {
+            o.transcript.rows.iter().rev().find_map(|r| match &r.entry {
+                hermes_model::transcript::Entry::User(u) => Some(u.text.clone()),
+                _ => None,
+            })
+        })
+        .ok_or("no message was sent")?;
+    let id = sid.clone();
+    rt.update(move |s, _| {
+        s.dispatch(hermes_model::Event::Compose(ComposeEvent::HistoryOlder { session_id: id }));
+        s.poll();
+    });
+    let drafted = rt.state.model.drafts.get(&sid).cloned().unwrap_or_default();
+    if drafted != last.trim() {
+        return Err(format!("Up did not recall the last message: {drafted:?} vs {last:?}"));
+    }
+    type_into(rt, "");
+    ok("Up recalls the last message", format!("{:?}", drafted.chars().take(40).collect::<String>()));
+
+    // The queue: while a turn runs, two prompts wait; one is edited, one moved, the next taken.
+    say(rt, "mulai pekerjaan panjang");
+    until(rt, seen, frame, "a turn is running", |s| running(s))?;
+    for text in ["antre A", "antre B"] {
+        type_into(rt, text);
+        rt.update(|s, _| s.send(SendHow::Queue));
+        let want = text.to_owned();
+        until(rt, seen, frame, "the prompt is queued", move |s| queue_texts(s).contains(&want))?;
+    }
+    let offered: Vec<(String, Vec<String>)> =
+        rt.state.active().map(|o| o.queue().into_iter().map(|q| (q.text, q.controls)).collect()).unwrap_or_default();
+    let editable = |s: &App, text: &str| {
+        s.active()
+            .and_then(|o| o.queue().into_iter().find(|q| q.text == text))
+            .is_some_and(|q| hermes_model::composer::queue::can_edit(&s.model, &sid, &q.admission_id))
+    };
+    if !editable(&rt.state, "antre A") {
+        // Reported as it is: a gateway that does not offer `replace` has no edit to test.
+        println!("  SKIP queue edit                        the gateway offers {offered:?}");
+    } else {
+        rt.update(|s, _| s.edit_queued(None));
+        // The newest editable row opens: B. Walk back to A, change it and save.
+        let id = sid.clone();
+        rt.update(move |s, _| {
+            s.dispatch(hermes_model::Event::Compose(ComposeEvent::StepQueueEdit { session_id: id, newer: false }));
+            s.poll();
+        });
+        if rt.state.model.drafts.get(&sid).map(String::as_str) != Some("antre A") {
+            return Err(format!("the edit did not open the first row: {:?}", rt.state.model.drafts.get(&sid)));
+        }
+        type_into(rt, "antre A diubah");
+        rt.update(|s, _| s.send(SendHow::Default));
+        until(rt, seen, frame, "the edit is saved", |s| {
+            queue_texts(s).iter().any(|t| t == "antre A diubah") && !queue_texts(s).iter().any(|t| t == "antre A")
+        })?;
+        let order = waiting_texts(&rt.state);
+        if order != ["antre B", "antre A diubah"] {
+            return Err(format!("the replacement is not at the back: {order:?}"));
+        }
+        if hermes_model::composer::queue::editing(&rt.state.model, &sid).is_some() {
+            return Err("the edit stayed open after it was saved".into());
+        }
+        ok("edit a queued prompt (prompt.replace_queued)", format!("queue is now {order:?}"));
+
+        let admission = rt
+            .state
+            .active()
+            .and_then(|o| o.queue().into_iter().find(|q| q.text == "antre B"))
+            .map(|q| q.admission_id)
+            .ok_or("no admission for B")?;
+        rt.update(move |s, _| s.move_queued_to_back(&admission));
+        until(rt, seen, frame, "B moves to the back", |s| waiting_texts(s) == ["antre A diubah", "antre B"])?;
+        ok("move a queued prompt to the back", format!("{:?}", waiting_texts(&rt.state)));
+    }
+    let steerable =
+        rt.state.active().map(|o| o.queue().iter().any(|q| q.controls.iter().any(|c| c == "steer"))).unwrap_or(false);
+    if steerable {
+        let before = waiting_texts(&rt.state).len();
+        let id = sid.clone();
+        rt.update(move |s, _| {
+            s.dispatch(hermes_model::Event::Compose(ComposeEvent::TakeNextQueued { session_id: id }))
+        });
+        until(rt, seen, frame, "the next queued prompt is taken", move |s| waiting_texts(s).len() < before)?;
+        ok("take the next queued prompt (Cmd+Shift+K)", format!("{before} -> {}", waiting_texts(&rt.state).len()));
+    } else {
+        println!("  SKIP take the next queued prompt       no row offers steer: {offered:?}");
+    }
+    if let Some(why) = control_error(&rt.state) {
+        return Err(format!("a queue control failed: {why}"));
+    }
+    // Leave nothing running.
+    rt.update(|s, _| s.stop());
+    until(rt, seen, frame, "the turn stops", |s| !running(s))?;
+    Ok(())
+}
+
 /// A 1x1 PNG.
 fn base64_png() -> Vec<u8> {
     vec![
@@ -1095,6 +1353,9 @@ fn answer_prompts(
     use hermes_model::prompts::Choice;
     let idle = |s: &App| s.active().is_some_and(|o| !o.running && o.prompts.is_empty());
     let id = sid.to_owned();
+    // The Settings steps before this left the window on a Settings page: back to the chat, whose
+    // cards are what this step looks at.
+    rt.update(|s, _| s.navigate(hermes_model::Route::Chat));
     rt.update(move |s, _| s.open_session(&id));
     until(rt, seen, frame, "the session reads", |s| s.active().is_some_and(|o| o.revision.is_some()))?;
     until(rt, seen, frame, "the busy mode", |s| s.model.busy_modes.contains_key(sid))?;
@@ -1143,6 +1404,43 @@ fn answer_prompts(
         return Err(format!("clarify.respond failed: {why}"));
     }
     ok("question: choice sent, settled", format!("{:?}", hermes_model::prompts::bare_choice(&choice)));
+
+    // 2b. A question answered by typing: a choice written in other letters is that choice; any other
+    // words are the free-text answer. Neither is sent as a message.
+    say(rt, "[tanya] warna lagi");
+    until(rt, seen, frame, "the second question", |s| !prompt_ids(s).is_empty())?;
+    let again = rt
+        .state
+        .active()
+        .and_then(|o| o.prompts.first().and_then(|p| p.clarify()))
+        .and_then(|c| c.choices.first().cloned())
+        .ok_or("the second question has no choices")?;
+    let typed = hermes_model::prompts::bare_choice(&again).to_uppercase();
+    say(rt, &typed);
+    until(rt, seen, frame, "the typed choice settles the question", |s| idle(s))?;
+    if let Some(why) = control_error(&rt.state) {
+        return Err(format!("clarify.respond (typed) failed: {why}"));
+    }
+    if rt.state.active().is_some_and(|o| o.transcript.queued.iter().any(|u| u.text.eq_ignore_ascii_case(&typed))) {
+        return Err("a typed answer was also sent as a message".into());
+    }
+    ok("question answered by typing a choice", format!("{typed:?}"));
+
+    // 2c. Typing a word that reads like consent never approves a command: it is a message, queued
+    // behind the turn that waits, and the card stays.
+    say(rt, "[bahaya] coba setuju");
+    until(rt, seen, frame, "the approval for the typing check", |s| !prompt_ids(s).is_empty())?;
+    say(rt, "once");
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(3) {
+        frame(rt, seen);
+    }
+    if rt.state.active().is_some_and(|o| o.prompts.is_empty() || o.prompts.iter().any(|p| p.answered)) {
+        return Err("typing a word answered the approval".into());
+    }
+    ok("typing \"once\" does not approve", "the card still waits; the words are a message");
+    rt.update(|s, _| s.stop());
+    until(rt, seen, frame, "stopped with the approval open", |s| idle(s))?;
 
     // 3. Stop the turn while it waits: the card goes with it.
     say(rt, "[bahaya] sekali lagi");

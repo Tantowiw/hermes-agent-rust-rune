@@ -298,9 +298,10 @@ fn opening_a_session_reads_it_then_watches_it_and_a_failed_read_says_why() {
     let snapshot = json!({"messages": [{"role": "user", "content": "halo"}], "last_sequence": 7,
         "replay_epoch": "e1", "revision": 4, "info": {"title": "Sapa"}});
     let out = step(&mut state, Event::Answered { tag, result: Ok(snapshot) });
-    // Watched from its cursor, and its busy-input mode asked for.
-    assert_eq!(out.len(), 2);
+    // Watched from its cursor, its busy-input mode asked for, and its command catalog.
+    assert_eq!(out.len(), 3);
     call_tag(&out, "config.get");
+    call_tag(&out, "commands.catalog");
     assert!(out.contains(&Command::Watch { session_id: "s1".into(), profile: None, cursor: Some((7, "e1".into())) }));
     let open = state.session("s1").expect("open");
     assert_eq!((open.title(), open.revision, open.transcript.rows.len()), (Some("Sapa"), Some(4), 1));

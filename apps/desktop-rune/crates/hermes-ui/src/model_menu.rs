@@ -39,7 +39,7 @@ fn options_of(s: &App) -> Option<&ModelOptionsResult> {
         Menu::MainModel => s.model.models_page.catalog.options.as_ref(),
         // The profile edited has its own catalog: what it can use is what its keys allow.
         Menu::ProfilePin => s.model.profiles.detail.as_ref()?.catalog.options.as_ref(),
-        Menu::Closed => None,
+        Menu::Closed | Menu::Resume => None,
     }
 }
 
@@ -49,7 +49,7 @@ fn current_of(s: &App) -> Option<(String, Option<String>)> {
         Menu::Model => s.current_model(),
         Menu::MainModel => models::main_model(&s.model).map(|(m, p)| (m, Some(p))),
         Menu::ProfilePin => s.profiles_ui.pinned(&s.model),
-        Menu::Closed => None,
+        Menu::Closed | Menu::Resume => None,
     }
 }
 
@@ -59,7 +59,7 @@ fn error_of(s: &App) -> Option<String> {
         Menu::Model => s.model.models.error.as_ref().map(|e| s.say(e)),
         Menu::MainModel => s.model.models_page.catalog.error.as_ref().map(|e| s.say(e)),
         Menu::ProfilePin => s.model.profiles.detail.as_ref()?.catalog.error.as_ref().map(|e| s.say(e)),
-        Menu::Closed => None,
+        Menu::Closed | Menu::Resume => None,
     }
 }
 
@@ -80,13 +80,13 @@ fn pick(s: &mut App, model: &str, provider: &str) {
         Menu::Model => s.select_model(model, provider),
         Menu::MainModel => s.pick_main_model(model, provider),
         Menu::ProfilePin => s.pick_profile_pin(model, provider),
-        Menu::Closed => {}
+        Menu::Closed | Menu::Resume => {}
     }
 }
 
 /// The overlay, while a picker is open: above everything, the window behind it dimmed.
 pub fn overlay(s: &App, _: &mut Cx<App>) -> Option<El> {
-    if s.menu == Menu::Closed {
+    if matches!(s.menu, Menu::Closed | Menu::Resume) {
         return None;
     }
     let t = tok::theme(s.dark);

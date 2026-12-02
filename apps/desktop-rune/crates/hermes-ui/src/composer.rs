@@ -6,22 +6,38 @@
 //! Keys (Electron's composer): Enter sends and Shift+Enter breaks the line (the field does both;
 //! IME composition never sends), Cmd+Enter queues behind a running turn, Esc stops a running turn
 //! (or closes the popover), and while the popover is open Up/Down move, Tab accepts and Enter
-//! accepts (a slash command's free-text argument sends instead).
+//! accepts (a slash command's free-text argument sends instead). With the popover closed, Up in an
+//! empty field opens the newest queued prompt for editing (Enter saves it, Esc stops), and Up and
+//! Down otherwise walk the messages sent before (a typed draft is not taken away: Up only walks
+//! once it is walking); Cmd+Shift+K takes the next queued prompt.
+//!
+//! A line that starts with a command is run, not sent (see [`hermes_model::slash`]); the theme and
+//! the pickers (`/skin`, `/model`, `/resume`) are the view's. A paste of a large text is an
+//! attachment, a pasted link is an `@url:` reference ([`crate::paste`]), and the paperclip opens
+//! the system's file dialog.
 
 use crate::widgets::{dot, link, muted};
 use crate::{App, Menu};
 use hermes_gateway::Status;
+use hermes_model::composer::queue::{self, EditState};
 use hermes_model::composer::{
-    AttachItem, AttachKind, AttachState, BusyLoad, BusyMode, CompletionItem, CompletionKind, Held, SendHow, Source,
-    held,
+    AttachItem, AttachKind, AttachState, BusyLoad, BusyMode, CompletionItem, CompletionKind, ComposeEvent, Held,
+    ItemKind, SendHow, Source, held, history, is_large_paste,
 };
-use hermes_model::{Event, OpenSession};
+use hermes_model::slash::{self, ArgMode, ViewCommand};
+use hermes_model::{Event, OpenSession, Text};
+use hermes_text::msg;
 use rune::tok::{self, type_};
-use rune::{ClipboardContent, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{
+    ClipboardContent, Cx, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text,
+    text_input,
+};
 use std::path::PathBuf;
 
 /// How many completions the popover shows at once.
 const POPOVER_ROWS: usize = 8;
+/// The height of a group heading in the popover.
+const HEADING_ROW: f32 = 22.0;
 
 /// One session's text field, and the draft text the model last held for it (when the model's
 /// differs from this, the model changed it: a send emptied it, a refused send gave it back).
@@ -157,6 +173,13 @@ impl App {
     pub fn send(&mut self, how: SendHow) {
         let Some(session_id) = self.active_id() else { return };
         self.close_popover();
+        // The theme and the pickers are the window's, not the gateway's. (A queued prompt being
+        // edited is text, never a command.)
+        if queue::editing(&self.model, &session_id).is_none()
+            && let Some(command) = slash::view_command(&self.model, &session_id)
+        {
+            return self.run_view_command(&session_id, command);
+        }
         let input_id = self.new_id();
         self.dispatch(match how {
             SendHow::Default => Event::Send { session_id, input_id },
@@ -175,7 +198,15 @@ impl App {
 
     /// Files dropped on the composer.
     pub fn attach_paths(&mut self, paths: &[PathBuf]) {
-        let Some(session_id) = self.active_id() else { return };
+        if let Some(session_id) = self.active_id() {
+            self.attach_paths_to(&session_id, paths);
+        }
+    }
+
+    /// Files for the next message of `session_id`: the session the dialog was opened for, not the
+    /// one on screen when the user finally chooses.
+    pub fn attach_paths_to(&mut self, session_id: &str, paths: &[PathBuf]) {
+        let session_id = session_id.to_owned();
         let items = paths
             .iter()
             .map(|p| AttachItem { id: self.new_id(), source: Source::Path(p.to_string_lossy().into_owned()) })
@@ -191,6 +222,140 @@ impl App {
             source: Source::Bytes { name: "pasted-image.png".into(), bytes: png.to_vec() },
         };
         self.dispatch(Event::Attach { session_id, items: vec![item] });
+    }
+
+    /// The system's file dialog, for files to attach to the session on screen.
+    pub fn choose_files(&mut self, tx: &mut Tx) {
+        let Some(session_id) = self.active_id() else { return };
+        self.attach_error = None;
+        let options = FileDialogOptions { title: t!(self, "attach.choose_title").to_owned(), ..Default::default() };
+        tx.open_files(options, move |s: &mut App, result, _: &mut Tx| match result {
+            Ok(Some(paths)) => s.attach_paths_to(&session_id, &paths),
+            Ok(None) => {}
+            Err(why) => s.attach_error = Some(Text::raw(why.0)),
+        });
+    }
+
+    /// What the field does with a paste: an image or files become attachments, a large text is an
+    /// attachment too, a link is written as a reference; anything else the field pastes itself.
+    fn paste(&mut self, content: &ClipboardContent) -> bool {
+        if let Some(image) = content.image() {
+            self.attach_image(image.png());
+            return true;
+        }
+        if !content.files().is_empty() {
+            self.attach_paths(content.files());
+            return true;
+        }
+        let pasted = content.text();
+        if pasted.is_empty() {
+            return false;
+        }
+        let Some(session_id) = self.active_id() else { return false };
+        if is_large_paste(pasted) {
+            let id = self.new_id();
+            self.dispatch(Event::Compose(ComposeEvent::PasteText { session_id, id, text: pasted.to_owned() }));
+            return true;
+        }
+        let linked = crate::paste::linkify(pasted);
+        if linked == pasted {
+            return false;
+        }
+        self.draft_mut().insert(&linked);
+        self.draft_changed();
+        true
+    }
+
+    /// A command the window carries out: the draft is cleared the way a send clears it.
+    fn run_view_command(&mut self, session_id: &str, command: ViewCommand) {
+        self.dispatch(Event::DraftChanged { session_id: session_id.to_owned(), text: String::new() });
+        self.reconcile_drafts();
+        match command {
+            ViewCommand::Skin(arg) => {
+                let text = self.skin(&arg);
+                self.dispatch(Event::Compose(ComposeEvent::Say { session_id: session_id.to_owned(), text }));
+            }
+            ViewCommand::Model => self.open_model_menu(Menu::Model),
+            ViewCommand::Resume(query) => self.open_resume(&query),
+        }
+    }
+
+    /// `/skin [list|next|light|dark]`: the window's theme (it is not kept between runs yet).
+    fn skin(&mut self, arg: &str) -> Text {
+        const SKINS: [&str; 2] = ["light", "dark"];
+        let names = SKINS.join(", ");
+        let current = if self.dark { SKINS[1] } else { SKINS[0] };
+        let choice = match arg.trim().to_lowercase().as_str() {
+            "" | "list" => return msg!("skin.list", names = names, current = current).into(),
+            "next" => SKINS[usize::from(!self.dark)].to_owned(),
+            other => other.to_owned(),
+        };
+        match SKINS.iter().position(|s| *s == choice) {
+            Some(i) => {
+                self.dark = i == 1;
+                msg!("skin.set", name = choice).into()
+            }
+            None => msg!("skin.unknown", name = choice, names = names).into(),
+        }
+    }
+
+    /// Open a queued prompt in the field (the newest the gateway lets be edited when `None`).
+    pub fn edit_queued(&mut self, admission_id: Option<String>) {
+        let Some(session_id) = self.active_id() else { return };
+        self.close_popover();
+        self.dispatch(Event::Compose(ComposeEvent::EditQueued { session_id, admission_id }));
+        self.reconcile_drafts();
+        self.focus_wanted = Some("composer");
+    }
+
+    pub fn cancel_queue_edit(&mut self) {
+        if let Some(session_id) = self.active_id() {
+            self.dispatch(Event::Compose(ComposeEvent::CancelQueueEdit { session_id }));
+            self.reconcile_drafts();
+        }
+    }
+
+    pub fn move_queued_to_back(&mut self, admission_id: &str) {
+        let Some(session_id) = self.active_id() else { return };
+        let submission_id = self.new_id();
+        self.dispatch(Event::Compose(ComposeEvent::MoveQueuedToBack {
+            session_id,
+            admission_id: admission_id.to_owned(),
+            submission_id,
+        }));
+    }
+
+    /// Up, Down, Cmd+Shift+K and Esc of the field when no popover is open. Whether the key was
+    /// taken.
+    fn walk_key(&mut self, ev: &KeyEvent) -> bool {
+        let Some(id) = self.active_id() else { return false };
+        let plain = !(ev.mods.shift || ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.logo);
+        let editing = queue::editing(&self.model, &id).is_some();
+        let event = match ev.key {
+            Key::Escape if editing => ComposeEvent::CancelQueueEdit { session_id: id },
+            Key::Up if plain && editing => ComposeEvent::StepQueueEdit { session_id: id, newer: false },
+            Key::Down if plain && editing => ComposeEvent::StepQueueEdit { session_id: id, newer: true },
+            // An empty field with a queued prompt: open the newest for editing, as Electron's pencil.
+            Key::Up if plain && !self.draft_has_text() && self.newest_editable(&id) => {
+                ComposeEvent::EditQueued { session_id: id, admission_id: None }
+            }
+            // A typed draft is not taken away by Up: it only walks once it is walking.
+            Key::Up if plain && (!self.draft_has_text() || history::browsing(&self.model, &id)) => {
+                ComposeEvent::HistoryOlder { session_id: id }
+            }
+            Key::Down if plain && history::browsing(&self.model, &id) => ComposeEvent::HistoryNewer { session_id: id },
+            _ if ev.is_command('k') && ev.mods.shift && !ev.mods.alt => ComposeEvent::TakeNextQueued { session_id: id },
+            _ => return false,
+        };
+        self.dispatch(Event::Compose(event));
+        self.reconcile_drafts();
+        true
+    }
+
+    fn newest_editable(&self, session_id: &str) -> bool {
+        self.model
+            .session(session_id)
+            .is_some_and(|o| o.queue().iter().any(|q| queue::can_edit(&self.model, session_id, &q.admission_id)))
     }
 
     /// The completions on offer for the token being typed.
@@ -251,6 +416,9 @@ impl App {
                 _ => {}
             }
         }
+        if self.walk_key(ev) {
+            return true;
+        }
         match ev.key {
             // Something waits for an answer and nothing is typed: Tab goes to it. It is never
             // Enter that answers it, so a message sent with Enter cannot approve a command.
@@ -271,6 +439,10 @@ impl App {
                 self.stop();
                 true
             }
+            // Escape is the field's while a card waits: unhandled it would drop the focus, and then
+            // Enter, which answers a card only when nothing has the focus, would run a command the
+            // user did not mean to run.
+            Key::Escape if self.active().is_some_and(|o| self.model.needs_you(&o.session_id)) => true,
             _ => false,
         }
     }
@@ -287,7 +459,17 @@ impl App {
     fn enter_accepts(&self) -> bool {
         match self.trigger.as_ref() {
             Some(t) if t.kind == CompletionKind::Slash => {
-                self.moved || !t.query.contains(char::is_whitespace) || self.completion_replace_from().is_some()
+                if !t.query.contains(char::is_whitespace) {
+                    return true;
+                }
+                let mode =
+                    self.model.active_session.as_deref().and_then(|id| slash::argument_mode(&self.model, id, &t.query));
+                match mode {
+                    // Prose: Enter sends it, unless the user chose an item.
+                    Some(ArgMode::Text) => self.moved,
+                    Some(ArgMode::Options) => true,
+                    Some(ArgMode::Mixed) | None => self.moved || self.completion_replace_from().is_some(),
+                }
             }
             _ => true,
         }
@@ -311,6 +493,8 @@ impl App {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Primary {
     Send,
+    /// Save the queued prompt open in the field.
+    Save,
     Queue,
     Redirect,
     Steer,
@@ -321,6 +505,7 @@ impl Primary {
     pub fn label(self, s: &App) -> &'static str {
         match self {
             Primary::Send => t!(s, "composer.send"),
+            Primary::Save => t!(s, "queue.save"),
             Primary::Queue => t!(s, "composer.queue"),
             Primary::Redirect => t!(s, "composer.redirect"),
             Primary::Steer => t!(s, "composer.steer"),
@@ -332,6 +517,9 @@ impl Primary {
 /// The main button for the open session: Send when idle; while a turn runs, Stop with nothing
 /// typed, else what the busy mode makes of a text (a queue for attachments).
 pub fn primary(s: &App, open: &OpenSession, has_text: bool, has_attachments: bool) -> Primary {
+    if queue::editing(&s.model, &open.session_id).is_some() {
+        return Primary::Save;
+    }
     if !open.running {
         return Primary::Send;
     }
@@ -371,6 +559,26 @@ pub(crate) fn action(key: &str, label: &str, dark: bool, enabled: bool, press: i
     b
 }
 
+/// A quiet button whose press needs the frame's `Tx` (the file dialog is shown through it): it
+/// takes little room, so it never pushes Send out of a narrow window.
+fn action_tx(key: &str, label: &str, help: &str, dark: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    let t = tok::theme(dark);
+    el().key(key.to_owned())
+        .role("button")
+        .label(help)
+        .focusable(true)
+        .press_on_return()
+        .px(8.0)
+        .h(30.0)
+        .radius(8.0)
+        .center()
+        .hover_fill(t.hover)
+        .focus_fill(t.hover)
+        .on_press_tx(press)
+        .help(help)
+        .child(text(label).color(t.text_secondary))
+}
+
 fn chips(s: &App, open: &OpenSession) -> Option<El> {
     let t = tok::theme(s.dark);
     let composer = s.model.composers.get(&open.session_id).filter(|c| !c.attachments.is_empty())?;
@@ -384,9 +592,13 @@ fn chips(s: &App, open: &OpenSession) -> Option<El> {
             AttachState::Failed(why) => (s.say(why), tok::accent(2, s.dark)),
         };
         let icon = if a.kind == AttachKind::Image { "🖼" } else { "📄" };
-        let (id, name) = (a.id.clone(), a.name.clone());
-        let label =
-            if state.is_empty() { a.name.clone() } else { tf!(s, "attach.label", name = a.name, state = state) };
+        // A pasted text is "Pasted text (12,345 characters)", not the file name it is staged under.
+        let shown = match a.pasted {
+            Some(chars) => tn!(s, "attach.pasted", chars as u64),
+            None => a.name.clone(),
+        };
+        let (id, name) = (a.id.clone(), shown.clone());
+        let label = if state.is_empty() { shown.clone() } else { tf!(s, "attach.label", name = shown, state = state) };
         let session = open.session_id.clone();
         let mut reason = text(state.clone()).truncate().min_w(0.0).shrink().font(type_::LABEL).color(color);
         if !state.is_empty() {
@@ -407,7 +619,7 @@ fn chips(s: &App, open: &OpenSession) -> Option<El> {
                 // reason in full is the chip's label and the reason's tooltip), the ✕ stays.
                 .min_w(0.0)
                 .shrink()
-                .child(text(format!("{icon} {}", a.name)).truncate().font(type_::LABEL).color(t.text)) // i18n-ok: an icon and a file name
+                .child(text(format!("{icon} {name}")).truncate().font(type_::LABEL).color(t.text)) // i18n-ok: an icon and a file name
                 .child(reason)
                 .child(link(format!("remove-attachment-{id}"), "✕", s.dark, move |s| {
                     s.dispatch(Event::RemoveAttachment { session_id: session.clone(), id: id.clone() });
@@ -434,8 +646,12 @@ fn queue_panel(s: &App, open: &OpenSession) -> Option<El> {
         tn!(s, "composer.queued", rows.len() as u64)
     };
     let mut panel = col().key("queue").role("group").label(title.clone()).w_full().gap(4.0).child(muted(title, s.dark));
-    for q in rows {
+    let editable: Vec<bool> =
+        rows.iter().map(|q| queue::can_edit(&s.model, &open.session_id, &q.admission_id)).collect();
+    let open_edit = queue::editing(&s.model, &open.session_id).map(|e| e.admission_id.clone());
+    for (at, q) in rows.into_iter().enumerate() {
         let (session, admission) = (open.session_id.clone(), q.admission_id.clone());
+        let being_edited = open_edit.as_deref() == Some(q.admission_id.as_str());
         let shown: String = q.text.chars().take(120).collect();
         let mut line = row()
             .key(format!("queue-row-{}", q.admission_id))
@@ -447,7 +663,7 @@ fn queue_panel(s: &App, open: &OpenSession) -> Option<El> {
             .gap(8.0)
             .items_center()
             .radius(8.0)
-            .fill(t.control_off)
+            .fill(if being_edited { t.hover } else { t.control_off })
             .child(text(shown).truncate().font(type_::LABEL).color(t.text).grow(1.0));
         if q.status == "unknown" {
             line = line
@@ -456,6 +672,20 @@ fn queue_panel(s: &App, open: &OpenSession) -> Option<El> {
                     s.dispatch(Event::ResolveUnknown { session_id: session.clone(), admission_id: admission.clone() });
                 }));
         } else {
+            // What the gateway lets be done with the row: edit it in the field (`replace`), and
+            // send it to the back when another that can be moved follows it.
+            if editable[at] && !being_edited {
+                let id = q.admission_id.clone();
+                line = line.child(link(format!("edit-queued-{id}"), t!(s, "queue.edit"), s.dark, move |s| {
+                    s.edit_queued(Some(id.clone()));
+                }));
+                if editable[at + 1..].iter().any(|e| *e) {
+                    let id = q.admission_id.clone();
+                    line = line.child(link(format!("move-back-{id}"), t!(s, "queue.move_back"), s.dark, move |s| {
+                        s.move_queued_to_back(&id);
+                    }));
+                }
+            }
             if q.controls.iter().any(|c| c == "steer") {
                 let (session, admission) = (open.session_id.clone(), q.admission_id.clone());
                 line = line.child(link(
@@ -496,10 +726,41 @@ pub(crate) fn popover(s: &App, cx: &mut Cx<App>) -> Option<El> {
     let t = tok::theme(s.dark);
     let caret = cx.caret("composer")?;
     let shown = items.len().min(POPOVER_ROWS);
-    let height = 8.0 + 30.0 * shown as f32;
-    let mut list = col().key("completions").role("listbox").label(t!(s, "composer.suggestions")).gap(0.0).padding(4.0);
     let first = s.pick.min(items.len() - 1).saturating_sub(POPOVER_ROWS - 1).min(items.len() - shown);
+    // Commands and skills are listed under their own headings (the gateway tags each row); a list
+    // of paths has none.
+    let grouped = items.iter().any(|i| i.kind != ItemKind::Other);
+    let heading_of = |kind: ItemKind| match kind {
+        ItemKind::Skill => Some(t!(s, "composer.group.skills")),
+        ItemKind::Command => Some(t!(s, "composer.group.commands")),
+        ItemKind::Other => None,
+    };
+    let mut headings = 0;
+    let mut before = None;
+    for item in items.iter().skip(first).take(shown) {
+        if grouped && before != Some(item.kind) && heading_of(item.kind).is_some() {
+            headings += 1;
+        }
+        before = Some(item.kind);
+    }
+    let height = 8.0 + 30.0 * shown as f32 + HEADING_ROW * headings as f32;
+    let mut list = col().key("completions").role("listbox").label(t!(s, "composer.suggestions")).gap(0.0).padding(4.0);
+    let mut before = None;
     for (i, item) in items.iter().enumerate().skip(first).take(shown) {
+        if grouped
+            && before != Some(item.kind)
+            && let Some(heading) = heading_of(item.kind)
+        {
+            list = list.child(
+                text(heading)
+                    .key(format!("completion-heading-{i}"))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .px(8.0)
+                    .h(HEADING_ROW),
+            );
+        }
+        before = Some(item.kind);
         let on = i == s.pick.min(items.len() - 1);
         let hint = (!item.meta.is_empty()).then(|| item.meta.chars().take(48).collect::<String>());
         let mut line = row()
@@ -533,6 +794,42 @@ pub(crate) fn popover(s: &App, cx: &mut Cx<App>) -> Option<El> {
     )
 }
 
+/// The line above the field while a queued prompt is open in it: what it is, how it ends, and why
+/// a save did not go through.
+fn editing_bar(s: &App, edit: &queue::QueueEdit) -> El {
+    let t = tok::theme(s.dark);
+    let saving = edit.state == EditState::Saving;
+    let mut bar = col().key("queue-edit").role("group").label(t!(s, "queue.editing")).w_full().gap(4.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                text(if saving { t!(s, "queue.saving") } else { t!(s, "queue.editing") })
+                    .wrap()
+                    .min_w(0.0)
+                    .font(type_::LABEL)
+                    .color(t.text)
+                    .grow(1.0),
+            )
+            .child(link("queue-stop-editing", t!(s, "queue.cancel_edit"), s.dark, |s| s.cancel_queue_edit())),
+    );
+    if let EditState::Failed(why) = &edit.state {
+        let said = tf!(s, "queue.failed", why = s.say(why));
+        bar = bar.child(
+            row()
+                .key("queue-edit-error")
+                .role("alert")
+                .label(said.clone())
+                .gap(8.0)
+                .items_center()
+                .child(dot(tok::accent(2, s.dark)))
+                .child(text(said).wrap().font(type_::LABEL).color(t.text).grow(1.0)),
+        );
+    }
+    bar
+}
+
 /// The composer for the open session.
 pub fn view(s: &App, open: &OpenSession) -> El {
     let t = tok::theme(s.dark);
@@ -543,8 +840,10 @@ pub fn view(s: &App, open: &OpenSession) -> El {
     let has_attachments = composer.is_some_and(|c| c.attachments.iter().any(|a| a.state == AttachState::Ready));
     let primary = primary(s, open, has_text, has_attachments);
     let hold = held(&s.model, &open.session_id);
+    let saving = queue::editing(&s.model, &open.session_id).is_some_and(|e| e.state == EditState::Saving);
     let can_send = match primary {
         Primary::Stop => true,
+        Primary::Save => has_text && !saving,
         _ => (has_text || has_attachments) && hold.is_none(),
     };
 
@@ -563,13 +862,7 @@ pub fn view(s: &App, open: &OpenSession) -> El {
         .on_input_change(|s: &mut App, _| s.draft_changed())
         .on_submit(|s: &mut App, _| s.send(SendHow::Default))
         .on_input_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.composer_key(ev, tx))
-        .on_input_paste(|s: &mut App, content: &ClipboardContent, _| match content.image() {
-            Some(image) => {
-                s.attach_image(image.png());
-                true
-            }
-            None => false,
-        })
+        .on_input_paste(|s: &mut App, content: &ClipboardContent, _| s.paste(content))
         .on_drop_files(|s: &mut App, paths: &[PathBuf], _| s.attach_paths(paths));
 
     // In a window too short for the transcript's least height plus a card and the field, the bar
@@ -605,9 +898,25 @@ pub fn view(s: &App, open: &OpenSession) -> El {
     if let Some(chips) = chips(s, open) {
         out = out.child(chips);
     }
+    if let Some(why) = &s.attach_error {
+        out = out.child(
+            row()
+                .key("attach-error")
+                .role("alert")
+                .label(s.say(why))
+                .gap(8.0)
+                .items_center()
+                .child(dot(tok::accent(2, s.dark)))
+                .child(text(s.say(why)).wrap().font(type_::LABEL).color(t.text).grow(1.0)),
+        );
+    }
+    if let Some(edit) = queue::editing(&s.model, &open.session_id) {
+        out = out.child(editing_bar(s, edit));
+    }
     out = out.child(field);
 
     let hint = match hold {
+        _ if queue::editing(&s.model, &open.session_id).is_some() => t!(s, "queue.hint"),
         Some(Held::Attachments) => t!(s, "composer.hint.attachments"),
         Some(Held::BusyMode) => t!(s, "composer.hint.busy_mode"),
         None if s.model.needs_you(&open.session_id) => t!(s, "composer.hint.needs_you"),
@@ -615,6 +924,10 @@ pub fn view(s: &App, open: &OpenSession) -> El {
         None => t!(s, "composer.hint.idle"),
     };
     let mut buttons = row().gap(8.0).items_center();
+    buttons =
+        buttons.child(action_tx("attach", t!(s, "attach.choose"), t!(s, "attach.choose_help"), s.dark, |s, tx| {
+            s.choose_files(tx)
+        }));
     // Steer is a button of its own while another mode is the default, for a text-only message.
     let waiting = s.model.needs_you(&open.session_id);
     if open.running
@@ -631,7 +944,9 @@ pub fn view(s: &App, open: &OpenSession) -> El {
         _ => s.send(SendHow::Default),
     };
     buttons = buttons.child(action("send", primary.label(s), s.dark, can_send, press));
-    out = out.child(row().w_full().gap(12.0).items_center().child(muted(hint, s.dark).grow(1.0)).child(buttons));
+    // On a narrow window the buttons go under the hint rather than past the edge.
+    out = out
+        .child(row().w_full().gap(8.0).items_center().flex_wrap().child(muted(hint, s.dark).grow(1.0)).child(buttons));
     out
 }
 
@@ -640,7 +955,7 @@ mod tests {
     use super::*;
 
     fn item(text: &str) -> CompletionItem {
-        CompletionItem { text: text.into(), display: text.into(), meta: String::new() }
+        CompletionItem { text: text.into(), display: text.into(), meta: String::new(), kind: ItemKind::Other }
     }
 
     #[test]

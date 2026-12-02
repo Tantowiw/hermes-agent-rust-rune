@@ -143,12 +143,18 @@ fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
     app.drive(now, tx)
 }
 
+/// Enter and Escape answer the card at the front only when nothing has the focus.
+fn on_key(app: &mut App, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    app.global_key(ev, tx)
+}
+
 fn main() {
     start_logging();
     rune::run(AppSpec::<App> {
         scenes: scenes::SCENES,
         setup: Some(setup),
         poll: Some(poll),
+        on_key: Some(on_key),
         ..AppSpec::new("Hermes", (960.0, 640.0), App::default, app_view) // i18n-ok: the product's name
     });
 }

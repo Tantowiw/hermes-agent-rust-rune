@@ -40,12 +40,13 @@ pub mod prompts;
 pub mod rest;
 mod scope;
 pub mod sessions;
+pub mod slash;
 #[cfg(test)]
 mod support;
 pub mod transcript;
 pub mod update;
 
-use composer::{AttachItem, BusyLoad, CompletionKind, Composer, Control, FileData, SendHow};
+use composer::{AttachItem, BusyLoad, CompletionKind, ComposeEvent, Composer, Control, FileData, SendHow};
 pub use connections::{
     ConnectionCenter, ConnectionEditor, ConnectionSecrets, ConnectionTest, EditorKind, HeaderDraft,
     LOCAL_STORE_DEFAULT_LABEL, OAuthWork, Route, SecretState, SettingsPage, StoreOp,
@@ -347,6 +348,12 @@ pub enum Tag {
         text: Words,
         mode: composer::BusyMode,
     },
+    /// A slash command's calls, the command catalog, a queued prompt's replacement.
+    Compose {
+        epoch: u64,
+        session_id: String,
+        op: slash::Op,
+    },
 }
 
 impl Tag {
@@ -368,6 +375,7 @@ impl Tag {
             | Tag::Attach { epoch, .. }
             | Tag::Complete { epoch, .. }
             | Tag::Control { epoch, .. }
+            | Tag::Compose { epoch, .. }
             | Tag::Steer { epoch, .. } => *epoch,
         }
     }
@@ -767,6 +775,8 @@ pub enum Event {
     },
     /// The Models and Profiles pages, the profile switcher and the model overlay.
     Page(PageEvent),
+    /// The composer's keys and controls beyond sending: history, the queue, a large paste.
+    Compose(ComposeEvent),
 }
 
 /// Where "Open Settings" stands.
@@ -838,6 +848,8 @@ pub struct State {
     pub profiles: profiles::ProfileCenter,
     /// The Models page.
     pub models_page: models::ModelsCenter,
+    /// The command catalogs, and the `@path` answers kept for a moment.
+    pub slash: slash::SlashState,
 }
 
 impl State {
@@ -1159,6 +1171,7 @@ impl fmt::Debug for Event {
             Event::OAuthCancel { id } => f.debug_struct("OAuthCancel").field("id", id).finish(),
             Event::ConnectionDialChanged { id } => f.debug_struct("ConnectionDialChanged").field("id", id).finish(),
             Event::Page(event) => f.debug_tuple("Page").field(event).finish(),
+            Event::Compose(event) => f.debug_tuple("Compose").field(event).finish(),
         }
     }
 }
@@ -1232,6 +1245,7 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
             }
         }
         Event::Page(event) => pages::step(state, event, &mut out),
+        Event::Compose(event) => composer::step(state, event, &mut out),
         Event::Navigate { route } => {
             connections::step(state, Event::Navigate { route }, &mut out);
             pages::navigated(state, &mut out);
@@ -1385,7 +1399,9 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
 /// words of a steer still awaiting its answer are the user's: they go back into their session's
 /// draft. `remember`: the user chose it.
 fn dial(state: &mut State, connection_id: Option<String>, remember: bool, out: &mut Vec<Command>) {
-    for (session_id, text) in std::mem::take(&mut state.steering).into_values() {
+    // A typed answer whose reply will never come is the user's words too.
+    let typed = composer::take_typed(state);
+    for (session_id, text) in std::mem::take(&mut state.steering).into_values().chain(typed) {
         let draft = state.drafts.entry(session_id).or_default();
         *draft = if draft.trim().is_empty() { text } else { format!("{text}\n{draft}") };
     }
@@ -1453,6 +1469,7 @@ pub(crate) fn forget_session(state: &mut State, session_id: &str) {
     state.open.remove(session_id);
     state.composers.remove(session_id);
     state.busy_modes.remove(session_id);
+    slash::forget(state, session_id);
     if state.active_session.as_deref() == Some(session_id) {
         state.active_session = None;
     }
@@ -1551,6 +1568,8 @@ fn prune_inputs(state: &mut State, session_id: &str) {
 fn live(state: &mut State, frame: EventFrame, out: &mut Vec<Command>) {
     match frame.kind.as_str() {
         "sessions.changed" => return sessions::refresh(state, out),
+        // A skill root moved: the commands the catalogs list are old.
+        "skills.changed" => return slash::invalidate_all(state, out),
         // A server request timed out or was withdrawn (interrupt, close): its card goes.
         "request.cancel" => {
             if let Some(id) = frame.payload.get("id").and_then(Value::as_str) {
@@ -1709,6 +1728,7 @@ fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &m
                     }
                     let cursor = seq.zip(epoch);
                     composer::load_busy_mode(state, &session_id, out);
+                    slash::ensure_catalog(state, &session_id, out);
                     out.push(Command::Watch { session_id, profile: None, cursor });
                 }
                 Err(e) => open.read_error = Some(e.text()),
@@ -1733,8 +1753,39 @@ fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &m
             {
                 p.answered = false;
             }
+            composer::typed_answer_settled(state, &session_id, &prompt_id, result.as_ref().err());
         }
+        Tag::Compose { session_id, op, .. } => slash::answered(state, &session_id, op, result, out),
     }
+}
+
+/// A session `session.create` made is opened from its snapshot (no second read) and shown.
+///
+/// `profile` is the one the create was asked under (the session lives there, whatever the window
+/// looks at when the answer comes). `show`: the window still looks at the session `/new` was typed
+/// in; one that moved on meanwhile is not taken back.
+pub(crate) fn adopt_new_session(
+    state: &mut State,
+    session_id: &str,
+    snapshot: &Value,
+    profile: Option<String>,
+    show: bool,
+    out: &mut Vec<Command>,
+) {
+    let mut open = OpenSession { session_id: session_id.to_owned(), profile, ..OpenSession::default() };
+    adopt_snapshot(&mut open, snapshot);
+    open.version += 1;
+    state.open.insert(session_id.to_owned(), open);
+    if show {
+        state.active_session = Some(session_id.to_owned());
+    }
+    let seq = snapshot.get("last_sequence").and_then(Value::as_u64);
+    let epoch = snapshot.get("replay_epoch").and_then(Value::as_str).map(str::to_owned);
+    composer::load_busy_mode(state, session_id, out);
+    slash::ensure_catalog(state, session_id, out);
+    out.push(Command::Watch { session_id: session_id.to_owned(), profile: None, cursor: seq.zip(epoch) });
+    // The list shows it once it has a message; `sessions.changed` says when.
+    sessions::refresh(state, out);
 }
 
 /// Take a snapshot (`session.resume`/`session.create`): its transcript when it carries messages

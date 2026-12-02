@@ -50,8 +50,10 @@ pub mod connection;
 pub mod forms;
 pub mod model_menu;
 pub mod models_page;
+pub mod paste;
 pub mod profiles_page;
 pub mod prompts;
+pub mod resume;
 pub mod scenes;
 pub mod settings;
 pub mod sidebar;
@@ -97,6 +99,8 @@ pub enum Menu {
     MainModel,
     /// The model pinned to a profile (the profile editor).
     ProfilePin,
+    /// The saved sessions `/resume` offers.
+    Resume,
 }
 
 /// The title being typed.
@@ -158,6 +162,10 @@ pub struct App {
     pub dropdown_open: Option<String>,
     /// The model picker's filter.
     pub model_filter: TextEdit,
+    /// The session picker's filter (`/resume`).
+    pub resume_filter: TextEdit,
+    /// Why the file dialog could not show, or what it could not attach.
+    pub attach_error: Option<Text>,
     /// The keys typed on the Models page.
     pub models_ui: models_page::ModelsUi,
     /// The fields of the profile dialogs and the editor.
@@ -176,6 +184,9 @@ pub struct App {
     dialog_id: Option<String>,
     /// A focused field is going away: the next [`App::drive`] drops the focus.
     pub(crate) blur_wanted: bool,
+    /// The control to focus on the next [`App::drive`] (the message field after a queued prompt
+    /// was opened in it).
+    pub(crate) focus_wanted: Option<&'static str>,
     markdown: [MarkdownStyle; 2],
     outbox: Vec<Command>,
     port: Option<Box<dyn Port>>,
@@ -205,6 +216,8 @@ impl Default for App {
             settings_nav: true,
             dropdown_open: None,
             model_filter: TextEdit::default(),
+            resume_filter: TextEdit::default(),
+            attach_error: None,
             models_ui: models_page::ModelsUi::default(),
             profiles_ui: profiles_page::ProfilesUi::default(),
             profile_menu_open: false,
@@ -214,6 +227,7 @@ impl Default for App {
             dialog_since: None,
             dialog_id: None,
             blur_wanted: false,
+            focus_wanted: None,
             markdown: [MarkdownStyle::neutral(false), MarkdownStyle::neutral(true)],
             outbox: Vec::new(),
             port: None,
@@ -479,6 +493,8 @@ impl App {
         self.drafts.values().any(|d| composing(&d.edit))
             || composing(&self.scratch)
             || self.rename.as_ref().is_some_and(|r| composing(&r.edit))
+            || composing(&self.model_filter)
+            || composing(&self.resume_filter)
             || self.prompt_ui.other.values().any(composing)
             || self.prompt_ui.secrets.values().any(composing)
             || self.connection_form.fields.values().any(composing)
@@ -533,6 +549,7 @@ impl App {
     /// Show a session: read it, watch it.
     pub fn open_session(&mut self, session_id: &str) {
         self.close_popover();
+        self.attach_error = None;
         self.rename = None;
         self.menu = Menu::Closed;
         self.show_sessions = false;
@@ -728,6 +745,7 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
         models_page::disconnect_overlay(s),
         profiles_page::dialog_overlay(s),
         model_menu::overlay(s, cx),
+        resume::overlay(s),
     ]
     .into_iter()
     .flatten()

@@ -25,5 +25,13 @@
   "composer.hint.busy_mode": "Checking how Hermes takes messages while it works…",
   "composer.hint.needs_you": "Hermes is waiting for your answer above (Tab goes to it). A message sent now is queued.",
   "composer.hint.running": "Enter sends · ⌘Enter queues · Esc stops",
-  "composer.hint.idle": "Enter sends · Shift+Enter for a new line · @ for files · / for commands"
+  "composer.hint.idle": "Enter sends · Shift+Enter for a new line · @ for files · / for commands",
+  "attach.paste_too_big": "That text is too large to attach.",
+  "attach.pasted.one": "Pasted text ({{n}} character)",
+  "attach.pasted.other": "Pasted text ({{n}} characters)",
+  "attach.choose": "Attach",
+  "attach.choose_title": "Attach files to the message",
+  "composer.group.commands": "Commands",
+  "composer.group.skills": "Skills",
+  "attach.choose_help": "Attach files from this computer"
 }

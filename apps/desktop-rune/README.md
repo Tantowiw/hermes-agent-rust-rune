@@ -85,6 +85,20 @@ show. `cargo xtask check-strings` fails when a view holds a sentence of its own,
 bridge hands English to a view as `Text::raw`/`Failure::new` (`// i18n-ok: why` marks the rare one that
 must stay); what it cannot see is listed at the top of `xtask/src/strings.rs`.
 
+## The composer, slash commands and the queue
+
+A line that starts with `/name` is a command, never a prompt (`crates/hermes-model/src/slash.rs`): a
+table of what the app does itself, opens a picker for or leaves to the gateway
+(`slash/table.rs`) decides first, the session's `commands.catalog` adds skills, plugin and quick
+commands, and the gateway runs them (`slash.exec`, then `command.dispatch` for the directives). The
+theme and the pickers (`/skin`, `/model`, `/resume`) are the window's. `Up` and `Down` walk the
+messages sent before, `Up` in an empty field opens the newest queued prompt for editing
+(`prompt.replace_queued`), `Cmd+Shift+K` takes the next one, a paste of more than 3,000 characters is
+an attachment, a pasted link an `@url:` reference, and the paperclip opens the system file dialog
+(the `native-file-dialog` feature of Rune, enabled in `apps/hermes-desktop`). Enter and Escape answer
+the card at the front only when nothing has the focus: an Enter in the message field sends the
+message and can never approve a command.
+
 ## The parity ledger and the recordings
 
 `PARITY.md` lists what the Electron app, the bundled plugins and the gateway offer and where each

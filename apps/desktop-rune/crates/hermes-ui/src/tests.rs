@@ -807,12 +807,18 @@ fn slash_completion_opens_at_the_caret_and_tab_or_enter_takes_the_highlighted_it
     key(&mut rt, Key::Tab);
     assert_eq!(rt.state.drafts[scenes::SESSION].edit.text, "/heartbeat ");
     assert!(rt.state.model.drafts.get(scenes::SESSION).is_some_and(|d| d == "/heartbeat "));
-    // Enter with the popover closed sends.
+    // Enter with the popover closed never sends the command to the model as a prompt. This one is
+    // not in the desktop's table, so while the session's catalog is unknown it waits (the gateway
+    // would run whatever it is asked) and the composer says so; the line stays.
     rt.frame(1.0 / 60.0);
     let out = sent(&mut rt, &fake);
     assert!(submits_of(&out).is_empty());
     key(&mut rt, Key::Enter);
-    assert_eq!(submits_of(&sent(&mut rt, &fake)).len(), 1);
+    let out = sent(&mut rt, &fake);
+    assert!(submits_of(&out).is_empty(), "a command is not a prompt: {out:?}");
+    assert!(call_of(&out, "slash.exec").is_none(), "{out:?}");
+    assert!(rt.find("control-error").is_some());
+    assert_eq!(rt.state.drafts[scenes::SESSION].edit.text, "/heartbeat ");
 }
 
 #[test]
@@ -1571,6 +1577,7 @@ fn every_button_says_what_it_is_by_role_and_name() {
     assert_eq!((choice["role"].as_str(), choice["name"].as_str()), (Some("radio-button"), Some("hijau")));
 }
 
+mod compose;
 mod languages;
 mod models;
 mod profiles;

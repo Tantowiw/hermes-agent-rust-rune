@@ -342,10 +342,89 @@ pub fn composer_slash(app: &mut App) {
     completed(
         app,
         json!({"items": [
-            {"text": "help", "display": "/help", "meta": "Show available commands"},
-            {"text": "heartbeat", "display": "/heartbeat", "meta": "Check the gateway heartbeat"},
-            {"text": "history", "display": "/history", "meta": "Show this session's history"}]}),
+            {"text": "help", "display": "/help", "meta": "Show available commands", "kind": "command"},
+            {"text": "heartbeat", "display": "/heartbeat", "meta": "Check the gateway heartbeat", "kind": "command"},
+            {"text": "help-me-write", "display": "/help-me-write", "meta": "Draft a reply in your voice", "kind": "skill"},
+            {"text": "hello-notes", "display": "/hello-notes", "meta": "Summarise today's notes", "kind": "skill"}]}),
     );
+}
+
+/// A large text pasted: staged as a file, shown as "Pasted text (n characters)", with a message
+/// typed beside it.
+pub fn composer_paste(app: &mut App) {
+    use hermes_model::composer::ComposeEvent;
+    connected(app, 12, false);
+    open(app, messages(4), json!({}));
+    let text = "Baris log yang panjang. ".repeat(520);
+    app.dispatch(Event::Compose(ComposeEvent::PasteText { session_id: SESSION.into(), id: "p1".into(), text }));
+    for command in take(app) {
+        if let Command::Call { tag: tag @ Tag::Attach { .. }, method: "file.attach", .. } = command {
+            let staged = json!({"attached": true, "ref_text": "@file:pasted_content_p1.txt"});
+            app.dispatch(Event::Answered { tag, result: Ok(staged) });
+        }
+    }
+    take(app);
+    type_text(app, "Ringkas log ini dan cari penyebab galatnya.");
+    take(app);
+}
+
+/// A queued prompt open in the field: the banner says so, and Enter would save it.
+pub fn queue_edit(app: &mut App) {
+    use hermes_model::composer::ComposeEvent;
+    queue(app);
+    app.dispatch(Event::Compose(ComposeEvent::EditQueued { session_id: SESSION.into(), admission_id: None }));
+    app.reconcile_drafts();
+    take(app);
+}
+
+/// The save of that edit was refused: the text stays and the banner says why.
+pub fn queue_edit_failed(app: &mut App) {
+    queue_edit(app);
+    type_text(app, "Setelah itu, jalankan tes dan lintnya");
+    app.dispatch(Event::Send { session_id: SESSION.into(), input_id: "save-1".into() });
+    for command in take(app) {
+        if let Command::Call { tag: tag @ Tag::Compose { .. }, method: "prompt.replace_queued", .. } = command {
+            let why = hermes_model::Failure {
+                code: Some(4001),
+                message: "admission_started".into(),
+                data: None,
+                local: None,
+            };
+            app.dispatch(Event::Answered { tag, result: Err(why) });
+        }
+    }
+    take(app);
+}
+
+/// What a command answered, written into the transcript.
+pub fn slash_output(app: &mut App) {
+    connected(app, 12, false);
+    open(app, messages(4), json!({}));
+    app.dispatch(Event::DraftChanged { session_id: SESSION.into(), text: "/status".into() });
+    app.dispatch(Event::Send { session_id: SESSION.into(), input_id: "cmd-1".into() });
+    for command in take(app) {
+        if let Command::Call { tag: tag @ Tag::Compose { .. }, method: "slash.exec", .. } = command {
+            let output = json!({"output": "Model: claude-sonnet\nProvider: anthropic\nContext: 18% of 200k tokens\nUptime: 3h 12m"});
+            app.dispatch(Event::Answered { tag, result: Ok(output) });
+        }
+    }
+    take(app);
+}
+
+/// `/resume` opened over the session list.
+pub fn resume_menu(app: &mut App) {
+    connected(app, 14, true);
+    open(app, messages(4), json!({}));
+    app.open_resume("");
+    take(app);
+}
+
+/// `/resume ses` with a few words typed after it.
+pub fn resume_menu_filtered(app: &mut App) {
+    connected(app, 14, true);
+    open(app, messages(4), json!({}));
+    app.open_resume("2");
+    take(app);
 }
 
 /// A path being completed in the middle of a message.
@@ -895,7 +974,13 @@ pub const SCENES: &[Scene] = &[
     ("composer-slash", composer_slash),
     ("composer-path", composer_path),
     ("composer-attachments", composer_attachments),
+    ("composer-paste", composer_paste),
     ("queue", queue),
+    ("queue-edit", queue_edit),
+    ("queue-edit-failed", queue_edit_failed),
+    ("slash-output", slash_output),
+    ("resume-menu", resume_menu),
+    ("resume-menu-filtered", resume_menu_filtered),
     ("update-available", update_available),
     ("approval", approval),
     ("approval-always", approval_always),

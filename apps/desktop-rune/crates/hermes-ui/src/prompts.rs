@@ -206,6 +206,9 @@ impl App {
         if std::mem::take(&mut self.blur_wanted) {
             tx.blur();
         }
+        if let Some(key) = self.focus_wanted.take() {
+            tx.focus(key, false);
+        }
         polled || ticked
     }
 
@@ -286,6 +289,81 @@ impl App {
 }
 
 impl App {
+    /// Enter and Escape for the card at the front, given to the window when nothing has the focus
+    /// (Electron's `handleApprovalKey`): Enter runs a command once, Escape rejects it or skips a
+    /// question or cancels a hidden-field request. Never a key typed in a field: a field, and a
+    /// button that has the focus, take their own keys first, so an Enter in the message field sends
+    /// the message and can never approve anything. Not while an input method composes, not with a
+    /// modifier, and not when the key is held down (the next card would be answered by the same
+    /// press). A card that has just come in ignores it ([`SETTLE_S`]), as it ignores a click.
+    pub fn card_key(&mut self, ev: &KeyEvent, repeating: bool) -> bool {
+        let plain = !(ev.mods.shift || ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.logo);
+        if !plain || repeating || self.composing() || !matches!(ev.key, Key::Enter | Key::Escape) {
+            return false;
+        }
+        // Only a card the user can see: on a Settings page, in a narrow window showing the list, or
+        // under an overlay the card is not in front of anyone, and a key must not answer it.
+        if !self.cards_in_view() {
+            return false;
+        }
+        let Some(open) = self.active() else { return false };
+        let session_id = open.session_id.clone();
+        let (front, _, _) = waiting(self, open);
+        let enter = ev.key == Key::Enter;
+        // "Always allow…" asks again before it is sent: Escape is "no" to that question, not a
+        // rejection of the command, and Enter is not a "yes" to it.
+        if self.prompt_ui.confirm_always.is_some() && matches!(front, Some(Front::Prompt(_))) {
+            if !enter {
+                self.cancel_always();
+            }
+            return !enter;
+        }
+        match front {
+            Some(Front::Prompt(p)) => {
+                let prompt_id = p.prompt_id.clone();
+                match (p.approval(), p.clarify()) {
+                    (Some(a), _) => {
+                        let wanted = if enter { Choice::Once } else { Choice::Deny };
+                        if !a.choices.contains(&wanted) {
+                            return false;
+                        }
+                        self.answer_approval(&session_id, &prompt_id, wanted);
+                        true
+                    }
+                    (None, Some(_)) => {
+                        self.answer_clarify(&session_id, &prompt_id, !enter);
+                        true
+                    }
+                    (None, None) => false,
+                }
+            }
+            Some(Front::Request(r, _)) if !enter => {
+                let id = r.id.clone();
+                self.submit_secret(&id, true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The cards are on screen: the chat route, its session pane showing (a narrow window takes
+    /// turns with the list), and no popup of the sidebar open over the window. (A modal dialog or
+    /// menu keeps its keys to itself: they never reach the window's handler.)
+    pub fn cards_in_view(&self) -> bool {
+        let session_shown = !self.compact() || !(self.show_sessions || self.active().is_none());
+        matches!(self.model.route, hermes_model::Route::Chat)
+            && session_shown
+            && !self.picker_open
+            && !self.profile_menu_open
+    }
+
+    /// The window's key handler (`AppSpec::on_key`): Rune gives it a key when nothing has the focus,
+    /// or after the focused control passed it on. Only the first case is the card's: a key a field
+    /// or a button took, or one pressed while something has the focus, is theirs.
+    pub fn global_key(&mut self, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+        tx.focused().is_none() && self.card_key(ev, tx.key_repeat())
+    }
+
     /// The control of the card at the front that a keyboard user lands on (Tab in an empty message
     /// field): an approval's first choice, a question's first choice or its free field, a hidden
     /// field. `None` when nothing waits.

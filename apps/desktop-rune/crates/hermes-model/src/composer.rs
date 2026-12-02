@@ -25,9 +25,25 @@
 //!   (`@file:name`) is put in front of the prompt. A file on this computer is attached by path; for
 //!   a gateway elsewhere its bytes are read here and sent as a data URL.
 //!
+//! - **Slash commands** are commands, not prompt text ([`crate::slash`]); a typed text answers a
+//!   waiting question (below); a queued prompt can be edited in the field and a message sent
+//!   earlier recalled with Up and Down ([`history`], [`queue`]).
+//! - **A typed text answers a question that waits.** A clarify card takes the draft as its answer:
+//!   a text that is one of its choices (case aside) answers with that choice, any other is the
+//!   free-text answer. A command or attachments cannot be an answer: they are not taken. If the
+//!   answer never reaches the gateway the words come back to the draft.
+//! - **A large paste becomes an attachment** (over [`LARGE_PASTE_CHARS`]), a text file named
+//!   `pasted_content_<id>.txt`, staged like any file; its first characters ride along as
+//!   `title_preview` so the session can be titled from it.
+//!
 //! Reading a file is IO: the model asks for it ([`crate::Command::ReadFile`]) and hears back
 //! ([`crate::Event::FileRead`]).
 
+pub mod history;
+pub mod queue;
+
+use crate::prompts::{bare_choice, clarify_answer};
+use crate::slash;
 use crate::{Command, Failure, State, Tag, Words};
 use base64::Engine as _;
 use hermes_text::{Text, msg};
@@ -71,6 +87,16 @@ pub enum SendHow {
     Steer,
 }
 
+/// A paste of more characters than this becomes a text attachment (`large-paste.ts`).
+pub const LARGE_PASTE_CHARS: usize = 3_000;
+/// The characters of a pasted text that ride as `title_preview` (the gateway keeps 1,000).
+const TITLE_PREVIEW_CHARS: usize = 1_000;
+
+/// A paste the field should turn into an attachment rather than insert.
+pub fn is_large_paste(text: &str) -> bool {
+    text.chars().count() > LARGE_PASTE_CHARS
+}
+
 /// An image the gateway accepts through `image.attach_bytes` is no bigger than this.
 pub const IMAGE_MAX_BYTES: usize = 25 * 1024 * 1024;
 /// A file sent as a data URL (a gateway elsewhere) is no bigger than this.
@@ -104,6 +130,10 @@ pub struct Attachment {
     pub mime: Option<String>,
     /// A file's reference in the prompt (`@file:name`).
     pub ref_text: Option<String>,
+    /// A pasted text, by its length in characters (its chip says "Pasted text", not a file name).
+    pub pasted: Option<usize>,
+    /// The start of a pasted text, for the session's title.
+    pub preview: Option<Words>,
 }
 
 /// Where an attachment comes from.
@@ -113,6 +143,8 @@ pub enum Source {
     Path(String),
     /// Bytes the user pasted (an image).
     Bytes { name: String, bytes: Vec<u8> },
+    /// A text the user pasted that was too large to keep in the field.
+    Text { name: String, text: String },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -144,12 +176,22 @@ pub enum CompletionKind {
     Path,
 }
 
+/// What a `/` completion is (the gateway's `kind`): the popover groups by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ItemKind {
+    Command,
+    Skill,
+    #[default]
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionItem {
     /// What replaces the typed token.
     pub text: String,
     pub display: String,
     pub meta: String,
+    pub kind: ItemKind,
 }
 
 /// The popover's content for the latest request.
@@ -163,6 +205,108 @@ pub struct Completion {
     pub replace_from: Option<usize>,
     /// The latest request has not been answered; `items` are the previous answer's.
     pub loading: bool,
+}
+
+/// What the composer's own keys and controls ask beyond sending (`Event::Compose`).
+#[derive(Clone)]
+pub enum ComposeEvent {
+    /// Up: the next older message sent in this session.
+    HistoryOlder { session_id: String },
+    /// Down: toward the present.
+    HistoryNewer { session_id: String },
+    /// Open a queued prompt in the field (`None`: the newest the gateway lets be edited).
+    EditQueued { session_id: String, admission_id: Option<String> },
+    /// Up (older) or Down (newer) while a queued prompt is open.
+    StepQueueEdit { session_id: String, newer: bool },
+    /// Close the edit without saving.
+    CancelQueueEdit { session_id: String },
+    /// Send a queued prompt to the back of the queue. `submission_id`: a fresh id the app made.
+    MoveQueuedToBack { session_id: String, admission_id: String, submission_id: String },
+    /// Cmd+Shift+K.
+    TakeNextQueued { session_id: String },
+    /// A text too large for the field (see [`is_large_paste`]) became an attachment; `id` names it.
+    PasteText { session_id: String, id: String, text: String },
+    /// Write a line in the session's transcript on the client's behalf (a command's answer).
+    Say { session_id: String, text: Text },
+}
+
+impl std::fmt::Debug for ComposeEvent {
+    /// Names and counts: a pasted text and a line the user wrote are theirs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ComposeEvent::PasteText { session_id, id, text } => f
+                .debug_struct("PasteText")
+                .field("session_id", session_id)
+                .field("id", id)
+                .field("text", &format_args!("<{} chars>", text.chars().count()))
+                .finish(),
+            ComposeEvent::Say { session_id, .. } => f.debug_struct("Say").field("session_id", session_id).finish(),
+            ComposeEvent::HistoryOlder { session_id } => {
+                f.debug_struct("HistoryOlder").field("session_id", session_id).finish()
+            }
+            ComposeEvent::HistoryNewer { session_id } => {
+                f.debug_struct("HistoryNewer").field("session_id", session_id).finish()
+            }
+            ComposeEvent::EditQueued { session_id, admission_id } => f
+                .debug_struct("EditQueued")
+                .field("session_id", session_id)
+                .field("admission_id", admission_id)
+                .finish(),
+            ComposeEvent::StepQueueEdit { session_id, newer } => {
+                f.debug_struct("StepQueueEdit").field("session_id", session_id).field("newer", newer).finish()
+            }
+            ComposeEvent::CancelQueueEdit { session_id } => {
+                f.debug_struct("CancelQueueEdit").field("session_id", session_id).finish()
+            }
+            ComposeEvent::MoveQueuedToBack { session_id, admission_id, .. } => f
+                .debug_struct("MoveQueuedToBack")
+                .field("session_id", session_id)
+                .field("admission_id", admission_id)
+                .finish(),
+            ComposeEvent::TakeNextQueued { session_id } => {
+                f.debug_struct("TakeNextQueued").field("session_id", session_id).finish()
+            }
+        }
+    }
+}
+
+pub(crate) fn step(state: &mut State, event: ComposeEvent, out: &mut Vec<Command>) {
+    let touched = |state: &mut State, session_id: &str| {
+        if let Some(open) = state.open.get_mut(session_id) {
+            open.version += 1;
+        }
+    };
+    match event {
+        ComposeEvent::HistoryOlder { session_id } => {
+            if history::older(state, &session_id) {
+                touched(state, &session_id);
+            }
+        }
+        ComposeEvent::HistoryNewer { session_id } => {
+            if history::newer(state, &session_id) {
+                touched(state, &session_id);
+            }
+        }
+        ComposeEvent::EditQueued { session_id, admission_id } => queue::begin(state, &session_id, admission_id),
+        ComposeEvent::StepQueueEdit { session_id, newer } => queue::step(state, &session_id, newer),
+        ComposeEvent::CancelQueueEdit { session_id } => queue::cancel(state, &session_id),
+        ComposeEvent::MoveQueuedToBack { session_id, admission_id, submission_id } => {
+            queue::move_to_back(state, &session_id, admission_id, submission_id, out);
+        }
+        ComposeEvent::TakeNextQueued { session_id } => queue::drain_next(state, &session_id, out),
+        ComposeEvent::PasteText { session_id, id, text } => {
+            if state.open.contains_key(&session_id) {
+                let name = format!("pasted_content_{id}.txt");
+                attach(state, &session_id, vec![AttachItem { id, source: Source::Text { name, text } }], out);
+            }
+        }
+        ComposeEvent::Say { session_id, text } => {
+            if let Some(open) = state.open.get_mut(&session_id) {
+                open.transcript.notice("slash", text);
+                open.version += 1;
+            }
+        }
+    }
 }
 
 /// What a control (a call that is not a prompt) is for.
@@ -183,9 +327,25 @@ pub struct Composer {
     wanted: Option<(CompletionKind, String)>,
     in_flight: bool,
     generation: u64,
+    /// Up and Down are walking the messages sent before.
+    pub history: Option<history::Browse>,
+    /// A queued prompt is open in the field.
+    pub queue_edit: Option<queue::QueueEdit>,
+    /// The words of a typed answer awaiting its prompt's reply: they come back if it fails.
+    typed: Option<(String, Words)>,
+    /// Pasted texts being staged, by attachment id: if the gateway does not take one, the text goes
+    /// into the field after all (Electron keeps a paste inline when it cannot attach it).
+    pasting: std::collections::BTreeMap<String, Words>,
+    /// Queued prompts being sent to the back, by admission id (one move at a time).
+    pub(crate) moving: std::collections::BTreeSet<String>,
 }
 
 impl Composer {
+    #[cfg(test)]
+    pub(crate) fn pasting_is_empty(&self) -> bool {
+        self.pasting.is_empty()
+    }
+
     /// Every attachment is staged or failed (nothing is still being read or uploaded).
     pub fn settled(&self) -> bool {
         self.attachments.iter().all(|a| matches!(a.state, AttachState::Ready | AttachState::Failed(_)))
@@ -243,11 +403,16 @@ pub enum Held {
 }
 
 /// The session's draft with its attachments, as one send.
-struct Outgoing {
-    text: String,
-    params: Value,
+pub(crate) struct Outgoing {
+    /// What the transcript shows for it.
+    pub text: String,
+    /// What is sent.
+    pub params: Value,
     /// Attachments ride along: the send is always queued behind a running turn.
-    has_attachments: bool,
+    pub has_attachments: bool,
+    /// Never a redirect or a steer of the running turn: a command's message (a skill's kickoff)
+    /// is a turn of its own, queued behind the one that runs (Electron's `queueKickoffIfSessionBusy`).
+    pub always_queue: bool,
 }
 
 fn outgoing(state: &mut State, session_id: &str) -> Result<Option<Outgoing>, Held> {
@@ -266,6 +431,8 @@ fn outgoing(state: &mut State, session_id: &str) -> Result<Option<Outgoing>, Hel
         .filter(|a| a.kind == AttachKind::Image)
         .filter_map(|a| Some(json!({"path": a.path.as_deref()?, "mime": a.mime.as_deref()?})))
         .collect();
+    let title_preview =
+        ready.iter().find_map(|a| a.preview.as_ref().map(|p| p.0.clone())).filter(|p| !p.trim().is_empty());
     let mut text = draft;
     if text.is_empty() && !images.is_empty() && refs.is_empty() {
         // What the model is asked, not what the user reads: never translated, because the gateway
@@ -281,7 +448,10 @@ fn outgoing(state: &mut State, session_id: &str) -> Result<Option<Outgoing>, Hel
     if !images.is_empty() {
         params["attachments"] = Value::Array(images);
     }
-    Ok(Some(Outgoing { text, params, has_attachments }))
+    if let Some(preview) = title_preview {
+        params["title_preview"] = Value::String(preview);
+    }
+    Ok(Some(Outgoing { text, params, has_attachments, always_queue: false }))
 }
 
 /// Something is waiting for the user's answer in this session (a prompt or a request): a typed
@@ -295,21 +465,84 @@ pub(crate) fn send(state: &mut State, session_id: String, input_id: String, how:
     if state.inputs.contains_key(&input_id) || !state.open.contains_key(&session_id) {
         return;
     }
+    // Enter while a queued prompt is open in the field saves the edit; it sends nothing else.
+    if queue::editing(state, &session_id).is_some() {
+        return queue::save(state, &session_id, input_id, out);
+    }
+    // A command is not a message: it runs (or is left to the view), and is never sent as a prompt.
+    if slash::try_run(state, &session_id, &input_id, out) {
+        return;
+    }
+    if answer_clarify(state, &session_id, out) {
+        return;
+    }
     let sent = match outgoing(state, &session_id) {
         Ok(Some(sent)) => sent,
         Ok(None) | Err(_) => return,
     };
+    history::reset(state, &session_id);
+    dispatch_outgoing(state, session_id, input_id, how, sent, true, out);
+}
+
+/// Send `text` as a message (`/queue`, `/steer`): the busy mode and the queue rules are a typed
+/// draft's, without touching the draft or its attachments.
+pub(crate) fn send_text(
+    state: &mut State,
+    session_id: &str,
+    input_id: String,
+    how: SendHow,
+    text: String,
+    out: &mut Vec<Command>,
+) {
+    let params = json!({"session_id": session_id, "text": text});
+    let sent = Outgoing { params, text, has_attachments: false, always_queue: false };
+    // What the user is typing now is not this message's: the draft stays.
+    dispatch_outgoing(state, session_id.to_owned(), input_id, how, sent, false, out);
+}
+
+/// Send a message a command asked for: it shows as `display` when the gateway gives one.
+pub(crate) fn send_message(
+    state: &mut State,
+    session_id: &str,
+    input_id: String,
+    message: String,
+    display: Option<String>,
+    out: &mut Vec<Command>,
+) {
+    let sent = Outgoing {
+        text: display.filter(|d| !d.trim().is_empty()).unwrap_or_else(|| message.clone()),
+        params: json!({"session_id": session_id, "text": message}),
+        has_attachments: false,
+        always_queue: true,
+    };
+    dispatch_outgoing(state, session_id.to_owned(), input_id, SendHow::Default, sent, false, out);
+}
+
+/// `take_draft`: the message is the draft's (a redirect or steer takes it); otherwise the draft is
+/// what the user has typed since, and stays.
+fn dispatch_outgoing(
+    state: &mut State,
+    session_id: String,
+    input_id: String,
+    how: SendHow,
+    sent: Outgoing,
+    take_draft: bool,
+    out: &mut Vec<Command>,
+) {
+    if state.inputs.contains_key(&input_id) || !state.open.contains_key(&session_id) {
+        return;
+    }
     let busy = state.open.get(&session_id).is_some_and(|o| o.running);
     let queue = |state: &mut State, mut sent: Outgoing, out: &mut Vec<Command>| {
         if busy {
             sent.params["queued"] = json!(true);
         }
-        submit_input(state, &session_id, input_id.clone(), sent, out);
+        submit_input(state, &session_id, input_id.clone(), sent, take_draft, out);
     };
     if !busy || how == SendHow::Queue {
         return queue(state, sent, out);
     }
-    if sent.has_attachments || blocked_on_prompt(state, &session_id) {
+    if sent.has_attachments || sent.always_queue || blocked_on_prompt(state, &session_id) {
         return queue(state, sent, out);
     }
     let mode = match (how, state.busy_modes.get(&session_id)) {
@@ -321,8 +554,65 @@ pub(crate) fn send(state: &mut State, session_id: String, input_id: String, how:
     let generation = state.open.get(&session_id).and_then(|o| o.execution_generation);
     match (mode, generation) {
         (BusyMode::Queue, _) | (_, None) => queue(state, sent, out),
-        (mode, Some(generation)) => redirect(state, &session_id, input_id, mode, generation, sent.text, out),
+        (mode, Some(generation)) => {
+            redirect(state, &session_id, input_id, mode, generation, sent.text, take_draft, out);
+        }
     }
+}
+
+/// The draft answers the clarify question that waits, if one does and the draft is plain words.
+fn answer_clarify(state: &mut State, session_id: &str, out: &mut Vec<Command>) -> bool {
+    let words = state.drafts.get(session_id).map(|d| d.trim().to_owned()).unwrap_or_default();
+    // Attachments cannot be an answer; they are sent as a message (queued behind the question).
+    if words.is_empty() || state.composers.get(session_id).is_some_and(|c| !c.attachments.is_empty()) {
+        return false;
+    }
+    let Some((prompt_id, clarify)) = state
+        .open
+        .get(session_id)
+        .and_then(|o| o.prompts.iter().find(|p| !p.answered))
+        .and_then(|p| Some((p.prompt_id.clone(), p.clarify()?)))
+    else {
+        return false;
+    };
+    let choice = clarify.choices.iter().find(|c| bare_choice(c).eq_ignore_ascii_case(&words)).cloned();
+    let answer = match choice {
+        Some(choice) => clarify_answer(&clarify, &[choice], ""),
+        None => clarify_answer(&clarify, &[], &words),
+    };
+    state.drafts.remove(session_id);
+    history::reset(state, session_id);
+    state.composers.entry(session_id.to_owned()).or_default().typed = Some((prompt_id.clone(), Words(words)));
+    crate::answer_prompt(state, session_id, &prompt_id, "clarify.respond", json!({"answer": answer}), out);
+    true
+}
+
+/// The reply to a typed answer: a refusal gives the words back (to the draft when it is empty,
+/// else after what was typed since) and says why.
+pub(crate) fn typed_answer_settled(state: &mut State, session_id: &str, prompt_id: &str, failed: Option<&Failure>) {
+    let Some(composer) = state.composers.get_mut(session_id) else { return };
+    if composer.typed.as_ref().is_none_or(|(id, _)| id != prompt_id) {
+        return;
+    }
+    let Some((_, words)) = composer.typed.take() else { return };
+    let Some(failure) = failed else { return };
+    let draft = state.drafts.entry(session_id.to_owned()).or_default();
+    *draft = if draft.trim().is_empty() { words.0 } else { format!("{}\n{draft}", words.0) };
+    if let Some(open) = state.open.get_mut(session_id) {
+        open.control_error = Some(failure.text());
+        open.version += 1;
+    }
+}
+
+/// The words of typed answers still awaiting their prompt's reply, taken out (the connection
+/// changed: the reply will never come, and the words are the user's).
+pub(crate) fn take_typed(state: &mut State) -> Vec<(String, String)> {
+    state.composers.iter_mut().filter_map(|(id, c)| Some((id.clone(), c.typed.take()?.1.0))).collect()
+}
+
+/// Up and Down stop walking the messages sent before.
+pub(crate) fn reset_browse(state: &mut State, session_id: &str) {
+    history::reset(state, session_id);
 }
 
 /// Why a send would do nothing right now (the view disables the button and says why).
@@ -372,10 +662,19 @@ fn enqueue(
     Some(Command::Submit { input_id, params: sent.params })
 }
 
-fn submit_input(state: &mut State, session_id: &str, input_id: String, sent: Outgoing, out: &mut Vec<Command>) {
-    out.extend(enqueue(state, session_id, input_id, sent, true));
+/// `take_draft`: the message is the draft's, so its draft and attachments go with it.
+fn submit_input(
+    state: &mut State,
+    session_id: &str,
+    input_id: String,
+    sent: Outgoing,
+    take_draft: bool,
+    out: &mut Vec<Command>,
+) {
+    out.extend(enqueue(state, session_id, input_id, sent, take_draft));
 }
 
+#[allow(clippy::too_many_arguments)] // one steer or redirect: where, what, under which fence, and whose words
 fn redirect(
     state: &mut State,
     session_id: &str,
@@ -383,9 +682,12 @@ fn redirect(
     mode: BusyMode,
     generation: i64,
     text: String,
+    take_draft: bool,
     out: &mut Vec<Command>,
 ) {
-    state.drafts.remove(session_id);
+    if take_draft {
+        state.drafts.remove(session_id);
+    }
     // Held until the answer: if the connection changes first, the words go back to the draft.
     state.steering.insert(input_id.clone(), (session_id.to_owned(), text.clone()));
     let method = if mode == BusyMode::Steer { "session.steer" } else { "session.redirect" };
@@ -413,7 +715,8 @@ pub(crate) fn steer_answered(
     // typed (and attached) since stays where it is.
     let queued_params = || json!({"session_id": session_id, "text": text, "queued": true});
     let queue_instead = |state: &mut State, out: &mut Vec<Command>| {
-        let sent = Outgoing { text: text.clone(), params: queued_params(), has_attachments: false };
+        let sent =
+            Outgoing { text: text.clone(), params: queued_params(), has_attachments: false, always_queue: false };
         out.extend(enqueue(state, session_id, input_id.clone(), sent, false));
     };
     let note = |state: &mut State, line: Text| {
@@ -449,7 +752,12 @@ pub(crate) fn steer_answered(
                 // Not sent, and the words are the user's: back into the draft when it is empty,
                 // else kept as a row to send again or drop, exactly as a send the journal
                 // refused.
-                let sent = Outgoing { text: text.clone(), params: queued_params(), has_attachments: false };
+                let sent = Outgoing {
+                    text: text.clone(),
+                    params: queued_params(),
+                    has_attachments: false,
+                    always_queue: false,
+                };
                 let _ = enqueue(state, session_id, input_id.clone(), sent, false);
                 crate::not_sent(state, &input_id, e.message.clone());
                 if let Some(open) = state.open.get_mut(session_id) {
@@ -529,6 +837,10 @@ pub(crate) fn complete(
     if !state.open.contains_key(session_id) {
         return;
     }
+    // The commands the popover lists are cut down by the session's catalog.
+    if kind == CompletionKind::Slash {
+        slash::ensure_catalog(state, session_id, out);
+    }
     let composer = composer_mut(state, session_id);
     composer.wanted = Some((kind, query));
     if !composer.in_flight {
@@ -537,10 +849,19 @@ pub(crate) fn complete(
 }
 
 fn issue(state: &mut State, session_id: &str, out: &mut Vec<Command>) {
-    let epoch = state.epoch;
+    let epoch = state.epoch();
+    let cached = match state.composers.get(session_id).and_then(|c| c.wanted.as_ref()) {
+        Some((CompletionKind::Path, word)) => state.slash.path_items(session_id, word).map(<[CompletionItem]>::to_vec),
+        _ => None,
+    };
     let composer = composer_mut(state, session_id);
     let Some((kind, query)) = composer.wanted.take() else { return };
     composer.generation += 1;
+    // An answer for the same word a moment ago is reused (15 seconds): nothing is asked.
+    if let Some(items) = cached {
+        composer.completion = Some(Completion { kind, query, items, replace_from: None, loading: false });
+        return;
+    }
     composer.in_flight = true;
     let generation = composer.generation;
     // The previous list stays while the new one loads, but only for the same kind of token: a
@@ -577,14 +898,27 @@ pub(crate) fn complete_answered(
     // An answer to a request that was closed or replaced after it was sent.
     let current = generation == composer.generation;
     composer.in_flight = false;
-    if current && let Some(completion) = composer.completion.as_mut() {
-        completion.loading = false;
+    let asked = composer.completion.as_ref().map(|c| (c.kind, c.query.clone()));
+    if current && let Some((kind, query)) = asked {
         // Advisory: a failure shows nothing.
-        let items = result.ok().map(|v| items_of(&v));
-        completion.replace_from = items.as_ref().and_then(|(_, from)| *from);
-        completion.items = items.map(|(items, _)| items).unwrap_or_default();
+        let (items, from) = result.ok().map(|v| items_of(&v)).unwrap_or_default();
+        let items = match kind {
+            // What this client runs, in the order a person wants it.
+            CompletionKind::Slash => {
+                slash::offer(state.slash.catalog(session_id), &query, items, from.is_some_and(|n| n > 0))
+            }
+            CompletionKind::Path => items,
+        };
+        if kind == CompletionKind::Path && !items.is_empty() {
+            slash::remember_paths(state, session_id, &query, &items, out);
+        }
+        if let Some(completion) = state.composers.get_mut(session_id).and_then(|c| c.completion.as_mut()) {
+            completion.loading = false;
+            completion.replace_from = from;
+            completion.items = items;
+        }
     }
-    if composer.wanted.is_some() {
+    if state.composers.get(session_id).is_some_and(|c| c.wanted.is_some()) {
         issue(state, session_id, out);
     }
 }
@@ -599,7 +933,12 @@ fn items_of(v: &Value) -> (Vec<CompletionItem>, Option<usize>) {
             let text = i.get("text")?.as_str()?.to_owned();
             let display = i.get("display").and_then(Value::as_str).unwrap_or(&text).to_owned();
             let meta = i.get("meta").and_then(Value::as_str).unwrap_or_default().to_owned();
-            Some(CompletionItem { text, display, meta })
+            let kind = match i.get("kind").and_then(Value::as_str) {
+                Some("command") => ItemKind::Command,
+                Some("skill") => ItemKind::Skill,
+                _ => ItemKind::Other,
+            };
+            Some(CompletionItem { text, display, meta, kind })
         })
         .collect();
     let from = v.get("replace_from").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
@@ -647,6 +986,7 @@ pub(crate) fn attach(state: &mut State, session_id: &str, items: Vec<AttachItem>
         }
         match source {
             Source::Bytes { name, bytes } => stage_image(state, session_id, id, name, bytes, out),
+            Source::Text { name, text } => stage_text(state, session_id, id, name, &text, out),
             Source::Path(path) => {
                 let name = file_name(&path);
                 if is_image_name(&name) {
@@ -684,6 +1024,8 @@ fn push(state: &mut State, session_id: &str, id: String, name: String, kind: Att
         path: None,
         mime: None,
         ref_text: None,
+        pasted: None,
+        preview: None,
     });
     if let Some(open) = state.open.get_mut(session_id) {
         open.version += 1;
@@ -709,6 +1051,40 @@ fn call_attach(
 ) {
     let tag = Tag::Attach { epoch: state.epoch, session_id: session_id.to_owned(), id };
     out.push(Command::Call { tag, method, params });
+}
+
+/// A large paste, staged as a text file: its bytes go as a data URL (there is no file on disk to
+/// point the gateway at, and none is written).
+fn stage_text(state: &mut State, session_id: &str, id: String, name: String, text: &str, out: &mut Vec<Command>) {
+    push(state, session_id, id.clone(), name.clone(), AttachKind::File, AttachState::Staging);
+    let composer = composer_mut(state, session_id);
+    if let Some(a) = composer.attachments.iter_mut().find(|a| a.id == id) {
+        a.pasted = Some(text.chars().count());
+        a.preview = Some(Words(text.chars().take(TITLE_PREVIEW_CHARS).collect()));
+    }
+    composer.pasting.insert(id.clone(), Words(text.to_owned()));
+    if text.len() > FILE_MAX_BYTES {
+        return paste_not_staged(state, session_id, &id, msg!("attach.paste_too_big").into());
+    }
+    let content = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let params =
+        json!({"session_id": session_id, "name": name, "data_url": format!("data:text/plain;base64,{content}")});
+    call_attach(state, session_id, id, "file.attach", params, out);
+}
+
+/// A pasted text the gateway will not take is not lost: the chip goes and the text is put in the
+/// field, after what is typed there, with the reason said.
+fn paste_not_staged(state: &mut State, session_id: &str, id: &str, why: Text) {
+    let Some(words) = state.composers.get_mut(session_id).and_then(|c| c.pasting.remove(id)) else { return };
+    if let Some(c) = state.composers.get_mut(session_id) {
+        c.attachments.retain(|a| a.id != id);
+    }
+    let draft = state.drafts.entry(session_id.to_owned()).or_default();
+    *draft = if draft.trim().is_empty() { words.0 } else { format!("{draft}\n{}", words.0) };
+    if let Some(open) = state.open.get_mut(session_id) {
+        open.control_error = Some(why);
+        open.version += 1;
+    }
 }
 
 fn stage_image(state: &mut State, session_id: &str, id: String, name: String, bytes: Vec<u8>, out: &mut Vec<Command>) {
@@ -763,6 +1139,11 @@ pub(crate) fn attach_answered(state: &mut State, session_id: &str, id: &str, res
     else {
         return; // removed while it was being staged
     };
+    if result.is_ok()
+        && let Some(c) = state.composers.get_mut(session_id)
+    {
+        c.pasting.remove(id);
+    }
     match result {
         Ok(v) => {
             if let Some(a) =
@@ -786,6 +1167,9 @@ pub(crate) fn attach_answered(state: &mut State, session_id: &str, id: &str, res
             let st = if usable { AttachState::Ready } else { AttachState::Failed(msg!("attach.no_reference").into()) };
             set_state(state, session_id, id, st);
         }
+        Err(e) if state.composers.get(session_id).is_some_and(|c| c.pasting.contains_key(id)) => {
+            paste_not_staged(state, session_id, id, e.text());
+        }
         Err(e) => set_state(state, session_id, id, AttachState::Failed(e.text())),
     }
 }
@@ -793,11 +1177,15 @@ pub(crate) fn attach_answered(state: &mut State, session_id: &str, id: &str, res
 pub(crate) fn remove_attachment(state: &mut State, session_id: &str, id: &str) {
     if let Some(c) = state.composers.get_mut(session_id) {
         c.attachments.retain(|a| a.id != id);
+        c.pasting.remove(id);
     }
     if let Some(open) = state.open.get_mut(session_id) {
         open.version += 1;
     }
 }
+
+#[cfg(test)]
+mod flows;
 
 #[cfg(test)]
 mod tests {

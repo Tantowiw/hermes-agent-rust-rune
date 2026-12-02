@@ -223,7 +223,11 @@ pub(crate) fn step(state: &mut State, event: PageEvent, out: &mut Vec<Command>) 
         PageEvent::DeclineMainModel => models::decline_main(state),
         PageEvent::Elapsed { epoch, id } => {
             if epoch == state.epoch() {
-                models::elapsed(state, id, out);
+                if id & crate::slash::TIMER != 0 {
+                    crate::slash::elapsed(state, id);
+                } else {
+                    models::elapsed(state, id, out);
+                }
             }
         }
         PageEvent::UrlOpened { epoch, serial, result } => {

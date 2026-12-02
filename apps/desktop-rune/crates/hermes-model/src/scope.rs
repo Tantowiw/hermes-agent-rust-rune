@@ -20,7 +20,8 @@ use serde_json::Value;
 /// Methods about a profile's data when they name no session (a method with a session-less caller
 /// joins them when it has one). `profiles.list` is not among them:
 /// it lists every profile.
-const PROFILE_DATA: &[&str] = &["session.list", "model.options", "model.save_key", "model.disconnect"];
+const PROFILE_DATA: &[&str] =
+    &["session.list", "session.create", "model.options", "model.save_key", "model.disconnect"];
 
 /// Add the profile to every command that needs one.
 pub(crate) fn apply(state: &State, commands: &mut [Command]) {
