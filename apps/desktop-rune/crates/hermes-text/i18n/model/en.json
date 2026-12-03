@@ -58,5 +58,6 @@
   "roster.write_not_ready": "This bot is not on the connected gateway right now.",
   "roster.write_refused": "The gateway refused the bot change.",
   "roster.section_unavailable": "That section is no longer available.",
-  "roster.pref_failed": "The bot sections could not be saved: {{error}}."
+  "roster.pref_failed": "The bot sections could not be saved: {{error}}.",
+  "roster.pref_held": "The saved bot sections could not be read, so changes to them are not saved yet."
 }

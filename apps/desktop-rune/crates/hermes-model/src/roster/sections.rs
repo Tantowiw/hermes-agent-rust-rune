@@ -267,6 +267,12 @@ pub(super) fn sections_payload(roster: &Roster) -> String {
 }
 
 fn save_sections(state: &mut State, out: &mut Vec<Command>) {
+    if state.roster.prefs_unread {
+        // Writing now would replace a stored list this app never saw; the edit waits for a read.
+        state.roster.save_held = true;
+        state.roster.pref_error = Some((SECTIONS_PREF.to_owned(), msg!("roster.pref_held").into()));
+        return;
+    }
     let serial = next_serial(&mut state.roster);
     state.roster.pref_serials.insert(SECTIONS_PREF.to_owned(), serial);
     let value = Some(sections_payload(&state.roster));
@@ -456,6 +462,11 @@ pub(super) fn section_step(state: &mut State, event: RosterEvent, out: &mut Vec<
     }
 }
 
+/// The startup read of the preferences failed: until one succeeds, section edits are held.
+pub fn prefs_unreadable(state: &mut State) {
+    state.roster.prefs_unread = true;
+}
+
 pub(super) fn pref_saved(state: &mut State, event: RosterEvent) {
     if let RosterEvent::PrefSaved { key, serial, result } = event
         && state.roster.pref_serials.get(&key) == Some(&serial)
@@ -468,8 +479,19 @@ pub(super) fn pref_saved(state: &mut State, event: RosterEvent) {
 /// fields, previously known ids keep the loaded order, and unrelated saved rows are kept. When an
 /// early write already went out and the merge changed the snapshot, it is written again once.
 pub fn sections_loaded(state: &mut State, values: &Map<String, Value>, out: &mut Vec<Command>) {
-    let Some(raw) = values.get(SECTIONS_PREF).and_then(Value::as_str) else { return };
-    let Ok(parsed) = serde_json::from_str::<Value>(raw) else { return };
+    let held = std::mem::take(&mut state.roster.save_held);
+    if std::mem::take(&mut state.roster.prefs_unread) && held {
+        state.roster.pref_error = None;
+    }
+    let stored = values.get(SECTIONS_PREF).and_then(Value::as_str);
+    let parsed = stored.and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let (Some(raw), Some(parsed)) = (stored, parsed) else {
+        // Nothing usable is stored: the held edits are the whole list.
+        if held {
+            save_sections(state, out);
+        }
+        return;
+    };
     let (list, deleted): (Vec<Value>, BTreeSet<String>) = if let Some(list) = parsed.as_array() {
         (list.clone(), BTreeSet::new())
     } else {
@@ -519,7 +541,7 @@ pub fn sections_loaded(state: &mut State, values: &Map<String, Value>, out: &mut
     let roster = &mut state.roster;
     let sections = &roster.sections;
     roster.unconfirmed_renames.retain(|id, _| sections.iter().any(|s| &s.id == id));
-    if state.roster.pref_serials.contains_key(SECTIONS_PREF) && sections_payload(&state.roster) != raw {
+    if (held || state.roster.pref_serials.contains_key(SECTIONS_PREF)) && sections_payload(&state.roster) != raw {
         save_sections(state, out);
     }
 }

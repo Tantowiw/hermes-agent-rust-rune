@@ -807,6 +807,9 @@ pub enum Event {
     PrefsLoaded {
         values: Map<String, Value>,
     },
+    /// The ui-preferences could not be read at startup. The bot sections are held back from being
+    /// written until a later read succeeds, so a stored list is never replaced by a guess.
+    PrefsUnreadable,
     /// The Models and Profiles pages, the profile switcher and the model overlay.
     Page(PageEvent),
     /// The composer's keys and controls beyond sending: history, the queue, a large paste.
@@ -1017,6 +1020,7 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
         Event::Page(event) => pages::step(state, event, &mut out),
         Event::Roster(event) => roster::step(state, event, &mut out),
         Event::PrefsLoaded { values } => roster::sections_loaded(state, &values, &mut out),
+        Event::PrefsUnreadable => roster::prefs_unreadable(state),
         Event::Compose(event) => composer::step(state, event, &mut out),
         Event::Navigate { route } => {
             connections::step(state, Event::Navigate { route }, &mut out);

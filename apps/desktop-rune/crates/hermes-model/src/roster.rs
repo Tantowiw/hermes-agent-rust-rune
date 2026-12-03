@@ -37,7 +37,7 @@ mod write;
 use merge::*;
 pub use merge::{label_slug, matches_filter, matches_search, merge, merge_with, sort_rows};
 use sections::*;
-pub use sections::{PendingDelete, effective_sections, row_section, sections_loaded};
+pub use sections::{PendingDelete, effective_sections, prefs_unreadable, row_section, sections_loaded};
 use transport::*;
 pub use transport::{connections_changed, dialled, passive_dial_edited, transport_status};
 pub use write::WriteInFlight;
@@ -208,6 +208,10 @@ pub struct Roster {
     pub write_error: Option<(RowKey, Text)>,
     pub pref_error: Option<(String, Text)>,
     pref_serials: BTreeMap<String, u64>,
+    /// The startup read of the preferences failed and none has succeeded since: what is stored is
+    /// unknown, so a section edit is kept in memory and not written (`save_held`).
+    prefs_unread: bool,
+    save_held: bool,
     section_tombstones: BTreeSet<String>,
     /// Sections renamed here whose members' backend rows have not all confirmed the new name yet
     /// (saved with the sections, so a restart keeps them).

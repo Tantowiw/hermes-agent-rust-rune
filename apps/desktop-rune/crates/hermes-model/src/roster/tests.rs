@@ -9,6 +9,7 @@ use serde_json::json;
 
 mod activity;
 mod enumeration;
+mod prefs_unread;
 mod restart;
 mod scenarios;
 mod section_names;

@@ -302,6 +302,7 @@ fn event_name(event: &Event) -> &'static str {
         Event::CheckUpdate => "CheckUpdate",
         Event::OpenDownload => "OpenDownload",
         Event::DismissUpdate => "DismissUpdate",
+        Event::PrefsUnreadable => "PrefsUnreadable",
         Event::OpenSettings => "OpenSettings",
         Event::DismissSettings => "DismissSettings",
         Event::Reconnect => "Reconnect",

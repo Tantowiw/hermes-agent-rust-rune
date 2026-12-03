@@ -338,6 +338,31 @@ fn the_bridge_says_first_which_languages_the_user_wants_the_saved_one_before_the
 }
 
 #[test]
+fn a_failed_first_read_of_the_preferences_says_so_and_a_later_good_one_delivers_them() {
+    let root = TempRoot::new("prefs-unreadable");
+    let stores = Stores::at(&root.0);
+    // A directory where the file belongs: not "missing", unreadable.
+    std::fs::create_dir(stores.prefs_path()).expect("dir");
+    let bridge = Bridge::start(config(&root), || {}).expect("started");
+    let seen = wait_for(&bridge, |e| e.iter().any(|e| matches!(e, Event::PrefsUnreadable)));
+    assert!(
+        !seen.iter().any(|e| matches!(e, Event::PrefsLoaded { .. })),
+        "an unreadable file must not look like an empty one: {seen:?}"
+    );
+    std::fs::remove_dir(stores.prefs_path()).expect("dir removed");
+    let key = hermes_model::roster::SECTIONS_PREF.to_owned();
+    stores.write_prefs(&[(key.clone(), Some("{\"version\":1}".to_owned()))], false).expect("prefs");
+    let later = wait_for(&bridge, |e| e.iter().any(|e| matches!(e, Event::PrefsLoaded { .. })));
+    let Some(Event::PrefsLoaded { values }) = later.iter().find(|e| matches!(e, Event::PrefsLoaded { .. })) else {
+        unreachable!()
+    };
+    assert_eq!(values.get(&key).and_then(|v| v.as_str()), Some("{\"version\":1}"));
+    // Delivered once: the bridge stops asking.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!bridge.drain().iter().any(|e| matches!(e, Event::PrefsLoaded { .. })));
+}
+
+#[test]
 fn a_connection_added_in_electron_reaches_the_picker() {
     let root = TempRoot::new("refresh");
     let bridge = Bridge::start(config(&root), || {}).expect("started");

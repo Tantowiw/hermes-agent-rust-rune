@@ -344,6 +344,9 @@ struct Worker {
     registry_stamp: Option<Stamp>,
     /// The model has been given a list (the empty one, when the first read failed).
     listed: bool,
+    /// The first read of the preferences failed: the model was told so and is read to again each
+    /// tick until one succeeds.
+    prefs_unread: bool,
     /// Store tasks report here, so the registry they wrote reaches the model before their answer
     /// and the poll knows it has been read.
     settled: mpsc::UnboundedSender<Settled>,
@@ -361,6 +364,7 @@ impl Worker {
             wanted: None,
             registry_stamp: None,
             listed: false,
+            prefs_unread: false,
             settled,
             sign_ins: HashMap::new(),
         }
@@ -386,7 +390,10 @@ impl Worker {
                     }
                     self.queue.push_all(done.events);
                 }
-                _ = registry_poll.tick() => self.refresh_connections().await,
+                _ = registry_poll.tick() => {
+                    self.refresh_connections().await;
+                    self.reread_prefs().await;
+                }
             }
         }
         let events = self.disconnect(None);
@@ -420,17 +427,32 @@ impl Worker {
             // The first batch also says which languages to speak, so the first frame is in it.
             let stores = self.config.stores.clone();
             let saved = tokio::task::spawn_blocking(move || stores.read_prefs()).await.ok().and_then(Result::ok);
-            let values = saved.as_ref().map(|p| p.values.clone()).unwrap_or_default();
+            // Unreadable is not empty: the model holds its section writes until a read succeeds.
+            self.prefs_unread = saved.is_none();
+            let prefs =
+                saved.as_ref().map_or(Event::PrefsUnreadable, |p| Event::PrefsLoaded { values: p.values.clone() });
             let saved = saved.and_then(|prefs| prefs.values.get(hermes_text::LOCALE_PREFERENCE).cloned());
             let wanted = languages(saved.as_ref().and_then(Value::as_str), hermes_text::system_languages());
             let listed = events
                 .map_or_else(|| vec![Event::ConnectionsLoaded { connections: Vec::new(), last_used: None }], Vec::from);
-            self.queue.push_all(std::iter::once(wanted).chain(listed).chain([Event::PrefsLoaded { values }]));
+            self.queue.push_all(std::iter::once(wanted).chain(listed).chain([prefs]));
             self.listed = true;
         } else if let Some(events) = events {
             self.queue.push_all(events);
         }
         self.registry_stamp = read_ok.then_some(stamp);
+    }
+
+    /// Read the preferences again after a failed start-up read, until one succeeds.
+    async fn reread_prefs(&mut self) {
+        if !self.prefs_unread {
+            return;
+        }
+        let stores = self.config.stores.clone();
+        if let Some(prefs) = tokio::task::spawn_blocking(move || stores.read_prefs()).await.ok().and_then(Result::ok) {
+            self.queue.push_all([Event::PrefsLoaded { values: prefs.values }]);
+            self.prefs_unread = false;
+        }
     }
 
     /// Run a store write off the loop; its registry and then its answer reach the model in order.
