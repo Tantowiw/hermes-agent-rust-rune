@@ -92,7 +92,15 @@ pub async fn check(base: &str, repo: &str, current: &str) -> Result<Update, Stri
     }
     let body: Value =
         serde_json::from_slice(&bytes).map_err(|_| "the update feed did not answer with JSON".to_owned())?;
-    let release = newest_release(&body, repo).ok_or("no release has been published yet")?;
+    // No desktop release in the feed yet: nothing is newer than this build.
+    let Some(release) = newest_release(&body, repo) else {
+        return Ok(Update {
+            current: current.to_owned(),
+            newer: false,
+            latest: current.to_owned(),
+            page: String::new(),
+        });
+    };
     Ok(Update {
         current: current.to_owned(),
         newer: is_newer(current, &release.version),

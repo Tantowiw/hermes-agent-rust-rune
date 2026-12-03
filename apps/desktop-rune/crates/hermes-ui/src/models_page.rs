@@ -8,9 +8,9 @@
 
 use crate::forms::{
     actions_row, alert, banner, confirm_dialog, field_shell, modal_overlay, page_column, reveal_button, secret_control,
-    working_button,
+    working_button, working_primary,
 };
-use crate::widgets::{button, dot, link, muted};
+use crate::widgets::{button, dot, link, muted, primary};
 use crate::{App, Menu};
 use hermes_model::models::{self, Auth, LoginStage, Outcome, ProviderRow};
 use hermes_model::{Event, PageEvent, profiles};
@@ -182,7 +182,7 @@ fn main_model(s: &App) -> El {
                 .gap(8.0)
                 .flex_wrap()
                 // It comes up under the pointer that picked the model: its yes waits to be read.
-                .child(button("main-model-confirm-yes", t!(s, "model.switch"), s.dark, |s| {
+                .child(primary("main-model-confirm-yes", t!(s, "model.switch"), s.dark, |s| {
                     if s.dialog_settled() {
                         s.dispatch(Event::Page(PageEvent::ConfirmMainModel));
                     }
@@ -301,7 +301,7 @@ fn key_form(s: &App, provider: &ProviderRow) -> El {
         .w_full()
         .gap(8.0)
         .child(field_shell(&key, &label, Some(&help), None, field, s.dark))
-        .child(actions_row(&format!("provider-save-actions-{slug}")).child(working_button(
+        .child(actions_row(&format!("provider-save-actions-{slug}")).child(working_primary(
             &format!("provider-save-{slug}"),
             t!(s, "models.save_key"),
             t!(s, "models.saving"),
@@ -318,7 +318,7 @@ fn account_controls(s: &App, provider: &ProviderRow) -> El {
     let start = slug.clone();
     let busy = s.model.models_page.login.as_ref().is_some_and(|l| !matches!(l.stage, LoginStage::Failed(_)));
     col().key(format!("provider-account-{slug}")).w_full().gap(8.0).child(
-        actions_row(&format!("provider-signin-actions-{slug}")).child(working_button(
+        actions_row(&format!("provider-signin-actions-{slug}")).child(working_primary(
             &format!("provider-signin-{slug}"),
             if provider.connected { t!(s, "models.sign_in_again") } else { t!(s, "models.sign_in") },
             t!(s, "models.signing_in"),

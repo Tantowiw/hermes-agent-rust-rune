@@ -10,9 +10,9 @@
 
 use crate::forms::{
     actions_row, alert, banner, confirm_dialog, dropdown, field_shell, input_control, modal_overlay, page_column,
-    working_button,
+    working_primary,
 };
-use crate::widgets::{button, dot, link, muted};
+use crate::widgets::{button, dot, link, muted, primary};
 use crate::{App, Menu};
 use hermes_model::profiles::{self, DialogKind};
 use hermes_model::{Event, PageEvent, SettingsPage};
@@ -166,7 +166,7 @@ pub fn switcher(s: &App) -> Option<El> {
                     .radius(8.0)
                     .items_center()
                     .gap(8.0)
-                    .fill(if current { t.control_off } else { t.card })
+                    .fill(if current { crate::look::look(s.dark).selected } else { t.card })
                     .hover_fill(t.hover)
                     .on_press(move |s: &mut App| s.select_profile(&pick))
                     // Escape closes the menu and gives the focus back to its button.
@@ -388,7 +388,7 @@ fn editor(s: &App) -> El {
             s.dark,
         ));
     let serial = detail.serial;
-    out = out.child(actions_row("profile-editor-actions").child(working_button(
+    out = out.child(actions_row("profile-editor-actions").child(working_primary(
         "profile-save",
         t!(s, "profiles.save"),
         t!(s, "models.saving"),
@@ -425,7 +425,7 @@ fn editor(s: &App) -> El {
                 .gap(8.0)
                 .flex_wrap()
                 // It comes up under the pointer that pressed Save: its yes waits to be read.
-                .child(button("profile-pin-confirm-yes", t!(s, "model.switch"), s.dark, move |s| {
+                .child(primary("profile-pin-confirm-yes", t!(s, "model.switch"), s.dark, move |s| {
                     if s.dialog_settled() {
                         let description = s.profiles_ui.detail_description.text.clone();
                         s.dispatch(Event::Page(PageEvent::ConfirmProfilePin { serial, description }));
@@ -549,7 +549,7 @@ fn form_dialog(s: &App, dialog: &profiles::ProfileDialog) -> El {
             .child(button("profile-dialog-cancel", t!(s, "profiles.cancel"), s.dark, |s| {
                 s.dispatch(Event::Page(PageEvent::CloseProfileDialog));
             }))
-            .child(working_button(
+            .child(working_primary(
                 "profile-dialog-submit",
                 if create { t!(s, "profiles.create") } else { t!(s, "profiles.rename_yes") },
                 if create { t!(s, "profiles.creating") } else { t!(s, "profiles.renaming") },

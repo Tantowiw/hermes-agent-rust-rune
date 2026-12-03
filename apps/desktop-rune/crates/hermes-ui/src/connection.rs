@@ -6,10 +6,11 @@
 //! seconds, a reconnect shows its last reason, and a failure offers a retry and the Electron app.
 
 use crate::App;
+use crate::widgets::{button, dot};
 use hermes_gateway::Status;
 use hermes_model::{Connection, Event, SettingsPage};
 use rune::tok::{self, type_};
-use rune::{Color, Cx, El, col, el, row, text};
+use rune::{Color, Cx, El, col, row, text};
 
 /// What the status panel shows: a headline, the detail, and what the user can do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,26 +127,6 @@ fn tone_color(tone: Tone, dark: bool) -> Color {
     }
 }
 
-fn dot(color: Color) -> El {
-    el().w(8.0).h(8.0).radius(4.0).fill(color)
-}
-
-fn button(key: &str, label: &str, dark: bool, press: fn(&mut App)) -> El {
-    let t = tok::theme(dark);
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .px(14.0)
-        .h(30.0)
-        .radius(8.0)
-        .center()
-        .fill(t.control_off)
-        .hover_fill(t.hover)
-        .on_press(press)
-        .child(text(label).color(t.text))
-}
-
 /// The active connection, and when open the list to switch to another.
 pub fn picker(s: &App, _: &mut Cx<App>) -> El {
     let t = tok::theme(s.dark);
@@ -159,7 +140,7 @@ pub fn picker(s: &App, _: &mut Cx<App>) -> El {
         .px(10.0)
         .h(32.0)
         .radius(8.0)
-        .align_y(rune::Align::Center)
+        .items_center()
         .hover_fill(t.hover)
         .on_press(|s: &mut App| s.picker_open = !s.picker_open)
         .child(dot(tone_color(tone, s.dark)))
@@ -205,7 +186,7 @@ fn choice(s: &App, c: &Connection, active: bool) -> El {
         .px(10.0)
         .py(6.0)
         .radius(8.0)
-        .fill(if active { t.control_off } else { t.card })
+        .fill(if active { crate::look::look(s.dark).selected } else { t.card })
         .child(text(s.say(&c.label)).color(if c.unusable.is_some() { t.text_secondary } else { t.text }))
         .child(text(kind).font(type_::LABEL).color(t.text_secondary));
     if let Some(why) = &c.unusable {
@@ -227,7 +208,7 @@ pub fn status_panel(s: &App, _: &mut Cx<App>) -> El {
     let mut panel = col().key("connection-status").role("status").label(status.title.as_str()).gap(10.0).child(
         row()
             .gap(8.0)
-            .align_y(rune::Align::Center)
+            .items_center()
             .child(dot(tone_color(status.tone, s.dark)))
             .child(text(status.title.as_str()).font(type_::TITLE).color(t.text)),
     );

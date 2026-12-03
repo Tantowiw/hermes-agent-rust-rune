@@ -134,7 +134,7 @@ fn session_row(s: &App, session: &CanonicalSessionListRow) -> El {
         .child(heading)
         .child(text(row_detail(s, session)).truncate().font(type_::LABEL).color(t.text_secondary));
     if active {
-        item = item.fill(t.control_off);
+        item = item.fill(crate::look::look(s.dark).selected);
     }
     // Rows use their own padding, not the stack's gap (virtual lists measure rows alone).
     col().w_full().py(1.0).child(item)

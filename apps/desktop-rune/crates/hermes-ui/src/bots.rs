@@ -244,7 +244,9 @@ pub fn tabs(s: &App) -> El {
 pub fn pane(s: &App) -> El {
     let mut out = col().key("bots").w_full().grow(1.0).shrink().gap(8.0).child(toolbar(s));
     out = out.children(sections::undo_bars(s));
-    if s.bots_ui.naming.as_ref().is_some_and(|n| n.section.is_some()) {
+    // A name is typed at the top of the pane, new or renamed: at the end of a long list the field
+    // would sit under the sidebar's footer, out of view.
+    if s.bots_ui.naming.is_some() {
         out = out.child(sections::naming_field(s));
     }
     if let Some((key, why)) = &s.model.roster.pref_error {
@@ -305,7 +307,7 @@ fn hidden_toggle(s: &App) -> El {
         .h(28.0)
         .radius(7.0)
         .center()
-        .fill(if on { t.control_off } else { t.card })
+        .fill(if on { crate::look::look(s.dark).selected } else { t.card })
         .hover_fill(t.hover)
         .on_press(|s: &mut App| s.toggle_hidden_bots())
         .child(eye_shape(s.dark));
@@ -335,8 +337,8 @@ fn body(s: &App) -> El {
             .key("bots-list")
             .w_full()
             .gap(6.0)
-            .child(muted(empty_reason(s), s.dark))
-            .child(col().w_full().child(sections::new_section_control(s)));
+            // No "New section" here: with no bot listed there is nothing to file in it.
+            .child(muted(empty_reason(s), s.dark));
     }
     let mut list = col().key("bots-list").w_full().gap(4.0);
     if let Some(note) = source_note(s) {

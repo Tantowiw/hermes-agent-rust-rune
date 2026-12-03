@@ -538,25 +538,7 @@ pub fn primary(s: &App, open: &OpenSession, has_text: bool, has_attachments: boo
 }
 
 pub(crate) fn action(key: &str, label: &str, dark: bool, enabled: bool, press: impl Fn(&mut App) + 'static) -> El {
-    let t = tok::theme(dark);
-    let mut b = el()
-        .key(key.to_owned())
-        .role("button")
-        .label(label)
-        .focusable(enabled)
-        .press_on_return()
-        .px(14.0)
-        .h(30.0)
-        .radius(8.0)
-        .center()
-        .fill(if enabled { t.control_off } else { t.card })
-        .child(text(label).color(if enabled { t.text } else { t.text_secondary }));
-    if enabled {
-        b = b.hover_fill(t.hover).on_press(press);
-    } else {
-        b = b.disabled(true);
-    }
-    b
+    crate::widgets::styled(key.to_owned(), label, crate::widgets::Kind::Secondary, dark, enabled, press)
 }
 
 /// A quiet button whose press needs the frame's `Tx` (the file dialog is shown through it): it
@@ -614,7 +596,7 @@ fn chips(s: &App, open: &OpenSession) -> Option<El> {
                 .radius(14.0)
                 .gap(6.0)
                 .items_center()
-                .fill(t.control_off)
+                .fill(crate::look::look(s.dark).well)
                 // A chip never runs past the bar: the name and a long failure reason give way (the
                 // reason in full is the chip's label and the reason's tooltip), the ✕ stays.
                 .min_w(0.0)
@@ -663,7 +645,7 @@ fn queue_panel(s: &App, open: &OpenSession) -> Option<El> {
             .gap(8.0)
             .items_center()
             .radius(8.0)
-            .fill(if being_edited { t.hover } else { t.control_off })
+            .fill(if being_edited { t.hover } else { crate::look::look(s.dark).well })
             .child(text(shown).truncate().font(type_::LABEL).color(t.text).grow(1.0));
         if q.status == "unknown" {
             line = line
@@ -777,7 +759,7 @@ pub(crate) fn popover(s: &App, cx: &mut Cx<App>) -> Option<El> {
             .on_press(move |s: &mut App| s.accept_completion(i))
             .child(text(item.display.clone()).truncate().font(type_::LABEL).color(t.text));
         if on {
-            line = line.fill(t.control_off);
+            line = line.fill(crate::look::look(s.dark).selected);
         }
         if let Some(hint) = hint {
             line = line.child(text(hint).truncate().font(type_::LABEL).color(t.text_secondary));
@@ -943,7 +925,14 @@ pub fn view(s: &App, open: &OpenSession) -> El {
         Primary::Stop => s.stop(),
         _ => s.send(SendHow::Default),
     };
-    buttons = buttons.child(action("send", primary.label(s), s.dark, can_send, press));
+    buttons = buttons.child(crate::widgets::styled(
+        "send",
+        primary.label(s),
+        crate::widgets::Kind::Primary,
+        s.dark,
+        can_send,
+        press,
+    ));
     // On a narrow window the buttons go under the hint rather than past the edge.
     out = out
         .child(row().w_full().gap(8.0).items_center().flex_wrap().child(muted(hint, s.dark).grow(1.0)).child(buttons));

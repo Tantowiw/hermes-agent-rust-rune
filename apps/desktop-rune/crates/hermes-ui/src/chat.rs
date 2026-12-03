@@ -1,7 +1,7 @@
 //! The main pane: the open session, or what to do when none is.
 
 use crate::forms::{input_control, modal_overlay};
-use crate::widgets::{button, dot, link};
+use crate::widgets::{button, dot, link, primary};
 use crate::{App, composer, connection, model_menu, transcript};
 use hermes_gateway::Status;
 use hermes_model::edits::{Edit, EditState};
@@ -74,7 +74,7 @@ fn header(s: &App, open: &OpenSession) -> El {
                     .on_edit(|s: &mut App| &mut s.rename.get_or_insert_with(Default::default).edit)
                     .on_submit(|s: &mut App, _| s.commit_rename()),
             )
-            .child(button("rename-save", t!(s, "chat.save"), s.dark, App::commit_rename))
+            .child(primary("rename-save", t!(s, "chat.save"), s.dark, App::commit_rename))
             .child(button("rename-cancel", t!(s, "chat.cancel"), s.dark, |s| s.rename = None)),
         None => {
             // A session not read yet has no title to show: say so rather than "New session".
@@ -117,7 +117,8 @@ fn header(s: &App, open: &OpenSession) -> El {
                 .shrink()
                 .radius(14.0)
                 .center_y()
-                .fill(t.control_off)
+                .fill(crate::look::look(s.dark).button)
+                .border(1.0, crate::look::look(s.dark).button_border)
                 .hover_fill(t.hover)
                 .on_press(App::toggle_model_menu)
                 .child(text(tf!(s, "chat.model_pill", model = model)).truncate().font(type_::LABEL).color(t.text)),
@@ -218,7 +219,7 @@ pub fn compress_overlay(s: &App) -> Option<El> {
                 .flex_wrap()
                 .justify_end()
                 .child(button("compress-cancel", t!(s, "chat.cancel"), s.dark, App::close_compress))
-                .child(button("compress-confirm", t!(s, "chat.compress_confirm"), s.dark, |s: &mut App| {
+                .child(primary("compress-confirm", t!(s, "chat.compress_confirm"), s.dark, |s: &mut App| {
                     if s.dialog_settled() {
                         s.commit_compress();
                     }

@@ -49,6 +49,7 @@ pub mod chat;
 pub mod composer;
 pub mod connection;
 pub mod forms;
+pub mod look;
 pub mod model_menu;
 pub mod models_page;
 pub mod paste;
@@ -65,7 +66,7 @@ use hermes_model::edits::Edit;
 use hermes_model::{Command, ConnectionSecrets, EditorKind, Event, Route, SettingsPage, State, step};
 use hermes_text::{Text, Translator};
 use rune::tok;
-use rune::{Cx, El, TextEdit, col, row, text};
+use rune::{Cx, El, TextEdit, col, el, row, text};
 use rune_kit::MarkdownStyle;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -761,6 +762,10 @@ impl App {
     }
 }
 
+/// What the leading column leaves free at its top for the macOS traffic lights (14 pt buttons
+/// 6 pt from the top), on top of its own padding.
+const TITLEBAR_CLEARANCE: f32 = 16.0;
+
 /// The window: the sidebar (connection picker, session list) beside the main pane; on a narrow
 /// window one of the two, with a way back from the session to the list.
 pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
@@ -768,6 +773,10 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
     let in_settings = matches!(s.model.route, Route::Settings(_));
     let list_only = !in_settings && s.compact() && (s.show_sessions || s.active().is_none());
     let session_only = !in_settings && s.compact() && !list_only;
+    // The window's content runs under a transparent titlebar: the column at the window's leading
+    // edge starts below the traffic lights, which would sit on its first line otherwise.
+    let clear_lights = || el().key("titlebar-clearance").w_full().h(TITLEBAR_CLEARANCE).window_drag();
+    let lights = cx.titlebar_inset() > 0.0;
     let sidebar = col()
         .key("sidebar")
         .role("navigation")
@@ -776,6 +785,7 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
         .padding(12.0)
         .gap(8.0)
         .fill(t.card)
+        .children(lights.then(clear_lights))
         .child(text(t!(s, "app.name")).font(tok::type_::TITLE).color(t.text))
         .child(connection::picker(s, cx))
         .children(profiles_page::switcher(s))
@@ -787,7 +797,15 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
         .child(sidebar::settings(s));
     let sidebar = if list_only { sidebar.w_full() } else { sidebar.w(280.0) };
     let content = if in_settings { settings::main_pane(s, cx) } else { chat::main_pane(s, cx) };
-    let main = col().key("main").role("main").grow(1.0).min_w(0.0).h_full().fill(t.bg).child(content);
+    let main = col()
+        .key("main")
+        .role("main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(t.bg)
+        .children((lights && (session_only || in_settings)).then(clear_lights))
+        .child(content);
     let mut root = row()
         .key("window")
         .w_full()

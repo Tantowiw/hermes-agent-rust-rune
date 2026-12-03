@@ -4,7 +4,7 @@
 use crate::App;
 use crate::forms::{
     actions_row, alert, banner, confirm_dialog, dropdown, field_shell, input_control, modal_overlay, page_column,
-    reveal_button, secret_control, segmented, working_button,
+    reveal_button, secret_control, segmented, working_button, working_primary,
 };
 use crate::widgets::{button, dot, link, muted};
 use hermes_model::{EditorKind, Event, Route, SettingsPage};
@@ -123,7 +123,7 @@ fn nav_list(s: &App, current: SettingsPage) -> El {
                 .h(32.0)
                 .radius(8.0)
                 .items_center()
-                .fill(if active { t.control_off } else { t.card })
+                .fill(if active { crate::look::look(s.dark).selected } else { t.card })
                 .hover_fill(t.hover)
                 .on_press(move |s: &mut App| s.open_settings(page))
                 .child(text(name).font(type_::LABEL).color(t.text)),
@@ -501,7 +501,7 @@ fn editor_page(s: &App) -> El {
     let saving = s.model.connection_center.saving();
     out.child(
         actions_row("conn-editor-actions")
-            .child(working_button("conn-save", t!(s, "form.save"), t!(s, "form.saving"), saving, true, s.dark, |s| {
+            .child(working_primary("conn-save", t!(s, "form.save"), t!(s, "form.saving"), saving, true, s.dark, |s| {
                 s.save_connection_editor()
             }))
             .child(button("conn-cancel", t!(s, "form.cancel"), s.dark, |s| s.dispatch(Event::CloseConnectionEditor))),
@@ -575,7 +575,7 @@ fn oauth_editor(s: &App, editor: &hermes_model::ConnectionEditor) -> El {
     let work = s.model.connection_center.oauth.get(id).copied();
     let (id_in, id_out, id_cancel) = (id.clone(), id.clone(), id.clone());
     let mut actions = actions_row("conn-oauth-actions")
-        .child(working_button(
+        .child(working_primary(
             "conn-oauth-sign-in",
             t!(s, "conn.oauth_sign_in"),
             t!(s, "conn.oauth_signing_in"),

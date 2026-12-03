@@ -60,10 +60,16 @@ async fn a_newer_release_is_offered_and_the_same_one_is_not() {
 }
 
 #[tokio::test]
-async fn every_way_the_feed_can_fail_says_so_in_words() {
+async fn a_feed_with_no_release_yet_means_nothing_newer() {
+    // Not a failure to show the user: there is simply no newer version.
     let (base, _) = feed("200 OK", "[]".into()).await;
-    assert_eq!(check(&base, REPO, "0.1.0").await.expect_err("no release"), "no release has been published yet");
+    let update = check(&base, REPO, "0.1.0").await.expect("no release is an answer");
+    assert!(!update.newer);
+    assert_eq!(update.current, "0.1.0");
+}
 
+#[tokio::test]
+async fn every_way_the_feed_can_fail_says_so_in_words() {
     let (base, _) = feed("200 OK", "<html>".into()).await;
     assert!(check(&base, REPO, "0.1.0").await.expect_err("not JSON").contains("did not answer with JSON"));
 

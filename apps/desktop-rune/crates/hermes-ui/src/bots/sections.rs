@@ -6,7 +6,7 @@ use super::row::{self, item};
 use super::{Group, Naming};
 use crate::App;
 use crate::forms::input_control;
-use crate::widgets::{button, link};
+use crate::widgets::{link, primary};
 use hermes_model::Event;
 use hermes_model::roster::{RosterEvent, Section};
 use rune::tok::{self, type_};
@@ -112,7 +112,7 @@ pub fn undo_bars(s: &App) -> Vec<El> {
                 .py(6.0)
                 .radius(8.0)
                 .items_center()
-                .fill(t.control_off)
+                .fill(crate::look::look(s.dark).well)
                 .child(text(words.clone()).wrap().font(type_::LABEL).color(t.text).grow(1.0).min_w(0.0))
                 .child(link(format!("bots-undo-{id}-button"), t!(s, "bots.undo"), s.dark, move |s: &mut App| {
                     s.undo_section_delete(&id)
@@ -249,19 +249,18 @@ pub fn naming_field(s: &App) -> El {
         });
     let commit = if renaming { t!(s, "bots.save") } else { t!(s, "bots.create") };
     col().key("bots-naming").w_full().gap(6.0).px(8.0).py(4.0).child(field).child(
-        hrow().gap(8.0).child(button("bots-naming-commit", commit, s.dark, |s| s.commit_naming())).child(link(
-            "bots-naming-cancel",
-            t!(s, "bots.cancel"),
-            s.dark,
-            |s| s.cancel_naming(),
-        )),
+        hrow()
+            .gap(8.0)
+            .items_center()
+            .child(primary("bots-naming-commit", commit, s.dark, |s| s.commit_naming()))
+            .child(link("bots-naming-cancel", t!(s, "bots.cancel"), s.dark, |s| s.cancel_naming())),
     )
 }
 
-/// "New section" at the end of the pane, or its name field while one is being named.
+/// "New section" at the end of the list; while a name is typed the field is at the pane's top.
 pub fn new_section_control(s: &App) -> El {
-    if s.bots_ui.naming.as_ref().is_some_and(|n| n.section.is_none()) {
-        return naming_field(s);
+    if s.bots_ui.naming.is_some() {
+        return hrow();
     }
     hrow().child(link(NEW_SECTION, t!(s, "bots.new_section"), s.dark, |s| s.start_new_section(None)))
 }

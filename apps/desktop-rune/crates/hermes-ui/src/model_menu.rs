@@ -20,7 +20,7 @@
 //! picks and Escape closes it.
 
 use crate::forms::{input_control, segmented};
-use crate::widgets::{button, muted};
+use crate::widgets::{button, muted, primary};
 use crate::{App, Menu};
 use hermes_model::edits::{Edit, EditState};
 use hermes_model::models::{self, PickerRow, REASONING_LEVELS};
@@ -359,7 +359,7 @@ pub fn confirm_panel(s: &App) -> Option<El> {
     }
     // Declining is free (nothing was applied), so it takes focus first.
     // The question comes up under the pointer that picked the model: its yes waits to be read.
-    let yes = button("model-confirm-yes", t!(s, "model.switch"), s.dark, |s: &mut App| {
+    let yes = primary("model-confirm-yes", t!(s, "model.switch"), s.dark, |s: &mut App| {
         if s.dialog_settled() {
             s.confirm_model();
         }

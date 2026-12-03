@@ -5,9 +5,10 @@
 
 use crate::App;
 use crate::composer::action;
+use crate::look::look;
 use crate::widgets::muted;
 use rune::tok::{self, type_};
-use rune::{Align, El, ScrollSpec, TextEdit, col, row, text, text_input};
+use rune::{El, ScrollSpec, TextEdit, col, row, text, text_input};
 
 /// One labelled control: its help is its description, and an error is announced and points the
 /// control at it.
@@ -49,7 +50,8 @@ pub fn input_control(edit: &TextEdit, key: &str, label: &str, dark: bool) -> El 
         .min_h(36.0)
         .padding(8.0)
         .radius(8.0)
-        .fill(t.control_off)
+        .fill(look(dark).field)
+        .border(1.0, look(dark).field_border)
         .color(t.text)
         .reveal_caret_on_focus(true)
 }
@@ -75,28 +77,32 @@ pub fn segmented(
     choose: impl Fn(&mut App, String) + 'static + Clone,
 ) -> El {
     let t = tok::theme(dark);
-    let mut out = row().key(key).role("radiogroup").label(label).gap(4.0).flex_wrap();
+    let l = look(dark);
+    let mut out =
+        row().key(key).role("radiogroup").label(label).gap(2.0).padding(2.0).radius(9.0).fill(l.track).flex_wrap();
     for (value, text_label) in options {
         let selected = value == current;
         let value_press = value.clone();
         let choose = choose.clone();
-        out = out.child(
-            row()
-                .key(format!("{key}-{value}"))
-                .role("radio")
-                .label(text_label)
-                .checked(selected)
-                .focusable(true)
-                .press_on_return()
-                .px(11.0)
-                .h(28.0)
-                .radius(7.0)
-                .center()
-                .fill(if selected { t.control_off } else { t.card })
-                .hover_fill(t.hover)
-                .on_press(move |s: &mut App| choose(s, value_press.clone()))
-                .child(text(text_label).font(type_::LABEL).color(t.text)),
-        );
+        let mut option = row()
+            .key(format!("{key}-{value}"))
+            .role("radio")
+            .label(text_label)
+            .checked(selected)
+            .focusable(true)
+            .press_on_return()
+            .px(11.0)
+            .h(26.0)
+            .radius(7.0)
+            .center()
+            .on_press(move |s: &mut App| choose(s, value_press.clone()))
+            .child(text(text_label).font(type_::LABEL).color(if selected { t.text } else { t.text_secondary }));
+        option = if selected {
+            option.fill(if dark { l.button } else { t.card }).shadow(1.0, 2.0, t.shadow_soft)
+        } else {
+            option.hover_fill(t.hover)
+        };
+        out = out.child(option);
     }
     out
 }
@@ -142,7 +148,8 @@ pub fn dropdown(
         .px(10.0)
         .radius(8.0)
         .items_center()
-        .fill(t.control_off)
+        .fill(look(dark).field)
+        .border(1.0, look(dark).field_border)
         .hover_fill(t.hover)
         .on_press_tx(move |s: &mut App, tx: &mut rune::Tx| {
             if s.dropdown_open.as_deref() == Some(key_press.as_str()) {
@@ -207,7 +214,7 @@ pub fn dropdown(
                 .h(28.0)
                 .radius(6.0)
                 .items_center()
-                .fill(if selected { t.control_off } else { t.card })
+                .fill(if selected { look(dark).selected } else { t.card })
                 .focus_fill(t.hover)
                 .hover_fill(t.hover)
                 .on_press_tx(move |s: &mut App, tx: &mut rune::Tx| {
@@ -240,6 +247,20 @@ pub fn working_button(
     press: impl Fn(&mut App) + 'static,
 ) -> El {
     action(key, if working { working_label } else { label }, dark, enabled && !working, press)
+}
+
+/// [`working_button`] for the view's main action (Save, Create, Sign in).
+pub fn working_primary(
+    key: &str,
+    label: &str,
+    working_label: &str,
+    working: bool,
+    enabled: bool,
+    dark: bool,
+    press: impl Fn(&mut App) + 'static,
+) -> El {
+    let label = if working { working_label } else { label };
+    crate::widgets::styled(key.to_owned(), label, crate::widgets::Kind::Primary, dark, enabled && !working, press)
 }
 
 /// A success/error banner.
@@ -298,11 +319,18 @@ pub fn confirm_dialog(
                     crate::widgets::button(format!("{key}-cancel"), safe, dark, move |s: &mut App| cancel(s))
                         .autofocus(),
                 )
-                .child(crate::widgets::button(format!("{key}-confirm"), destructive, dark, move |s: &mut App| {
-                    if s.dialog_settled() {
-                        confirm(s);
-                    }
-                })),
+                .child(crate::widgets::styled(
+                    format!("{key}-confirm"),
+                    destructive,
+                    crate::widgets::Kind::Danger,
+                    dark,
+                    true,
+                    move |s: &mut App| {
+                        if s.dialog_settled() {
+                            confirm(s);
+                        }
+                    },
+                )),
         )
 }
 
@@ -334,5 +362,5 @@ pub fn page_column(key: &str, label: &str) -> El {
 
 /// A row of controls aligned to the start.
 pub fn actions_row(key: &str) -> El {
-    row().key(key).gap(8.0).flex_wrap().align_y(Align::Center)
+    row().key(key).gap(8.0).flex_wrap().items_center()
 }

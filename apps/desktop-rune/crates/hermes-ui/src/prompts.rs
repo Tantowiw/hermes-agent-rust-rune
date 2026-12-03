@@ -483,7 +483,7 @@ fn command_block(s: &App, command: &str) -> El {
         .px(10.0)
         .py(8.0)
         .radius(8.0)
-        .fill(t.control_off)
+        .fill(crate::look::look(s.dark).well)
         .child(text(command.to_owned()).wrap().font(type_::MONO_CAPTION.mono()).color(t.text))
 }
 
@@ -518,9 +518,15 @@ fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: us
             .child(
                 row()
                     .gap(8.0)
-                    .child(action("approval-always-confirm", t!(s, "prompt.always_confirm"), s.dark, live, move |s| {
-                        s.answer_approval(&yes_session, &yes_prompt, Choice::Always);
-                    }))
+                    .child(danger_action(
+                        "approval-always-confirm",
+                        t!(s, "prompt.always_confirm"),
+                        s.dark,
+                        live,
+                        move |s| {
+                            s.answer_approval(&yes_session, &yes_prompt, Choice::Always);
+                        },
+                    ))
                     .child(action("approval-always-cancel", t!(s, "prompt.cancel"), s.dark, live, |s| {
                         s.cancel_always()
                     })),
@@ -530,7 +536,7 @@ fn approval_card(s: &App, open: &OpenSession, p: &Prompt, a: &Approval, more: us
     for choice in &a.choices {
         let (session, prompt) = (session.clone(), prompt.clone());
         buttons = buttons.child(match choice {
-            Choice::Once => action("approval-once", t!(s, "prompt.run"), s.dark, live, move |s| {
+            Choice::Once => primary_action("approval-once", t!(s, "prompt.run"), s.dark, live, move |s| {
                 s.answer_approval(&session, &prompt, Choice::Once);
             }),
             Choice::Session => action("approval-session", t!(s, "prompt.allow_session"), s.dark, live, move |s| {
@@ -582,7 +588,7 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
             .child(mark)
             .child(text(bare_choice(choice).to_owned()).wrap().color(t.text).grow(1.0));
         if on {
-            line = line.fill(t.control_off);
+            line = line.fill(crate::look::look(s.dark).selected);
         }
         if recommended(choice) {
             line = line.child(muted(t!(s, "prompt.recommended"), s.dark));
@@ -608,7 +614,8 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
             .max_h(120.0)
             .padding(8.0)
             .radius(8.0)
-            .fill(t.control_off)
+            .fill(crate::look::look(s.dark).field)
+            .border(1.0, crate::look::look(s.dark).field_border)
             .color(t.text)
             .on_edit(move |s: &mut App| s.other_mut(&lens_prompt))
             .on_submit(move |s: &mut App, _| s.answer_clarify(&submit_session, &submit_prompt, false)),
@@ -619,7 +626,7 @@ fn clarify_card(s: &App, open: &OpenSession, p: &Prompt, c: &Clarify, more: usiz
     out = out.child(
         row()
             .gap(8.0)
-            .child(action("clarify-send", t!(s, "prompt.send_answer"), s.dark, can_send, move |s| {
+            .child(primary_action("clarify-send", t!(s, "prompt.send_answer"), s.dark, can_send, move |s| {
                 s.answer_clarify(&send_session, &send_prompt, false);
             }))
             .child(action("clarify-skip", t!(s, "prompt.skip"), s.dark, live, move |s| {
@@ -696,7 +703,8 @@ fn secret_card(s: &App, r: &Request, kind: &RequestKind, more: usize) -> El {
             .min_h(36.0)
             .padding(8.0)
             .radius(8.0)
-            .fill(t.control_off)
+            .fill(crate::look::look(s.dark).field)
+            .border(1.0, crate::look::look(s.dark).field_border)
             .color(t.text)
             .on_edit(move |s: &mut App| s.secret_mut(&lens))
             .on_submit(move |s: &mut App, _| s.submit_secret(&submit, false))
@@ -712,11 +720,26 @@ fn secret_card(s: &App, r: &Request, kind: &RequestKind, more: usize) -> El {
     out.child(
         row()
             .gap(8.0)
-            .child(action("secret-send", t!(s, "prompt.send"), s.dark, live && !edit.text.is_empty(), move |s| {
-                s.submit_secret(&send, false);
-            }))
+            .child(primary_action(
+                "secret-send",
+                t!(s, "prompt.send"),
+                s.dark,
+                live && !edit.text.is_empty(),
+                move |s| {
+                    s.submit_secret(&send, false);
+                },
+            ))
             .child(action("secret-cancel", t!(s, "prompt.cancel"), s.dark, live, move |s| {
                 s.submit_secret(&cancel, true)
             })),
     )
+}
+
+fn primary_action(key: &str, label: &str, dark: bool, enabled: bool, press: impl Fn(&mut App) + 'static) -> El {
+    crate::widgets::styled(key.to_owned(), label, crate::widgets::Kind::Primary, dark, enabled, press)
+}
+
+/// "Always allow" lets every later run of the command through unasked: it is marked as the risk.
+fn danger_action(key: &str, label: &str, dark: bool, enabled: bool, press: impl Fn(&mut App) + 'static) -> El {
+    crate::widgets::styled(key.to_owned(), label, crate::widgets::Kind::Danger, dark, enabled, press)
 }

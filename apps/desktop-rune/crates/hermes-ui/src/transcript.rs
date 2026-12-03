@@ -143,7 +143,7 @@ fn user_bubble(s: &App, user: &UserEntry, caption: Option<El>) -> El {
         .px(14.0)
         .py(10.0)
         .radius(14.0)
-        .fill(t.control_off)
+        .fill(crate::look::look(s.dark).selected)
         .child(text(user.text.clone()).wrap().color(t.text));
     let mut out = col().w_full().gap(4.0).items_end().child(bubble);
     if let Some(caption) = caption {

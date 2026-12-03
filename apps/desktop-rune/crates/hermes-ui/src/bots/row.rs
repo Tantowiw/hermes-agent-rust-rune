@@ -53,7 +53,7 @@ fn avatar(s: &App, row: &Row) -> El {
         .h(32.0)
         .radius(16.0)
         .center()
-        .fill(t.control_off)
+        .fill(crate::look::look(s.dark).well)
         .child(text(initials(row.name())).font(type_::LABEL).color(t.text))
 }
 
@@ -200,7 +200,7 @@ pub fn view(s: &App, row: &Row) -> El {
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(heading(s, row)).child(detail(s, row, passive)))
         .child(options_button(s, row, &key));
     if active {
-        item = item.fill(t.control_off);
+        item = item.fill(crate::look::look(s.dark).selected);
     }
     let mut out = col().w_full().py(1.0).gap(4.0).child(item);
     if s.bots_ui.menu.as_ref() == Some(&key) {
