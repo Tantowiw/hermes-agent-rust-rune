@@ -33,6 +33,7 @@ impl Harness {
         let home = base.join("os-home");
         std::fs::create_dir_all(&home).expect("os home");
         let mut child = Command::new("python3")
+            .arg("-B") // no bytecode in the repo tree
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/control_server.py"))
             .arg(repo.join("apps/shared/src/node/control-socket.vectors.json"))
             .arg(base)

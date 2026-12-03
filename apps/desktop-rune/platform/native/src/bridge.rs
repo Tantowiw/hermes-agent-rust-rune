@@ -34,8 +34,10 @@ use crate::remote;
 use crate::resolve::LocalFacts;
 use crate::ssh::{SshEntry, SshLink};
 use crate::store::Stores;
+
+mod prefs;
 use hermes_gateway::{
-    CallFailure, CallId, Gateway, GatewayConfig, GatewayEvent, Output, RestId, Status, SubmissionEvent,
+    CallFailure, CallId, Gateway, GatewayConfig, GatewayEvent, Output, RestId, RestRequest, Status, SubmissionEvent,
 };
 use hermes_model::{Command, Connection, Event, Failure, RestFailure, RestFailureKind, RestTag, Tag, Text};
 use hermes_platform::Input;
@@ -43,6 +45,7 @@ use hermes_proto::{RpcError, Timeout};
 use hermes_store::StoreError;
 use hermes_store::{connection as store_connection, registry};
 use hermes_text::msg;
+use prefs::PrefWriter;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -332,6 +335,8 @@ impl Settled {
 struct Worker {
     config: BridgeConfig,
     queue: Arc<Queue<Event>>,
+    /// The single preference writer: writes reach the store in the order the model submitted them.
+    pref_writer: PrefWriter,
     conn: Option<Conn>,
     wanted: Option<Wanted>,
     /// What the saved connections the model has were read from (`None`: none yet, or the last
@@ -349,6 +354,7 @@ struct Worker {
 impl Worker {
     fn new(config: BridgeConfig, queue: Arc<Queue<Event>>, settled: mpsc::UnboundedSender<Settled>) -> Worker {
         Worker {
+            pref_writer: PrefWriter::start(config.stores.clone(), queue.clone()),
             config,
             queue,
             conn: None,
@@ -383,7 +389,8 @@ impl Worker {
                 _ = registry_poll.tick() => self.refresh_connections().await,
             }
         }
-        self.disconnect(None);
+        let events = self.disconnect(None);
+        self.queue.push_all(events);
     }
 
     /// Read the saved connections when the registry or the sign-ins changed since the last good
@@ -413,11 +420,12 @@ impl Worker {
             // The first batch also says which languages to speak, so the first frame is in it.
             let stores = self.config.stores.clone();
             let saved = tokio::task::spawn_blocking(move || stores.read_prefs()).await.ok().and_then(Result::ok);
+            let values = saved.as_ref().map(|p| p.values.clone()).unwrap_or_default();
             let saved = saved.and_then(|prefs| prefs.values.get(hermes_text::LOCALE_PREFERENCE).cloned());
             let wanted = languages(saved.as_ref().and_then(Value::as_str), hermes_text::system_languages());
             let listed = events
                 .map_or_else(|| vec![Event::ConnectionsLoaded { connections: Vec::new(), last_used: None }], Vec::from);
-            self.queue.push_all(std::iter::once(wanted).chain(listed));
+            self.queue.push_all(std::iter::once(wanted).chain(listed).chain([Event::PrefsLoaded { values }]));
             self.listed = true;
         } else if let Some(events) = events {
             self.queue.push_all(events);
@@ -482,15 +490,83 @@ impl Worker {
         });
     }
 
+    /// A roster call is fenced to the connection-generation it was issued under; anything else is
+    /// answered unsent rather than reaching the wrong gateway.
+    fn call(
+        wanted: Option<&Wanted>,
+        queue: &Queue<Event>,
+        conn: &mut Conn,
+        tag: Tag,
+        method: &'static str,
+        params: Value,
+    ) -> Option<Output> {
+        if !Self::accepts_roster_call(wanted, conn, &tag) {
+            queue.push_all([Event::Answered { tag, result: Err(call_failure(CallFailure::NotReady)) }]);
+            return None;
+        }
+        let timeout = call_timeout(method, &params);
+        let now = conn.driver.now();
+        let (id, out) = conn.gateway.call(now, method, params, timeout);
+        // Before `apply`: an answer can already be in `out` (not connected).
+        conn.tags.insert(id, tag);
+        Some(out)
+    }
+
+    fn rest(queue: &Queue<Event>, conn: &mut Conn, tag: RestTag, request: RestRequest) -> Option<Output> {
+        if tag.epoch != conn.epoch {
+            let failure = RestFailure::new(RestFailureKind::NotConnected, "the connection changed");
+            queue.push_all([Event::RestAnswered { tag, result: Err(failure) }]);
+            return None;
+        }
+        let now = conn.driver.now();
+        let (id, out) = conn.gateway.request(now, request);
+        // Before `apply`: an answer can already be in `out` (not connected, a path that cannot be sent).
+        conn.rest.insert(id, tag);
+        Some(out)
+    }
+
+    fn accepts_roster_call(wanted: Option<&Wanted>, conn: &Conn, tag: &Tag) -> bool {
+        let Tag::Roster { epoch, connection, .. } = tag else { return true };
+        let current =
+            wanted.and_then(|w| w.connection_id.clone()).unwrap_or_else(|| registry::LOCAL_CONNECTION_ID.to_owned());
+        *epoch == conn.epoch && *connection == current
+    }
+
     async fn command(&mut self, command: Command) {
+        let Some(command) = prefs::command(&self.pref_writer, command) else { return };
+        if let Command::Connect { epoch, connection_id, remember } = command {
+            self.wanted = Some(Wanted { epoch, connection_id, remember });
+            self.connect().await;
+            return;
+        }
+        if matches!(command, Command::Reconnect) && self.reconnect_rebuilds() {
+            self.connect().await;
+            return;
+        }
+        let command = match self.io_command(command) {
+            Some(command) => command,
+            None => return,
+        };
+        let command = match self.store_command(command) {
+            Some(command) => command,
+            None => return,
+        };
+        self.connected_command(command).await;
+    }
+
+    fn reconnect_rebuilds(&self) -> bool {
+        match &self.conn {
+            None => true,
+            Some(conn) => matches!(conn.gateway.status(), Status::Failed { .. } | Status::SignInRequired { .. }),
+        }
+    }
+
+    /// Commands answered without a gateway connection: timers, files, pages and update checks.
+    fn io_command(&mut self, command: Command) -> Option<Command> {
         match command {
-            Command::Connect { epoch, connection_id, remember } => {
-                self.wanted = Some(Wanted { epoch, connection_id, remember });
-                return self.connect().await;
-            }
             Command::OpenSettings { connection_id } => {
                 self.open_settings(connection_id);
-                return;
+                None
             }
             Command::CheckUpdate => {
                 let (queue, version) = (self.queue.clone(), self.config.version.clone());
@@ -498,7 +574,7 @@ impl Worker {
                     let result = crate::update_check::check_github(&version).await;
                     queue.push_all([Event::UpdateChecked { result: result.map_err(Text::raw) }]);
                 });
-                return;
+                None
             }
             Command::OpenDownload { url } => {
                 let queue = self.queue.clone();
@@ -511,7 +587,7 @@ impl Worker {
                     };
                     queue.push_all([Event::DownloadOpened { result: result.map_err(Text::raw) }]);
                 });
-                return;
+                None
             }
             Command::OpenUrl { epoch, serial, url } => {
                 // The sign-in page is opened by the browser the config names, and only a web page
@@ -529,7 +605,7 @@ impl Worker {
                     let result = result.map_err(Text::raw);
                     queue.push_all([Event::Page(hermes_model::PageEvent::UrlOpened { epoch, serial, result })]);
                 });
-                return;
+                None
             }
             Command::After { epoch, id, millis } => {
                 let queue = self.queue.clone();
@@ -537,7 +613,7 @@ impl Worker {
                     tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
                     queue.push_all([Event::Page(hermes_model::PageEvent::Elapsed { epoch, id })]);
                 });
-                return;
+                None
             }
             Command::ReadFile { session_id, id, path, max_bytes } => {
                 // Disk, not the gateway: it needs no connection, and never blocks the loop.
@@ -546,8 +622,15 @@ impl Worker {
                     let result = read_capped(&path, max_bytes);
                     queue.push_all([Event::FileRead { session_id, id, result }]);
                 });
-                return;
+                None
             }
+            command => Some(command),
+        }
+    }
+
+    /// Commands answered by the shared stores or their own probes, never by the gateway.
+    fn store_command(&mut self, command: Command) -> Option<Command> {
+        match command {
             Command::SaveConnection { generation, payload } => {
                 self.store_op(generation, move |stores| {
                     let saved = stores.save_connection(&payload)?;
@@ -555,19 +638,19 @@ impl Worker {
                     let dial = id.filter(|_| saved.dial_changed).map(|id| Event::ConnectionDialChanged { id });
                     Ok((saved.registry, dial))
                 });
-                return;
+                None
             }
             Command::RemoveConnection { generation, id } => {
                 self.store_op(generation, move |stores| Ok((stores.remove_connection(&id)?, None)));
-                return;
+                None
             }
             Command::SetPrimaryConnection { generation, id } => {
                 self.store_op(generation, move |stores| Ok((stores.set_primary(&id)?, None)));
-                return;
+                None
             }
             Command::SetLaunchMode { generation, mode } => {
                 self.store_op(generation, move |stores| Ok((stores.set_launch_mode(&mode)?, None)));
-                return;
+                None
             }
             Command::TestConnection { generation, id } => {
                 let (queue, config) = (self.queue.clone(), self.config.clone());
@@ -575,7 +658,7 @@ impl Worker {
                     let result = crate::connection_test::test(&config, &id).await;
                     queue.push_all([Event::ConnectionTested { generation, id, result }]);
                 });
-                return;
+                None
             }
             Command::OAuthSignOut { id } => {
                 let (settled, stores) = (self.settled.clone(), self.config.stores.clone());
@@ -587,7 +670,7 @@ impl Worker {
                         Event::OAuthProgress { id, action: "sign-out".into(), result },
                     );
                 });
-                return;
+                None
             }
             Command::OAuthSignIn { id } => {
                 let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -599,30 +682,20 @@ impl Worker {
                     let stores = config.stores.clone();
                     let _ = tokio::task::spawn_blocking(move || Worker::oauth_done(&settled, &stores, answer)).await;
                 });
-                return;
+                None
             }
             Command::OAuthCancel { id } => {
                 // A sign-in that already ended has nobody listening: its answer is on its way.
                 if let Some(stop) = self.sign_ins.remove(&id) {
                     let _ = stop.send(());
                 }
-                return;
+                None
             }
-            Command::Reconnect => {
-                // A connection that could not be built, gave up, or needs a sign-in is built again
-                // from the store (a sign-in or a fixed entry lands there); a live one retries now.
-                let rebuild = match &self.conn {
-                    None => true,
-                    Some(conn) => {
-                        matches!(conn.gateway.status(), Status::Failed { .. } | Status::SignInRequired { .. })
-                    }
-                };
-                if rebuild {
-                    return self.connect().await;
-                }
-            }
-            _ => {}
+            command => Some(command),
         }
+    }
+
+    async fn connected_command(&mut self, command: Command) {
         let Some(conn) = &mut self.conn else {
             return self.unconnected(command);
         };
@@ -636,24 +709,15 @@ impl Worker {
             | Command::After { .. }
             | Command::OpenDownload { .. } => return,
             Command::Call { tag, method, params } => {
-                let timeout = call_timeout(method, &params);
-                let (id, out) = conn.gateway.call(now, method, params, timeout);
-                // Before `apply`: an answer can already be in `out` (not connected).
-                conn.tags.insert(id, tag);
-                out
-            }
-            Command::Rest { tag, request } => {
-                if tag.epoch != conn.epoch {
-                    let failure = RestFailure::new(RestFailureKind::NotConnected, "the connection changed");
-                    self.queue.push_all([Event::RestAnswered { tag, result: Err(failure) }]);
-                    return;
+                match Self::call(self.wanted.as_ref(), &self.queue, conn, tag, method, params) {
+                    Some(out) => out,
+                    None => return,
                 }
-                let (id, out) = conn.gateway.request(now, request);
-                // Before `apply`: an answer can already be in `out` (not connected, a path that
-                // cannot be sent).
-                conn.rest.insert(id, tag);
-                out
             }
+            Command::Rest { tag, request } => match Self::rest(&self.queue, conn, tag, request) {
+                Some(out) => out,
+                None => return,
+            },
             Command::Watch { session_id, profile, cursor } => {
                 conn.gateway.watch(&session_id, profile.as_deref(), cursor);
                 return;
@@ -709,7 +773,8 @@ impl Worker {
     /// Leave the current gateway and dial the wanted connection (`None`: the local one).
     async fn connect(&mut self) {
         let Some(Wanted { epoch, connection_id, .. }) = self.wanted.clone() else {
-            self.disconnect(None);
+            let events = self.disconnect(None);
+            self.queue.push_all(events);
             return;
         };
         let owed = self.disconnect(Some(epoch));
@@ -756,17 +821,25 @@ impl Worker {
         for effect in out.effects {
             conn.driver.execute(effect);
         }
-        if rebuilding != Some(conn.epoch) {
-            return Vec::new();
-        }
-        let mut events: Vec<Event> = out.events.into_iter().filter_map(|event| conn.event(event)).collect();
+        let same_epoch = rebuilding == Some(conn.epoch);
+        let mut events: Vec<Event> = if same_epoch {
+            out.events.into_iter().filter_map(|event| conn.event(event)).collect()
+        } else {
+            Vec::new()
+        };
         for (_, tag) in conn.tags.drain() {
-            let failure = Failure::said(msg!("call.rebuilt"), "the connection was rebuilt before the answer");
-            events.push(Event::Answered { tag, result: Err(failure) });
+            // A roster call is always answered, even when its old epoch makes the model ignore the
+            // answer after a switch: no bridge-held request silently vanishes.
+            if same_epoch || matches!(tag, Tag::Roster { .. }) {
+                let failure = Failure::said(msg!("call.rebuilt"), "the connection was rebuilt before the answer");
+                events.push(Event::Answered { tag, result: Err(failure) });
+            }
         }
-        for (_, tag) in conn.rest.drain() {
-            let failure = RestFailure::new(RestFailureKind::NotConnected, "the connection was rebuilt");
-            events.push(Event::RestAnswered { tag, result: Err(failure) });
+        if same_epoch {
+            for (_, tag) in conn.rest.drain() {
+                let failure = RestFailure::new(RestFailureKind::NotConnected, "the connection was rebuilt");
+                events.push(Event::RestAnswered { tag, result: Err(failure) });
+            }
         }
         events
     }

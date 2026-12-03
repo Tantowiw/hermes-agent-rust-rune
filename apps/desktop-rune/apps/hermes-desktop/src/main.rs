@@ -140,6 +140,11 @@ fn setup(app: &mut App, waker: Waker) {
 }
 
 fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
+    // The roster's "Active now" and "5m" read the wall clock; a scene keeps its fixture's.
+    if !offline() {
+        app.bots_ui.now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    }
     app.drive(now, tx)
 }
 

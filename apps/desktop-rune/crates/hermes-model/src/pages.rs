@@ -188,6 +188,20 @@ pub(crate) fn load_open_page(state: &mut State, out: &mut Vec<Command>) {
     }
 }
 
+/// A model clock went off. Roster clocks are model-local and intentionally sent with epoch 0;
+/// their unique token is the fence, so they are handled before the connection-epoch check.
+fn elapsed(state: &mut State, epoch: u64, id: u64, out: &mut Vec<Command>) {
+    if id & crate::roster::TIMER != 0 {
+        crate::roster::elapsed(state, id, out);
+    } else if epoch == state.epoch() {
+        if id & crate::slash::TIMER != 0 {
+            crate::slash::elapsed(state, id);
+        } else {
+            models::elapsed(state, id, out);
+        }
+    }
+}
+
 pub(crate) fn step(state: &mut State, event: PageEvent, out: &mut Vec<Command>) {
     match event {
         PageEvent::SelectProfile { name } => {
@@ -221,15 +235,7 @@ pub(crate) fn step(state: &mut State, event: PageEvent, out: &mut Vec<Command>) 
         PageEvent::SetMainModel { provider, model } => models::set_main(state, provider, model, false, out),
         PageEvent::ConfirmMainModel => models::confirm_main(state, out),
         PageEvent::DeclineMainModel => models::decline_main(state),
-        PageEvent::Elapsed { epoch, id } => {
-            if epoch == state.epoch() {
-                if id & crate::slash::TIMER != 0 {
-                    crate::slash::elapsed(state, id);
-                } else {
-                    models::elapsed(state, id, out);
-                }
-            }
-        }
+        PageEvent::Elapsed { epoch, id } => elapsed(state, epoch, id, out),
         PageEvent::UrlOpened { epoch, serial, result } => {
             if epoch == state.epoch() {
                 models::url_opened(state, serial, result);

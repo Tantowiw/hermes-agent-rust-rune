@@ -52,5 +52,11 @@
   "model.effort.xhigh": "XHigh",
   "model.effort.max": "Max",
   "model.effort.ultra": "Ultra",
-  "edit.fast_unavailable": "This model has no fast mode."
+  "edit.fast_unavailable": "This model has no fast mode.",
+  "roster.timeout": "The gateway did not answer in time.",
+  "roster.poll_failed": "The gateway's bot list could not be read.",
+  "roster.write_not_ready": "This bot is not on the connected gateway right now.",
+  "roster.write_refused": "The gateway refused the bot change.",
+  "roster.section_unavailable": "That section is no longer available.",
+  "roster.pref_failed": "The bot sections could not be saved: {{error}}."
 }

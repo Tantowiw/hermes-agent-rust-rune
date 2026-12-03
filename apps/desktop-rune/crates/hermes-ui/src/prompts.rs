@@ -197,6 +197,7 @@ impl App {
             self.window_title = title.clone();
             tx.set_title(title);
         }
+        self.sync_bot_search();
         let polled = self.poll();
         let (ticked, wake) = self.tick(now);
         if let Some(due) = wake {

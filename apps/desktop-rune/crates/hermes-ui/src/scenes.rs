@@ -5,6 +5,8 @@
 //! hand-built state.
 
 use crate::App;
+
+pub mod bots;
 use hermes_gateway::{GatewayEvent, Status};
 use hermes_model::{
     Command, Connection, ConnectionSecrets, ConnectionTest, EditorKind, Event, ListPage, SettingsPage, Tag, Text,
@@ -1068,6 +1070,14 @@ pub const SCENES: &[Scene] = &[
     ("settings-profile-edit", settings_profile_edit),
     ("profile-switcher", profile_switcher),
     ("settings-narrow-nav", settings_narrow_nav),
+    ("bots-empty", bots::bots_empty),
+    ("bots-many", bots::bots_many),
+    ("bots-two-connections", bots::bots_two_connections),
+    ("bots-hidden", bots::bots_hidden),
+    ("bots-sections", bots::bots_sections),
+    ("bots-menu", bots::bots_menu),
+    ("bots-naming", bots::bots_naming),
+    ("bots-passive", bots::bots_passive),
     ("streaming-dark", |s| {
         s.dark = true;
         streaming(s);

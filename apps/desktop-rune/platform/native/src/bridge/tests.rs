@@ -4,6 +4,7 @@
 
 use super::*;
 use hermes_model::Tag;
+use hermes_model::roster::RosterEvent;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -40,6 +41,62 @@ fn conn(epoch: u64) -> Conn {
         tags: HashMap::new(),
         rest: HashMap::new(),
     }
+}
+
+/// A conn whose gateway reached `Ready` on scripted platform inputs: the driver's effects are
+/// inspected, never executed, so no socket is opened and nothing leaves the machine.
+fn ready_conn(epoch: u64) -> Conn {
+    use hermes_platform::{Effect, Frame, Millis, Sensitive};
+    let mut c = conn(epoch);
+    let mut effects = Vec::new();
+    let out = c.gateway.start(Millis(0));
+    effects.extend(out.effects);
+    let discover = effects
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Effect::Discover { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("a discover effect");
+    let out = c.gateway.handle(
+        Millis(0),
+        Input::Discovered {
+            op: discover,
+            url: "ws://127.0.0.1:1/api/ws".into(),
+            api_origin: "http://127.0.0.1:1".into(),
+            instance_id: "i".into(),
+        },
+    );
+    effects.extend(out.effects);
+    let mint = effects
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Effect::MintTicket { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("a mint effect");
+    let out = c.gateway.handle(Millis(0), Input::TicketMinted { op: mint, ticket: Sensitive("tk".into()) });
+    effects.extend(out.effects);
+    let socket = effects
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Effect::WsOpen { conn, .. } => Some(*conn),
+            _ => None,
+        })
+        .expect("a socket effect");
+    let out = c.gateway.handle(Millis(0), Input::WsOpened { conn: socket, protocol: Some("hermes-gateway-v1".into()) });
+    effects.extend(out.effects);
+    let ready = json!({
+        "jsonrpc": "2.0", "method": "event",
+        "params": {"type": "gateway.ready", "payload": {}}
+    });
+    let out = c.gateway.handle(Millis(0), Input::WsText { conn: socket, text: Frame(ready.to_string()) });
+    effects.extend(out.effects);
+    assert!(matches!(c.gateway.status(), Status::Ready), "{:?}", c.gateway.status());
+    c
 }
 
 #[test]
@@ -688,8 +745,15 @@ fn a_connection_dialed_again_under_the_same_epoch_answers_what_it_still_owed() {
 
     // The model left it for another epoch: it hears nothing.
     let mut elsewhere = Worker::new(config(&root), Arc::new(Queue::new(|| {})), mpsc::unbounded_channel().0);
-    elsewhere.conn = Some(conn(7));
-    assert!(elsewhere.disconnect(Some(8)).is_empty());
+    let mut old = conn(7);
+    let roster_tag = Tag::Roster { epoch: 7, connection: "lab".into(), serial: 9 };
+    old.tags.insert(CallId(9), roster_tag.clone());
+    elsewhere.conn = Some(old);
+    let owed_elsewhere = elsewhere.disconnect(Some(8));
+    assert!(
+        owed_elsewhere.iter().any(|e| matches!(e, Event::Answered { tag, result: Err(_) } if *tag == roster_tag)),
+        "a roster call is answered even when its old epoch makes the model ignore it: {owed_elsewhere:?}"
+    );
 
     // The same epoch dialed again (the user's "try again"): nothing may wait for good.
     let owed = worker.disconnect(Some(7));
@@ -704,6 +768,123 @@ fn a_connection_dialed_again_under_the_same_epoch_answers_what_it_still_owed() {
             if *tag == slot && f.kind == Kind::NotConnected)),
         "the slot: {owed:?}"
     );
+}
+
+fn not_connected_answer(events: &[Event], wanted: &Tag) -> bool {
+    events.iter().any(|e| {
+        matches!(e, Event::Answered { tag, result: Err(f) }
+        if tag == wanted && f.text().name() == Some("call.not_connected"))
+    })
+}
+
+#[test]
+fn on_a_ready_socket_a_roster_call_of_another_connection_or_epoch_is_answered_unsent() {
+    let root = TempRoot::new("roster-fence-ready");
+    let queue = Arc::new(Queue::new(|| {}));
+    let mut worker = Worker::new(config(&root), queue.clone(), mpsc::unbounded_channel().0);
+    worker.wanted = Some(Wanted { epoch: 7, connection_id: Some("lab".into()), remember: false });
+    worker.conn = Some(ready_conn(7));
+    let wrong_connection = Tag::Roster { epoch: 7, connection: "other".into(), serial: 1 };
+    let wrong_epoch = Tag::Roster { epoch: 6, connection: "lab".into(), serial: 2 };
+    let current = Tag::Roster { epoch: 7, connection: "lab".into(), serial: 3 };
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+    for tag in [wrong_connection.clone(), wrong_epoch.clone(), current.clone()] {
+        rt.block_on(worker.command(Command::Call { tag, method: "profiles.list", params: json!({}) }));
+    }
+    let events = queue.drain();
+    assert!(not_connected_answer(&events, &wrong_connection), "{events:?}");
+    assert!(not_connected_answer(&events, &wrong_epoch), "{events:?}");
+    let sent: Vec<&Tag> = worker.conn.as_ref().map(|c| c.tags.values().collect()).unwrap_or_default();
+    assert_eq!(sent, [&current], "only the call of the current connection and epoch reached the gateway");
+}
+
+#[test]
+fn with_no_connection_a_roster_call_is_answered_not_dropped() {
+    let root = TempRoot::new("roster-unconnected");
+    let queue = Arc::new(Queue::new(|| {}));
+    let mut worker = Worker::new(config(&root), queue.clone(), mpsc::unbounded_channel().0);
+    let tag = Tag::Roster { epoch: 0, connection: "local".into(), serial: 4 };
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+    rt.block_on(worker.command(Command::Call { tag: tag.clone(), method: "profiles.list", params: json!({}) }));
+    let events = queue.drain();
+    assert!(not_connected_answer(&events, &tag), "{events:?}");
+}
+
+#[test]
+fn switching_connections_answers_the_roster_calls_the_old_gateway_still_owed() {
+    let root = TempRoot::new("roster-switch");
+    let queue = Arc::new(Queue::new(|| {}));
+    let mut worker = Worker::new(config(&root), queue.clone(), mpsc::unbounded_channel().0);
+    worker.wanted = Some(Wanted { epoch: 7, connection_id: Some("lab".into()), remember: false });
+    let mut old = ready_conn(7);
+    let owed = Tag::Roster { epoch: 7, connection: "lab".into(), serial: 9 };
+    old.tags.insert(CallId(9), owed.clone());
+    worker.conn = Some(old);
+    // The user picks another saved connection (one this store cannot dial: the switch still
+    // leaves the old gateway first).
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(worker.command(Command::Connect { epoch: 8, connection_id: Some("gone".into()), remember: false }));
+    let events = queue.drain();
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Answered { tag, result: Err(f) }
+            if *tag == owed && f.text().name() == Some("call.rebuilt"))),
+        "the owed roster call was answered through the command path: {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::Gateway { epoch: 8, .. })), "{events:?}");
+}
+
+#[test]
+fn a_save_pref_command_reaches_the_writer_and_answers_its_serial() {
+    let root = TempRoot::new("save-pref");
+    let queue = Arc::new(Queue::new(|| {}));
+    let mut worker = Worker::new(config(&root), queue.clone(), mpsc::unbounded_channel().0);
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+    rt.block_on(worker.command(Command::SavePref {
+        key: "hermes.desktop.rune.test".into(),
+        value: Some("v".into()),
+        serial: 7,
+    }));
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        seen.extend(queue.drain());
+        if seen.iter().any(|e| matches!(e, Event::Roster(RosterEvent::PrefSaved { serial: 7, .. }))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        seen.iter().any(|e| matches!(e, Event::Roster(RosterEvent::PrefSaved { key, serial: 7, result: Ok(()) })
+            if key == "hermes.desktop.rune.test")),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn preference_writes_reach_the_store_in_submission_order_and_answer_their_serials() {
+    let root = TempRoot::new("pref-writer");
+    let queue = Arc::new(Queue::new(|| {}));
+    let writer = PrefWriter::start(Stores::at(&root.0), queue.clone());
+    writer.send("hermes.desktop.rune.bot_sections.v1".into(), Some("first".into()), 1);
+    writer.send("hermes.desktop.rune.bot_sections.v1".into(), Some("second".into()), 2);
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        seen.extend(queue.drain());
+        if seen.iter().filter(|e| matches!(e, Event::Roster(RosterEvent::PrefSaved { .. }))).count() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let serials: Vec<u64> = seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Roster(RosterEvent::PrefSaved { serial, result: Ok(()), .. }) => Some(*serial),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(serials, [1, 2], "{seen:?}");
+    let prefs = Stores::at(&root.0).read_prefs().expect("prefs");
+    assert_eq!(prefs.values["hermes.desktop.rune.bot_sections.v1"], json!("second"));
+    drop(writer);
 }
 
 /// The page's model and the bridge, wired as the app does: what the bridge says goes through
@@ -857,4 +1038,26 @@ fn only_a_compression_waits_the_long_timeout_and_it_waits_as_long_as_electron_an
     assert_eq!(call_timeout("session.mutate", &compress), Timeout::After(660_000));
     assert_eq!(call_timeout("session.mutate", &json!({"operation": "rename"})), Timeout::Default);
     assert_eq!(call_timeout("session.resume", &compress), Timeout::Default);
+}
+
+#[test]
+fn shutdown_forwards_the_roster_answer_the_stopped_gateway_owed() {
+    let root = TempRoot::new("roster-shutdown");
+    let queue = Arc::new(Queue::new(|| {}));
+    let (settled_tx, settled_rx) = mpsc::unbounded_channel();
+    drop(settled_tx);
+    let mut worker = Worker::new(config(&root), queue.clone(), mpsc::unbounded_channel().0);
+    let mut old = conn(7);
+    let roster_tag = Tag::Roster { epoch: 7, connection: "lab".into(), serial: 9 };
+    old.tags.insert(CallId(9), roster_tag.clone());
+    worker.conn = Some(old);
+    let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+    drop(commands_tx);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(worker.run(commands_rx, settled_rx));
+    let events = queue.drain();
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Answered { tag, result: Err(_) } if *tag == roster_tag)),
+        "shutdown forwarded the stopped gateway's roster answer: {events:?}"
+    );
 }

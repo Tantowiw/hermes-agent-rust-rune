@@ -17,7 +17,9 @@ pub(crate) fn call(commands: &[Command], method: &str) -> (Tag, Value) {
     commands
         .iter()
         .find_map(|c| match c {
-            Command::Call { tag, method: m, params } if *m == method => Some((tag.clone(), params.clone())),
+            Command::Call { tag, method: m, params } if *m == method && !matches!(tag, Tag::Roster { .. }) => {
+                Some((tag.clone(), params.clone()))
+            }
             _ => None,
         })
         .unwrap_or_else(|| panic!("no {method} in {commands:?}"))
@@ -28,7 +30,9 @@ pub(crate) fn calls(commands: &[Command], method: &str) -> Vec<(Tag, Value)> {
     commands
         .iter()
         .filter_map(|c| match c {
-            Command::Call { tag, method: m, params } if *m == method => Some((tag.clone(), params.clone())),
+            Command::Call { tag, method: m, params } if *m == method && !matches!(tag, Tag::Roster { .. }) => {
+                Some((tag.clone(), params.clone()))
+            }
             _ => None,
         })
         .collect()

@@ -305,7 +305,7 @@ impl App {
         self.close_popover();
         self.dispatch(Event::Compose(ComposeEvent::EditQueued { session_id, admission_id }));
         self.reconcile_drafts();
-        self.focus_wanted = Some("composer");
+        self.focus_wanted = Some("composer".into());
     }
 
     pub fn cancel_queue_edit(&mut self) {

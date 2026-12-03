@@ -831,6 +831,7 @@ sys.exit(9)
         two_entries_on_one_host_tested_together_start_one_master,
         a_teardown_that_lands_late_does_not_cut_the_next_test_on_the_same_host,
         an_ssh_test_that_outlasts_its_deadline_fails_and_closes_the_master,
+        a_passive_rejecting_ssh_entry_is_never_executed_across_refresh_and_shutdown,
     );
 
     mod inner {
@@ -1079,6 +1080,40 @@ sys.exit(9)
             }
             assert_eq!(host.masters(), 2, "B waited for A's teardown and started its own master");
             assert!(host.master_closed());
+        }
+
+        /// A saved SSH entry the user has not chosen is roster-passive only. Even with its key
+        /// refused, a registry refresh and bridge shutdown must never execute the fake `ssh`.
+        #[test]
+        #[ignore = "a child case: run through ssh_cases::<name>"]
+        fn a_passive_rejecting_ssh_entry_is_never_executed_across_refresh_and_shutdown() {
+            let Some(host) = Host::new("passive-denied") else { return eprintln!("{CHILD_ONLY}") };
+            host.flag("denied", "");
+            host.save("Rejecting VPS", json!({}));
+            let mut app = Loop::start(host.config());
+            app.until("the model saw the saved connections", |s| s.connected);
+
+            // Two registry polls cross the rewrite below and the bridge shutdown. The roster may
+            // show the entry passively, but it has no transport of its own to dial or probe.
+            for _ in 0..2 {
+                let path = host.config().stores.registry_path();
+                let bytes = std::fs::read(&path).expect("registry");
+                std::fs::write(&path, bytes).expect("registry refresh");
+                let deadline = Instant::now() + Duration::from_millis(2400);
+                while Instant::now() < deadline {
+                    for event in app.app.bridge.drain() {
+                        app.apply(event);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            drop(app);
+            assert!(
+                !host.path().join("ssh.log").exists(),
+                "a passive rejecting entry executed ssh: {}",
+                std::fs::read_to_string(host.path().join("ssh.log")).unwrap_or_default()
+            );
+            assert_eq!(host.masters(), 0);
         }
 
         /// Every step within its own deadline, all three together past `SSH_TEST_TIMEOUT`: the

@@ -21,7 +21,7 @@
 //!
 //! A literal is not user text inside `expect`, `panic!`, `unreachable!`, `assert*!`, `env!`,
 //! `include_str!`, `tracing`/log macros or a `#[cfg(test)] mod`; tests and fixture scenes
-//! (`tests.rs`, `scenes.rs`, `tests/`) are not scanned. A literal that must stay is marked with a
+//! (`tests.rs`, `scenes.rs`, `tests/`, `scenes/`) are not scanned. A literal that must stay is marked with a
 //! `// i18n-ok: <why>` comment on its line.
 //!
 //! **Not detected** (said here so nobody counts on it): a sentence built at run time from pieces
@@ -41,7 +41,7 @@ const SAID_DIRS: &[&str] = &["crates/hermes-model/src", "platform/native/src"];
 /// Files that hold fixtures or tests, not views.
 const SKIP_FILES: &[&str] = &["tests.rs", "scenes.rs"];
 /// Directories of tests.
-const SKIP_DIRS: &[&str] = &["tests"];
+const SKIP_DIRS: &[&str] = &["tests", "scenes"];
 
 /// Calls whose first argument is shown as it is.
 const SHOWN_FIRST: &[&str] = &["text", "label", "placeholder", "help", "help_when_truncated", "description", "muted"];

@@ -628,3 +628,6 @@ pub fn step(state: &mut State, event: Event, out: &mut Vec<Command>) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -53,6 +53,9 @@ const NARROW: &[&str] = &[
     "settings-profile-delete",
     "settings-profile-edit",
     "profile-switcher",
+    "bots-many",
+    "bots-sections",
+    "bots-passive",
 ];
 
 pub fn golden(args: &[String]) -> ExitCode {

@@ -44,6 +44,7 @@ macro_rules! tn {
     }};
 }
 
+pub mod bots;
 pub mod chat;
 pub mod composer;
 pub mod connection;
@@ -180,6 +181,8 @@ pub struct App {
     pub profiles_ui: profiles_page::ProfilesUi,
     /// The sidebar's profile switcher is open.
     pub profile_menu_open: bool,
+    /// What the Bots pane holds: its search, open menus, a section being named, a drag.
+    pub bots_ui: bots::BotsUi,
     /// The title last handed to the window shell.
     pub window_title: String,
     /// The app's clock in seconds (what [`App::tick`] was last given) and the card at the front
@@ -194,7 +197,7 @@ pub struct App {
     pub(crate) blur_wanted: bool,
     /// The control to focus on the next [`App::drive`] (the message field after a queued prompt
     /// was opened in it).
-    pub(crate) focus_wanted: Option<&'static str>,
+    pub(crate) focus_wanted: Option<String>,
     markdown: [MarkdownStyle; 2],
     outbox: Vec<Command>,
     port: Option<Box<dyn Port>>,
@@ -230,6 +233,7 @@ impl Default for App {
             models_ui: models_page::ModelsUi::default(),
             profiles_ui: profiles_page::ProfilesUi::default(),
             profile_menu_open: false,
+            bots_ui: bots::BotsUi::default(),
             window_title: String::new(),
             clock: 0.0,
             front_card: None,
@@ -775,7 +779,11 @@ pub fn app_view(s: &App, cx: &mut Cx<App>) -> El {
         .child(text(t!(s, "app.name")).font(tok::type_::TITLE).color(t.text))
         .child(connection::picker(s, cx))
         .children(profiles_page::switcher(s))
-        .child(sidebar::session_list(s, cx))
+        .child(bots::tabs(s))
+        .child(match s.model.roster.tab {
+            hermes_model::roster::SidebarTab::Sessions => sidebar::session_list(s, cx),
+            hermes_model::roster::SidebarTab::Bots => bots::pane(s),
+        })
         .child(sidebar::settings(s));
     let sidebar = if list_only { sidebar.w_full() } else { sidebar.w(280.0) };
     let content = if in_settings { settings::main_pane(s, cx) } else { chat::main_pane(s, cx) };

@@ -162,16 +162,44 @@ fn the_ports_events_reach_the_model_and_its_commands_reach_the_port() {
     let epoch = app.model.epoch();
     fake.events.borrow_mut().push(Event::Gateway { epoch, event: GatewayEvent::Status(Status::Ready) });
     assert!(app.poll());
-    // The live feed and the first stored page are read together, and the profiles the switcher lists.
-    assert!(matches!(
-        &fake.sent.borrow()[..],
-        [
-            Command::Call { method: "session.list", .. },
-            Command::Call { method: "session.list", .. },
-            Command::Call { method: "profiles.list", .. },
-            Command::Rest { .. }
-        ]
-    ));
+    // The live feed and the first stored page are read together, the switcher lists profiles,
+    // the launch profile is read, and the roster asks its own session-bearing profile list.
+    {
+        let commands = fake.sent.borrow();
+        for page in [ListPage::Live, ListPage::First] {
+            assert!(
+                commands.iter().any(|c| matches!(
+                    c,
+                    Command::Call { tag: Tag::ListSessions { page: p, .. }, method: "session.list", .. } if *p == page
+                )),
+                "no {page:?} session list in {commands:?}"
+            );
+        }
+        assert!(
+            commands.iter().any(|c| matches!(
+                c,
+                Command::Call { tag: Tag::Profiles { epoch: tag_epoch, .. }, method: "profiles.list", params }
+                    if *tag_epoch == epoch && params.get("include_sessions").and_then(serde_json::Value::as_bool) == Some(false)
+            )),
+            "no switcher profile list in {commands:?}"
+        );
+        assert!(
+            commands.iter().any(|c| matches!(
+                c,
+                Command::Rest { request, .. }
+                    if request.method == hermes_platform::HttpMethod::Get && request.path == "/api/profiles/active"
+            )),
+            "no launch profile read in {commands:?}"
+        );
+        assert!(
+            commands.iter().any(|c| matches!(
+                c,
+                Command::Call { tag: Tag::Roster { epoch: tag_epoch, .. }, method: "profiles.list", params }
+                    if *tag_epoch == epoch && params.get("include_sessions").and_then(serde_json::Value::as_bool) == Some(true)
+            )),
+            "no roster profile list in {commands:?}"
+        );
+    }
     assert!(!app.poll(), "nothing new");
 }
 
@@ -1577,6 +1605,8 @@ fn every_button_says_what_it_is_by_role_and_name() {
     assert_eq!((choice["role"].as_str(), choice["name"].as_str()), (Some("radio-button"), Some("hijau")));
 }
 
+mod bots;
+mod bots_more;
 mod compose;
 mod compress;
 mod languages;

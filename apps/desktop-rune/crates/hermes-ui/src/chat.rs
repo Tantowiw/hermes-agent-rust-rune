@@ -21,7 +21,11 @@ fn empty_pane(s: &App, cx: &mut Cx<App>) -> El {
     let t = tok::theme(s.dark);
     let mut out = col().w_full().h_full().padding(24.0).gap(12.0).child(connection::status_panel(s, cx));
     if s.model.status == Some(Status::Ready) {
-        out = out.child(text(t!(s, "chat.pick_session")).color(t.text_secondary));
+        let hint = match s.model.roster.tab {
+            hermes_model::roster::SidebarTab::Sessions => t!(s, "chat.pick_session"),
+            hermes_model::roster::SidebarTab::Bots => t!(s, "bots.pick_bot"),
+        };
+        out = out.child(text(hint).color(t.text_secondary));
     }
     out
 }

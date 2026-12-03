@@ -32,12 +32,14 @@
 
 pub mod composer;
 pub mod connections;
+mod debug;
 pub mod edits;
 pub mod models;
 pub mod pages;
 pub mod profiles;
 pub mod prompts;
 pub mod rest;
+pub mod roster;
 mod scope;
 pub mod sessions;
 pub mod slash;
@@ -351,6 +353,12 @@ pub enum Tag {
         text: Words,
         mode: composer::BusyMode,
     },
+    /// A roster `profiles.*` call on the active connection (`serial` is the roster's own id).
+    Roster {
+        epoch: u64,
+        connection: String,
+        serial: u64,
+    },
     /// A slash command's calls, the command catalog, a queued prompt's replacement.
     Compose {
         epoch: u64,
@@ -378,6 +386,7 @@ impl Tag {
             | Tag::Attach { epoch, .. }
             | Tag::Complete { epoch, .. }
             | Tag::Control { epoch, .. }
+            | Tag::Roster { epoch, .. }
             | Tag::Compose { epoch, .. }
             | Tag::Steer { epoch, .. } => *epoch,
         }
@@ -501,6 +510,13 @@ pub enum Command {
         id: String,
         path: String,
         max_bytes: usize,
+    },
+    /// Write one ui-preferences key (`hermes.desktop.rune.*`; `None` deletes). Writes are
+    /// serialized by the bridge and answered as `RosterEvent::PrefSaved` with `serial`.
+    SavePref {
+        key: String,
+        value: Option<String>,
+        serial: u64,
     },
 }
 
@@ -785,6 +801,12 @@ pub enum Event {
     ConnectionDialChanged {
         id: String,
     },
+    /// The Bots tab's roster.
+    Roster(roster::RosterEvent),
+    /// The machine's ui-preferences, read at startup.
+    PrefsLoaded {
+        values: Map<String, Value>,
+    },
     /// The Models and Profiles pages, the profile switcher and the model overlay.
     Page(PageEvent),
     /// The composer's keys and controls beyond sending: history, the queue, a large paste.
@@ -862,6 +884,8 @@ pub struct State {
     pub models_page: models::ModelsCenter,
     /// The command catalogs, and the `@path` answers kept for a moment.
     pub slash: slash::SlashState,
+    /// The Bots tab's roster of every connection's profiles.
+    pub roster: roster::Roster,
 }
 
 impl State {
@@ -910,291 +934,6 @@ impl fmt::Debug for Len<'_> {
     }
 }
 
-impl fmt::Debug for Command {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Command::Connect { epoch, connection_id, remember } => f
-                .debug_struct("Connect")
-                .field("epoch", epoch)
-                .field("connection_id", connection_id)
-                .field("remember", remember)
-                .finish(),
-            Command::Call { tag, method, params } => f
-                .debug_struct("Call")
-                .field("tag", tag)
-                .field("method", method)
-                .field("params", &Shape(params))
-                .finish(),
-            Command::Rest { tag, request } => {
-                f.debug_struct("Rest").field("tag", tag).field("request", request).finish()
-            }
-            Command::Unwatch { session_id } => f.debug_struct("Unwatch").field("session_id", session_id).finish(),
-            Command::Watch { session_id, profile, cursor } => f
-                .debug_struct("Watch")
-                .field("session_id", session_id)
-                .field("profile", profile)
-                .field("cursor", cursor)
-                .finish(),
-            // The page of a sign-in carries the user's code in its URL on some providers: it is
-            // never printed, only its length.
-            Command::OpenUrl { epoch, serial, url } => {
-                f.debug_struct("OpenUrl").field("epoch", epoch).field("serial", serial).field("url", &Len(url)).finish()
-            }
-            Command::After { epoch, id, millis } => {
-                f.debug_struct("After").field("epoch", epoch).field("id", id).field("millis", millis).finish()
-            }
-            Command::Submit { input_id, params } => {
-                f.debug_struct("Submit").field("input_id", input_id).field("params", &Shape(params)).finish()
-            }
-            Command::RetryInput { input_id } => f.debug_struct("RetryInput").field("input_id", input_id).finish(),
-            Command::DiscardInput { input_id } => f.debug_struct("DiscardInput").field("input_id", input_id).finish(),
-            Command::Reconnect => f.write_str("Reconnect"),
-            Command::CheckUpdate => f.write_str("CheckUpdate"),
-            Command::OpenDownload { url } => f.debug_struct("OpenDownload").field("url", url).finish(),
-            Command::OpenSettings { connection_id } => {
-                f.debug_struct("OpenSettings").field("connection_id", connection_id).finish()
-            }
-            Command::SaveConnection { generation, payload } => f
-                .debug_struct("SaveConnection")
-                .field("generation", generation)
-                .field("payload", &Shape(&Value::Object(payload.clone())))
-                .finish(),
-            Command::RemoveConnection { generation, id } => {
-                f.debug_struct("RemoveConnection").field("generation", generation).field("id", id).finish()
-            }
-            Command::SetPrimaryConnection { generation, id } => {
-                f.debug_struct("SetPrimaryConnection").field("generation", generation).field("id", id).finish()
-            }
-            Command::SetLaunchMode { generation, mode } => {
-                f.debug_struct("SetLaunchMode").field("generation", generation).field("mode", mode).finish()
-            }
-            Command::TestConnection { generation, id } => {
-                f.debug_struct("TestConnection").field("generation", generation).field("id", id).finish()
-            }
-            Command::OAuthSignIn { id } => f.debug_struct("OAuthSignIn").field("id", id).finish(),
-            Command::OAuthSignOut { id } => f.debug_struct("OAuthSignOut").field("id", id).finish(),
-            Command::OAuthCancel { id } => f.debug_struct("OAuthCancel").field("id", id).finish(),
-            Command::ReadFile { session_id, id, max_bytes, .. } => f
-                .debug_struct("ReadFile")
-                .field("session_id", session_id)
-                .field("id", id)
-                .field("max_bytes", max_bytes)
-                .finish(),
-            Command::Respond { request_id, result } => f
-                .debug_struct("Respond")
-                .field("request_id", request_id)
-                .field("result", &result.as_ref().map(Shape).map_err(|e| Len(e)))
-                .finish(),
-        }
-    }
-}
-
-impl fmt::Debug for Event {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Event::ConnectionsLoaded { connections, last_used } => f
-                .debug_struct("ConnectionsLoaded")
-                .field("connections", connections)
-                .field("last_used", last_used)
-                .finish(),
-            Event::SelectConnection { connection_id } => {
-                f.debug_struct("SelectConnection").field("connection_id", connection_id).finish()
-            }
-            Event::Gateway { epoch, event } => {
-                f.debug_struct("Gateway").field("epoch", epoch).field("event", event).finish()
-            }
-            Event::Answered { tag, result } => f
-                .debug_struct("Answered")
-                .field("tag", tag)
-                .field("result", &result.as_ref().map(Shape).map_err(|e| (e.code, Len(&e.message))))
-                .finish(),
-            Event::AskRest { slot, request } => {
-                f.debug_struct("AskRest").field("slot", slot).field("request", request).finish()
-            }
-            Event::ForgetRest { slot } => f.debug_struct("ForgetRest").field("slot", slot).finish(),
-            Event::RestAnswered { tag, result } => f
-                .debug_struct("RestAnswered")
-                .field("tag", tag)
-                .field("result", &result.as_ref().map(|v| Shape(&v.0)))
-                .finish(),
-            Event::OpenSession { session_id } => f.debug_struct("OpenSession").field("session_id", session_id).finish(),
-            Event::DraftChanged { session_id, text } => {
-                f.debug_struct("DraftChanged").field("session_id", session_id).field("text", &Len(text)).finish()
-            }
-            Event::Send { session_id, input_id } => {
-                f.debug_struct("Send").field("session_id", session_id).field("input_id", input_id).finish()
-            }
-            Event::SendQueued { session_id, input_id } => {
-                f.debug_struct("SendQueued").field("session_id", session_id).field("input_id", input_id).finish()
-            }
-            Event::Steer { session_id, input_id } => {
-                f.debug_struct("Steer").field("session_id", session_id).field("input_id", input_id).finish()
-            }
-            Event::Interrupt { session_id } => f.debug_struct("Interrupt").field("session_id", session_id).finish(),
-            Event::CancelQueued { session_id, admission_id } => f
-                .debug_struct("CancelQueued")
-                .field("session_id", session_id)
-                .field("admission_id", admission_id)
-                .finish(),
-            Event::SteerQueued { session_id, admission_id } => f
-                .debug_struct("SteerQueued")
-                .field("session_id", session_id)
-                .field("admission_id", admission_id)
-                .finish(),
-            Event::ResolveUnknown { session_id, admission_id } => f
-                .debug_struct("ResolveUnknown")
-                .field("session_id", session_id)
-                .field("admission_id", admission_id)
-                .finish(),
-            Event::Attach { session_id, items } => {
-                f.debug_struct("Attach").field("session_id", session_id).field("items", &items.len()).finish()
-            }
-            Event::FileRead { session_id, id, result } => f
-                .debug_struct("FileRead")
-                .field("session_id", session_id)
-                .field("id", id)
-                .field("result", &result.as_ref().map(|d| d.bytes.len()))
-                .finish(),
-            Event::CheckUpdate => f.write_str("CheckUpdate"),
-            Event::UpdateChecked { result } => {
-                f.debug_struct("UpdateChecked").field("result", &result.as_ref().map(|u| &u.latest)).finish()
-            }
-            Event::OpenDownload => f.write_str("OpenDownload"),
-            Event::DownloadOpened { result } => f.debug_struct("DownloadOpened").field("result", result).finish(),
-            Event::DismissUpdate => f.write_str("DismissUpdate"),
-            Event::LanguagesPreferred { tags } => f.debug_struct("LanguagesPreferred").field("tags", tags).finish(),
-            Event::OpenSettings => f.write_str("OpenSettings"),
-            Event::SettingsOpened { result } => f.debug_struct("SettingsOpened").field("result", result).finish(),
-            Event::DismissSettings => f.write_str("DismissSettings"),
-            Event::RemoveAttachment { session_id, id } => {
-                f.debug_struct("RemoveAttachment").field("session_id", session_id).field("id", id).finish()
-            }
-            Event::Complete { session_id, kind, query } => f
-                .debug_struct("Complete")
-                .field("session_id", session_id)
-                .field("kind", kind)
-                .field("query", &Len(query))
-                .finish(),
-            Event::CloseCompletion { session_id } => {
-                f.debug_struct("CloseCompletion").field("session_id", session_id).finish()
-            }
-            Event::RetryInput { input_id } => f.debug_struct("RetryInput").field("input_id", input_id).finish(),
-            Event::DiscardInput { input_id } => f.debug_struct("DiscardInput").field("input_id", input_id).finish(),
-            Event::AnswerApproval { session_id, prompt_id, choice } => f
-                .debug_struct("AnswerApproval")
-                .field("session_id", session_id)
-                .field("prompt_id", prompt_id)
-                .field("choice", choice)
-                .finish(),
-            Event::AnswerClarify { session_id, prompt_id, answer } => f
-                .debug_struct("AnswerClarify")
-                .field("session_id", session_id)
-                .field("prompt_id", prompt_id)
-                .field("answer", &Len(answer))
-                .finish(),
-            Event::AnswerRequest { request_id, value } => {
-                f.debug_struct("AnswerRequest").field("request_id", request_id).field("value", &Shape(value)).finish()
-            }
-            Event::DeclineRequest { request_id, reason } => {
-                f.debug_struct("DeclineRequest").field("request_id", request_id).field("reason", &Len(reason)).finish()
-            }
-            Event::Reconnect => f.write_str("Reconnect"),
-            Event::LoadMoreSessions => f.write_str("LoadMoreSessions"),
-            Event::RefreshSessions => f.write_str("RefreshSessions"),
-            Event::RenameSession { session_id, title, request_id } => f
-                .debug_struct("RenameSession")
-                .field("session_id", session_id)
-                .field("title", &Len(title))
-                .field("request_id", request_id)
-                .finish(),
-            Event::ArchiveSession { session_id, archived, request_id } => f
-                .debug_struct("ArchiveSession")
-                .field("session_id", session_id)
-                .field("archived", archived)
-                .field("request_id", request_id)
-                .finish(),
-            Event::CompressSession { session_id, focus, literal, request_id } => f
-                .debug_struct("CompressSession")
-                .field("session_id", session_id)
-                .field("focus", &focus.as_ref().map(|f| Len(f)))
-                .field("literal", literal)
-                .field("request_id", request_id)
-                .finish(),
-            Event::LoadModelOptions { session_id } => {
-                f.debug_struct("LoadModelOptions").field("session_id", session_id).finish()
-            }
-            Event::SelectModel { session_id, model, provider, request_id } => f
-                .debug_struct("SelectModel")
-                .field("session_id", session_id)
-                .field("model", model)
-                .field("provider", provider)
-                .field("request_id", request_id)
-                .finish(),
-            Event::ConfirmModel { session_id, request_id } => {
-                f.debug_struct("ConfirmModel").field("session_id", session_id).field("request_id", request_id).finish()
-            }
-            Event::DeclineModel { session_id } => {
-                f.debug_struct("DeclineModel").field("session_id", session_id).finish()
-            }
-            Event::DismissEdit { session_id } => f.debug_struct("DismissEdit").field("session_id", session_id).finish(),
-            Event::ConnectionRegistryLoaded { registry } => {
-                f.debug_struct("ConnectionRegistryLoaded").field("registry", &Shape(registry)).finish()
-            }
-            Event::Navigate { route } => f.debug_struct("Navigate").field("route", route).finish(),
-            Event::OpenConnectionEditor { id, kind } => {
-                f.debug_struct("OpenConnectionEditor").field("id", id).field("kind", kind).finish()
-            }
-            Event::CloseConnectionEditor => f.write_str("CloseConnectionEditor"),
-            Event::ConnectionField { field, value } => {
-                f.debug_struct("ConnectionField").field("field", field).field("value", &Len(value)).finish()
-            }
-            Event::ConnectionSecretTouched { field, header, empty } => f
-                .debug_struct("ConnectionSecretTouched")
-                .field("field", field)
-                .field("header", header)
-                .field("empty", empty)
-                .finish(),
-            Event::ConnectionHeaderAdd => f.write_str("ConnectionHeaderAdd"),
-            Event::ConnectionHeaderName { index, name } => {
-                f.debug_struct("ConnectionHeaderName").field("index", index).field("name", &Len(name)).finish()
-            }
-            Event::ConnectionHeaderRemove { index } => {
-                f.debug_struct("ConnectionHeaderRemove").field("index", index).finish()
-            }
-            Event::SaveConnection { secrets } => f.debug_struct("SaveConnection").field("secrets", secrets).finish(),
-            Event::AskRemoveConnection { id } => f.debug_struct("AskRemoveConnection").field("id", id).finish(),
-            Event::CancelRemoveConnection => f.write_str("CancelRemoveConnection"),
-            Event::RemoveConnection { id } => f.debug_struct("RemoveConnection").field("id", id).finish(),
-            Event::SetPrimaryConnection { id } => f.debug_struct("SetPrimaryConnection").field("id", id).finish(),
-            Event::SetLaunchMode { mode } => f.debug_struct("SetLaunchMode").field("mode", mode).finish(),
-            Event::TestConnection { id } => f.debug_struct("TestConnection").field("id", id).finish(),
-            Event::ConnectionStoreAnswered { generation, result } => f
-                .debug_struct("ConnectionStoreAnswered")
-                .field("generation", generation)
-                .field("result", &result.as_ref().map(|_| ()).map_err(|e| (e.code, Len(&e.message))))
-                .finish(),
-            Event::ConnectionTested { generation, id, result } => f
-                .debug_struct("ConnectionTested")
-                .field("generation", generation)
-                .field("id", id)
-                .field("ok", &result.is_ok())
-                .finish(),
-            Event::OAuthSignIn { id } => f.debug_struct("OAuthSignIn").field("id", id).finish(),
-            Event::OAuthSignOut { id } => f.debug_struct("OAuthSignOut").field("id", id).finish(),
-            Event::OAuthProgress { id, action, result } => f
-                .debug_struct("OAuthProgress")
-                .field("id", id)
-                .field("action", action)
-                .field("ok", &result.is_ok())
-                .finish(),
-            Event::OAuthCancel { id } => f.debug_struct("OAuthCancel").field("id", id).finish(),
-            Event::ConnectionDialChanged { id } => f.debug_struct("ConnectionDialChanged").field("id", id).finish(),
-            Event::Page(event) => f.debug_tuple("Page").field(event).finish(),
-            Event::Compose(event) => f.debug_tuple("Compose").field(event).finish(),
-        }
-    }
-}
-
 impl fmt::Debug for State {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let drafts: BTreeMap<&str, Len<'_>> = self.drafts.iter().map(|(k, v)| (k.as_str(), Len(v))).collect();
@@ -1231,17 +970,29 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
                 state.active_connection = pick.clone();
                 out.push(Command::Connect { epoch: state.epoch, connection_id: pick, remember: false });
             }
+            roster::connections_changed(state, &mut out);
         }
         Event::SelectConnection { connection_id } => {
             if connection_id != state.active_connection || !state.connected {
-                dial(state, connection_id, true, &mut out);
+                dial(state, connection_id, true, false, &mut out);
             }
         }
         // The gateway the app talks to is not where the entry points any more (Electron recycles
         // its sockets on the same edit, `connectionDialFieldsChanged`).
         Event::ConnectionDialChanged { id } => {
-            if state.connected && state.active_connection.as_deref() == Some(id.as_str()) {
-                dial(state, Some(id), false, &mut out);
+            // The local gateway has no dial fields to edit: a registry write for it is not a
+            // redial. Only an unused (passive) local cache is invalidated; the live one is not.
+            if id == "local" {
+                if state.connected && roster::active_connection_id(state) != "local" {
+                    roster::passive_dial_edited(&mut state.roster, &id);
+                }
+            } else {
+                let active = state.active_connection.as_deref().unwrap_or("local") == id;
+                if state.connected && active {
+                    dial(state, Some(id.clone()), false, true, &mut out);
+                } else {
+                    roster::passive_dial_edited(&mut state.roster, &id);
+                }
             }
         }
         Event::Gateway { epoch, event } => {
@@ -1264,38 +1015,14 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
             }
         }
         Event::Page(event) => pages::step(state, event, &mut out),
+        Event::Roster(event) => roster::step(state, event, &mut out),
+        Event::PrefsLoaded { values } => roster::sections_loaded(state, &values, &mut out),
         Event::Compose(event) => composer::step(state, event, &mut out),
         Event::Navigate { route } => {
             connections::step(state, Event::Navigate { route }, &mut out);
             pages::navigated(state, &mut out);
         }
-        Event::OpenSession { session_id } => {
-            state.active_session = Some(session_id.clone());
-            // The same id in another profile is another session, but the window holds one by id: the
-            // one open is closed and this is read under the profile in view (its messages must go
-            // to the session the user sees).
-            if state.open.get(&session_id).is_some_and(|o| o.profile != state.profile) {
-                let active = state.active_session.take();
-                forget_session(state, &session_id);
-                state.active_session = active;
-                out.push(Command::Unwatch { session_id: session_id.clone() });
-            }
-            match state.open.get(&session_id) {
-                None => {
-                    // It lives in the profile the window looks at now, whatever it looks at later.
-                    let open = OpenSession {
-                        session_id: session_id.clone(),
-                        profile: state.profile.clone(),
-                        ..OpenSession::default()
-                    };
-                    state.open.insert(session_id.clone(), open);
-                    read_session(state, &session_id, &mut out);
-                }
-                // Opening it again tries the read that failed again.
-                Some(open) if open.read_error.is_some() && !open.reading => read_session(state, &session_id, &mut out),
-                Some(_) => {}
-            }
-        }
+        Event::OpenSession { session_id } => open_session(state, session_id, &mut out),
         Event::DraftChanged { session_id, text } => {
             state.drafts.insert(session_id, text);
         }
@@ -1416,17 +1143,51 @@ pub fn step(state: &mut State, event: Event) -> Vec<Command> {
     out
 }
 
+/// Open a session in the window: the logic of [`Event::OpenSession`], shared with the roster's
+/// row click (a bot's canonical chat opens exactly like a session row's).
+pub(crate) fn open_session(state: &mut State, session_id: String, out: &mut Vec<Command>) {
+    state.active_session = Some(session_id.clone());
+    // The same id in another profile is another session, but the window holds one by id: the
+    // one open is closed and this is read under the profile in view (its messages must go
+    // to the session the user sees).
+    if state.open.get(&session_id).is_some_and(|o| o.profile != state.profile) {
+        let active = state.active_session.take();
+        forget_session(state, &session_id);
+        state.active_session = active;
+        out.push(Command::Unwatch { session_id: session_id.clone() });
+    }
+    match state.open.get(&session_id) {
+        None => {
+            // It lives in the profile the window looks at now, whatever it looks at later.
+            let open = OpenSession {
+                session_id: session_id.clone(),
+                profile: state.profile.clone(),
+                ..OpenSession::default()
+            };
+            state.open.insert(session_id.clone(), open);
+            read_session(state, &session_id, out);
+        }
+        // Opening it again tries the read that failed again.
+        Some(open) if open.read_error.is_some() && !open.reading => read_session(state, &session_id, out),
+        Some(_) => {}
+    }
+}
+
 /// Dial `connection_id` under a new epoch. Another gateway, or the same entry pointing elsewhere:
 /// nothing of the old one carries over, and its late answers are recognised by their epoch. The
 /// words of a steer still awaiting its answer are the user's: they go back into their session's
 /// draft. `remember`: the user chose it.
-fn dial(state: &mut State, connection_id: Option<String>, remember: bool, out: &mut Vec<Command>) {
+fn dial(state: &mut State, connection_id: Option<String>, remember: bool, dial_edited: bool, out: &mut Vec<Command>) {
     // A typed answer whose reply will never come is the user's words too.
     let typed = composer::take_typed(state);
     for (session_id, text) in std::mem::take(&mut state.steering).into_values().chain(typed) {
         let draft = state.drafts.entry(session_id).or_default();
         *draft = if draft.trim().is_empty() { text } else { format!("{text}\n{draft}") };
     }
+    let old_connection = state.active_connection.clone().unwrap_or_else(|| "local".into());
+    let new_connection = connection_id.clone().unwrap_or_else(|| "local".into());
+    let mut roster = std::mem::take(&mut state.roster);
+    roster::dialled(&mut roster, &old_connection, &new_connection, dial_edited);
     *state = State {
         connections: std::mem::take(&mut state.connections),
         active_connection: connection_id.clone(),
@@ -1435,10 +1196,14 @@ fn dial(state: &mut State, connection_id: Option<String>, remember: bool, out: &
         route: state.route,
         connections_registry: state.connections_registry.take(),
         connection_center: std::mem::take(&mut state.connection_center),
+        roster,
         epoch: state.epoch + 1,
         ..State::default()
     };
     out.push(Command::Connect { epoch: state.epoch, connection_id, remember });
+    // A connection left after the registry dropped it while it was in use goes now, not at the
+    // next registry event.
+    roster::connections_changed(state, out);
 }
 
 fn retry(state: &mut State, input_id: String, out: &mut Vec<Command>) {
@@ -1504,7 +1269,8 @@ fn gateway(state: &mut State, event: GatewayEvent, out: &mut Vec<Command>) {
         GatewayEvent::Status(status) => {
             let ready = status == Status::Ready && state.status.as_ref() != Some(&Status::Ready);
             state.ever_ready |= status == Status::Ready;
-            state.status = Some(status);
+            state.status = Some(status.clone());
+            roster::transport_status(state, &status, out);
             if ready {
                 sessions::refresh(state, out);
                 // The switcher lists the profiles, and the page on screen reads its data.
@@ -1722,6 +1488,50 @@ fn live(state: &mut State, frame: EventFrame, out: &mut Vec<Command>) {
     }
 }
 
+/// A session read answered: the snapshot replaces what the window holds, the events numbered
+/// after it are applied again on top, and the session is watched from there.
+fn read_answered(
+    state: &mut State,
+    session_id: String,
+    generation: u64,
+    result: Result<Value, Failure>,
+    out: &mut Vec<Command>,
+) {
+    let Some(open) = state.open.get_mut(&session_id) else { return };
+    if generation != open.generation {
+        return;
+    }
+    open.version += 1;
+    open.reading = false;
+    let since = std::mem::take(&mut open.since_read);
+    match result {
+        Ok(snapshot) => {
+            adopt_snapshot(open, &snapshot);
+            open.read_error = None;
+            let seq = snapshot.get("last_sequence").and_then(Value::as_u64);
+            let epoch = snapshot.get("replay_epoch").and_then(Value::as_str).map(str::to_owned);
+            settle_requests(state, &session_id, &snapshot);
+            prune_inputs(state, &session_id);
+            // The snapshot was taken before the events numbered after it: those this
+            // client already applied are applied again on top of it.
+            if let Some(last) = seq {
+                for frame in since {
+                    let newer = frame.seq.is_some_and(|s| s > last)
+                        && (epoch.is_none() || frame.replay_epoch.is_none() || frame.replay_epoch == epoch);
+                    if newer {
+                        live(state, frame, out);
+                    }
+                }
+            }
+            let cursor = seq.zip(epoch);
+            composer::load_busy_mode(state, &session_id, out);
+            slash::ensure_catalog(state, &session_id, out);
+            out.push(Command::Watch { session_id, profile: None, cursor });
+        }
+        Err(e) => open.read_error = Some(e.text()),
+    }
+}
+
 fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &mut Vec<Command>) {
     match tag {
         Tag::ListSessions { generation, page, .. } => sessions::answered(state, page, generation, result, out),
@@ -1734,41 +1544,7 @@ fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &m
         Tag::ProfileConfigure { serial, .. } => profiles::configure_answered(state, serial, result, out),
         Tag::Mutate { session_id, request_id, .. } => edits::answered(state, &session_id, &request_id, result, out),
         Tag::Speed { session_id, request_id, .. } => edits::speed_answered(state, &session_id, &request_id, result),
-        Tag::ReadSession { session_id, generation, .. } => {
-            let Some(open) = state.open.get_mut(&session_id) else { return };
-            if generation != open.generation {
-                return;
-            }
-            open.version += 1;
-            open.reading = false;
-            let since = std::mem::take(&mut open.since_read);
-            match result {
-                Ok(snapshot) => {
-                    adopt_snapshot(open, &snapshot);
-                    open.read_error = None;
-                    let seq = snapshot.get("last_sequence").and_then(Value::as_u64);
-                    let epoch = snapshot.get("replay_epoch").and_then(Value::as_str).map(str::to_owned);
-                    settle_requests(state, &session_id, &snapshot);
-                    prune_inputs(state, &session_id);
-                    // The snapshot was taken before the events numbered after it: those this
-                    // client already applied are applied again on top of it.
-                    if let Some(last) = seq {
-                        for frame in since {
-                            let newer = frame.seq.is_some_and(|s| s > last)
-                                && (epoch.is_none() || frame.replay_epoch.is_none() || frame.replay_epoch == epoch);
-                            if newer {
-                                live(state, frame, out);
-                            }
-                        }
-                    }
-                    let cursor = seq.zip(epoch);
-                    composer::load_busy_mode(state, &session_id, out);
-                    slash::ensure_catalog(state, &session_id, out);
-                    out.push(Command::Watch { session_id, profile: None, cursor });
-                }
-                Err(e) => open.read_error = Some(e.text()),
-            }
-        }
+        Tag::ReadSession { session_id, generation, .. } => read_answered(state, session_id, generation, result, out),
         Tag::BusyMode { session_id, .. } => composer::busy_mode_answered(state, &session_id, result),
         Tag::Attach { session_id, id, .. } => composer::attach_answered(state, &session_id, &id, result),
         Tag::Complete { session_id, generation, .. } => {
@@ -1790,6 +1566,7 @@ fn answered(state: &mut State, tag: Tag, result: Result<Value, Failure>, out: &m
             }
             composer::typed_answer_settled(state, &session_id, &prompt_id, result.as_ref().err());
         }
+        Tag::Roster { connection, serial, .. } => roster::answered(state, &connection, serial, result, out),
         Tag::Compose { session_id, op, .. } => slash::answered(state, &session_id, op, result, out),
     }
 }
